@@ -1,0 +1,8 @@
+.env
+certs/
+data.sqlite
+data.sqlite-wal
+data.sqlite-shm
+media/
+__pycache__/
+*.pem
