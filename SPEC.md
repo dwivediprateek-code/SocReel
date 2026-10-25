@@ -247,7 +247,7 @@ Tags on non-cancelled posts inside the visible week, or the 28 month days, are c
 
 ### All posts
 
-The list shows every non-draft, non-cancelled post, including posts outside the calendar window. The side panel shows the open post, its time, tags, music label, delivery results, and actions. With nothing selected it tells the user to pick a post or a day.
+The list shows every non-draft, non-cancelled post, including posts outside the calendar window. The side panel shows the open post, its time, tags, music label, delivery results, and actions. A local video plays there in a 9:16 frame, the shape of an Instagram Reel. The frame is no wider than the panel and no wider than `68vh` times 9/16, so the height follows that ratio and stays on screen. The video uses `object-fit: contain`, so the whole picture stays visible, and the cover still is the poster. Calendar cards and draft cards keep a still image. With nothing selected the panel tells the user to pick a post or a day.
 
 ### Draft strip
 

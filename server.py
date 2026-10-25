@@ -2688,6 +2688,22 @@ def page_shell(title, body):
   .planner {{ display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.75fr); gap: 1rem; align-items: start; }}
   .side-panel {{ position: sticky; top: 0.8rem; }}
   .thumb {{ width: 100%; max-height: 320px; object-fit: cover; border-radius: 16px; background: #f6f5f8; display: block; margin-bottom: 0.7rem; box-shadow: 0 12px 28px rgba(44, 27, 46, 0.08); }}
+  .reel-frame {{
+    width: min(100%, calc(68vh * 9 / 16));
+    aspect-ratio: 9 / 16;
+    margin: 0 auto 0.7rem;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #111;
+    box-shadow: 0 12px 28px rgba(44, 27, 46, 0.08);
+  }}
+  .reel-frame video {{
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    background: #000;
+  }}
   .mix, .tool-row {{ display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center; }}
   .library {{ margin-top: 1.8rem; }}
   .library > h2 {{ color: var(--muted); font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; margin: 0 0 0.2rem; }}
@@ -3386,7 +3402,7 @@ def video_tag(name, poster):
     extra = ""
     if poster and re.fullmatch(r"[0-9a-f]{20}\.(jpg|png|webp)", poster):
         extra = f' poster="/thumbs/{poster}"'
-    return f'<video class="thumb" src="/media/{html.escape(name)}"{extra} muted playsinline controls></video>'
+    return f'<div class="reel-frame"><video src="/media/{html.escape(name)}"{extra} muted playsinline controls></video></div>'
 
 
 def file_thumb(name, large=False):

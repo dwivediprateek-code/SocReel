@@ -14,7 +14,7 @@ The top bar has three pages.
 | Planning | `/schedule` | Week or month calendar, drafts, slots, reels, and music |
 | Create post | `/compose` | Write a post, save a draft, or queue it |
 
-Analytics and Planning contain no page script. Create post keeps a local preview script.
+Analytics and Planning contain no page script. Create post keeps a local preview script. On Planning, the open post's video plays in a 9:16 frame, the shape of an Instagram Reel.
 
 ## Requirements
 

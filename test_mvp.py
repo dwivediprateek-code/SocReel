@@ -1989,6 +1989,9 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(f'<form id="delete-draft-{gone}" method="post" action="/planner/settings">', html)
             self.assertIn(">Delete</button>", html)
             self.assertNotIn(">Discard</button>", html)
+            self.assertIn('class="reel-frame"', html)
+            self.assertIn("aspect-ratio: 9 / 16", html)
+            self.assertNotIn('<video class="thumb"', html)
             self.assertNotIn("<script", html)
             fake = Recorder()
             server.Handler.handle_planner_settings(
