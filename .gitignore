@@ -4,5 +4,6 @@ data.sqlite
 data.sqlite-wal
 data.sqlite-shm
 media/
+thumbs/
 __pycache__/
 *.pem
