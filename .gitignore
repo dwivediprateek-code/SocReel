@@ -7,3 +7,5 @@ media/
 thumbs/
 __pycache__/
 *.pem
+.vendor/
+models/

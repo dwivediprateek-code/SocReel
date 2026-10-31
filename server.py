@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -14,6 +15,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -28,6 +30,11 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
+_VENDOR = ROOT / ".vendor"
+if _VENDOR.is_dir():
+    _vendor_path = str(_VENDOR)
+    if _vendor_path not in sys.path:
+        sys.path.insert(0, _vendor_path)
 ENV_PATH = ROOT / ".env"
 DB_PATH = ROOT / "data.sqlite"
 CERT_PATH = ROOT / "certs" / "cert.pem"
@@ -42,13 +49,64 @@ CAPTION_LIMIT = 2200
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac"}
+MATCH_SONG_LIMIT = 40
+SONG_FALLBACK = "random song"
 QUEUE_PAUSE_SECONDS = 30
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 OLLAMA_MODEL = "gemma4:12b"
 OLLAMA_TIMEOUT = 90
+QC_MODEL = "qwen3-vl:8b"
+QC_FPS = 2
+QC_BAD_SHARE = 0.40
+QC_MAX_LOOKS = 24
+YUNET_PATH = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
+WHISPER_BIN = ROOT / ".vendor" / "whisper" / "whisper-cli"
+WHISPER_MODEL = ROOT / "models" / "ggml-small.bin"
+WHISPER_BYTES = 487601967
+HASH_CLOSE = 8
+QC_PROMPT = (
+    "This is one frame from a reel that already has a new face. "
+    "Mark it bad only when the picture is visibly broken: a melted face, half a face, "
+    "a smear across the face, a face that is torn away, or a hard seam through the face. "
+    "A normal frame with no person is not bad. A clear single face is not bad. "
+    'Reply with JSON only: {"bad": false}'
+)
 PREPARE_LOCK = threading.Lock()
 COMMENT_LOCK = threading.Lock()
+WEEKLY_LOCK = threading.Lock()
+_REPLY_FIRST = threading.local()
+
+
+class ModelGate:
+    """One local chat at a time. A waiting reply runs before the next prepare call."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._busy = False
+        self._replies = 0
+
+    @contextmanager
+    def hold(self, reply=False):
+        with self._cond:
+            if reply:
+                self._replies += 1
+            while self._busy or (not reply and self._replies):
+                self._cond.wait()
+            self._busy = True
+            if reply:
+                self._replies -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+
+MODEL_GATE = ModelGate()
 COMMENT_THANKS_LIMIT = 5
+COMMENT_SCAN_NEWEST = 8
+COMMENT_SCAN_OLDER = 16
 ANALYTICS_MAX_AGE = timedelta(hours=12)
 ANALYTICS_RETRY_AGE = timedelta(minutes=2)
 TRANSIENT_MARKERS = (
@@ -72,6 +130,7 @@ SCOPES = ",".join(
         "instagram_basic",
         "instagram_content_publish",
         "instagram_manage_comments",
+        "instagram_manage_engagement",
         "instagram_manage_insights",
     ]
 )
@@ -338,11 +397,63 @@ def ensure_column(connection, table, name, definition):
         connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
+def _pragma_field(row, key, index):
+    try:
+        return row[key]
+    except (IndexError, KeyError, TypeError):
+        return row[index]
+
+
+def relax_single_row(connection, table):
+    """Drop a CHECK (id = 1) limit without losing rows or columns added later.
+
+    Replaying the old CREATE statement would drop columns that were added with
+    ALTER TABLE. The new table is built from the columns that exist now.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
+        raise ValueError("Unexpected table name.")
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    if row is None:
+        return
+    sql = row[0] if not isinstance(row, sqlite3.Row) else row["sql"]
+    if not sql or "CHECK" not in sql.upper():
+        return
+    columns = list(connection.execute(f"PRAGMA table_info({table})"))
+    if not columns:
+        return
+    pieces = []
+    names = []
+    for column in columns:
+        name = _pragma_field(column, "name", 1)
+        typedef = _pragma_field(column, "type", 2) or "TEXT"
+        primary = _pragma_field(column, "pk", 5)
+        required = _pragma_field(column, "notnull", 3)
+        default = _pragma_field(column, "dflt_value", 4)
+        piece = f'"{name}" {typedef}'
+        if primary:
+            piece += " PRIMARY KEY"
+        elif required:
+            piece += " NOT NULL"
+        if default is not None:
+            piece += f" DEFAULT {default}"
+        pieces.append(piece)
+        names.append(f'"{name}"')
+    temporary = f"{table}_single_old"
+    quoted = ", ".join(names)
+    connection.execute(f"ALTER TABLE {table} RENAME TO {temporary}")
+    connection.execute(f"CREATE TABLE {table} ({', '.join(pieces)})")
+    connection.execute(f"INSERT INTO {table} ({quoted}) SELECT {quoted} FROM {temporary}")
+    connection.execute(f"DROP TABLE {temporary}")
+
+
 def init_schema(connection):
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS connection (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+            id INTEGER PRIMARY KEY,
             page_id TEXT NOT NULL,
             page_name TEXT NOT NULL,
             page_token TEXT NOT NULL,
@@ -350,7 +461,8 @@ def init_schema(connection):
             ig_username TEXT,
             user_token TEXT NOT NULL,
             user_token_expires_at TEXT,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS pending_login (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -384,9 +496,13 @@ def init_schema(connection):
             UNIQUE(post_id, network)
         );
         CREATE TABLE IF NOT EXISTS metric_snapshot (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+            id INTEGER PRIMARY KEY,
             payload_json TEXT NOT NULL,
             fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS media_file (
+            name TEXT PRIMARY KEY,
+            account_id INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS metric_point (
             id INTEGER PRIMARY KEY,
@@ -415,6 +531,23 @@ def init_schema(connection):
             message TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS comment_like (
+            id INTEGER PRIMARY KEY,
+            comment_id TEXT NOT NULL UNIQUE,
+            network TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS comment_hold (
+            comment_id TEXT PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            network TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            body TEXT NOT NULL,
+            author TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """
     )
     ensure_column(connection, "post", "tags", "TEXT NOT NULL DEFAULT ''")
@@ -424,9 +557,38 @@ def init_schema(connection):
     ensure_column(connection, "post", "prepare_note", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "post", "frame_ms", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "post", "cover_ms", "INTEGER")
+    ensure_column(connection, "post", "frame_hash", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "delivery", "likes", "INTEGER")
     ensure_column(connection, "delivery", "comments", "INTEGER")
     ensure_column(connection, "delivery", "views", "INTEGER")
+    ensure_column(connection, "connection", "active", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "post", "account_id", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "hashtag_set", "account_id", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "metric_point", "account_id", "INTEGER NOT NULL DEFAULT 1")
+    relax_single_row(connection, "connection")
+    relax_single_row(connection, "metric_snapshot")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS connection_page_id ON connection(page_id)")
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO media_file (name, account_id)
+        SELECT media_path, account_id FROM post
+        WHERE media_path IS NOT NULL AND media_path != ''
+        """
+    )
+    existing = connection.execute("SELECT MIN(id) AS id FROM connection").fetchone()
+    if existing and existing["id"] is not None:
+        marker = connection.execute("SELECT value FROM app_state WHERE key = 'legacy_account'").fetchone()
+        if marker is None:
+            connection.execute(
+                "INSERT INTO app_state (key, value) VALUES ('legacy_account', ?)",
+                (str(existing["id"]),),
+            )
+        chosen = connection.execute("SELECT value FROM app_state WHERE key = 'account_id'").fetchone()
+        if chosen is None:
+            connection.execute(
+                "INSERT INTO app_state (key, value) VALUES ('account_id', ?)",
+                (str(existing["id"]),),
+            )
     connection.commit()
 
 
@@ -451,41 +613,70 @@ def db_session():
         connection.close()
 
 
-def load_connection(db):
-    return db.execute("SELECT * FROM connection WHERE id = 1").fetchone()
+def load_connection(db, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db)
+    if account_id is None:
+        return db.execute("SELECT * FROM connection WHERE id = 1").fetchone()
+    return db.execute("SELECT * FROM connection WHERE id = ?", (account_id,)).fetchone()
 
 
-def save_connection(db, page, user_token, user_expiry):
+def save_connection(db, page, user_token, user_expiry, activate=True):
+    """Save one Page from this login. Other Pages stay. The id follows the Page."""
     instagram = page.get("instagram_business_account") or {}
-    db.execute("DELETE FROM pending_login")
+    moment = now_iso()
+    if activate:
+        db.execute("DELETE FROM pending_login")
+    existing = db.execute(
+        "SELECT id FROM connection WHERE page_id = ?",
+        (str(page["id"]),),
+    ).fetchone()
+    fields = (
+        page.get("name") or "",
+        page.get("access_token") or "",
+        instagram.get("id"),
+        instagram.get("username"),
+        user_token,
+        user_expiry,
+        moment,
+    )
+    if existing:
+        account_id = existing["id"]
+        active_sql = ", active = 1" if activate else ""
+        db.execute(
+            f"""
+            UPDATE connection SET
+                page_name = ?, page_token = ?, ig_user_id = ?, ig_username = ?,
+                user_token = ?, user_token_expires_at = ?, updated_at = ?{active_sql}
+            WHERE id = ?
+            """,
+            (*fields, account_id),
+        )
+    else:
+        cursor = db.execute(
+            """
+            INSERT INTO connection (
+                page_id, page_name, page_token, ig_user_id, ig_username,
+                user_token, user_token_expires_at, updated_at, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(page["id"]), *fields, 1 if activate else 0),
+        )
+        account_id = cursor.lastrowid
     db.execute(
         """
-        INSERT INTO connection (
-            id, page_id, page_name, page_token, ig_user_id, ig_username,
-            user_token, user_token_expires_at, updated_at
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            page_id = excluded.page_id,
-            page_name = excluded.page_name,
-            page_token = excluded.page_token,
-            ig_user_id = excluded.ig_user_id,
-            ig_username = excluded.ig_username,
-            user_token = excluded.user_token,
-            user_token_expires_at = excluded.user_token_expires_at,
-            updated_at = excluded.updated_at
+        UPDATE connection
+        SET user_token = ?, user_token_expires_at = ?
+        WHERE id != ?
         """,
-        (
-            page["id"],
-            page["name"],
-            page["access_token"],
-            instagram.get("id"),
-            instagram.get("username"),
-            user_token,
-            user_expiry,
-            now_iso(),
-        ),
+        (user_token, user_expiry, account_id),
     )
+    if state_get(db, "legacy_account") is None:
+        state_set(db, "legacy_account", str(account_id))
+    if state_get(db, "account_id") is None:
+        state_set(db, "account_id", str(account_id))
     db.commit()
+    return account_id
 
 
 def fetch_pages(user_token):
@@ -516,6 +707,217 @@ def state_set(db, key, value):
     db.commit()
 
 
+ACCOUNT_KEYS = frozenset({
+    "slots",
+    "reel_inbox",
+    "music_dir",
+    "music_volume",
+    "video_volume",
+    "music_next",
+    "music_mode",
+    "music_mix",
+    "voice_note",
+    "prepare_status",
+    "planner_notice",
+    "comment_thanks",
+    "comment_likes",
+    "comment_notice",
+    "comment_like_notice",
+    "comment_scan",
+    "voice_notice",
+    "reply_tone",
+    "weekly_note",
+    "weekly_note_on",
+})
+_ACCOUNT_BAR = threading.local()
+
+
+def list_accounts(db, active_only=True):
+    if active_only:
+        return db.execute(
+            "SELECT * FROM connection WHERE COALESCE(active, 1) = 1 ORDER BY id"
+        ).fetchall()
+    return db.execute("SELECT * FROM connection ORDER BY id").fetchall()
+
+
+def legacy_account_id(db):
+    raw = state_get(db, "legacy_account")
+    if raw and str(raw).isdigit():
+        return int(raw)
+    return None
+
+
+def selected_account_id(db):
+    raw = state_get(db, "account_id")
+    if raw and str(raw).isdigit():
+        row = db.execute(
+            "SELECT id FROM connection WHERE id = ? AND COALESCE(active, 1) = 1",
+            (int(raw),),
+        ).fetchone()
+        if row:
+            return row["id"]
+    first = db.execute(
+        "SELECT id FROM connection WHERE COALESCE(active, 1) = 1 ORDER BY id LIMIT 1"
+    ).fetchone()
+    return first["id"] if first else None
+
+
+def scoped_state_key(account_id, key):
+    return f"acct:{int(account_id)}:{key}"
+
+
+def mirrors_bare_settings(db, account_id):
+    """The first saved account still reads and writes the original setting keys."""
+    if account_id is None:
+        return True
+    legacy = legacy_account_id(db)
+    if legacy is None:
+        return int(account_id) == 1
+    return int(account_id) == legacy
+
+
+def read_setting(db, key, account_id=None):
+    if account_id is None or key not in ACCOUNT_KEYS:
+        return state_get(db, key)
+    # The first account keeps the original keys, so a direct state_set still applies.
+    if mirrors_bare_settings(db, account_id):
+        bare = state_get(db, key)
+        if bare is not None:
+            return bare
+    return state_get(db, scoped_state_key(account_id, key))
+
+
+def write_setting(db, key, value, account_id=None):
+    if account_id is None or key not in ACCOUNT_KEYS:
+        state_set(db, key, value)
+        return
+    state_set(db, scoped_state_key(account_id, key), value)
+    if mirrors_bare_settings(db, account_id):
+        state_set(db, key, value)
+
+
+def bind_account_bar(accounts, selected_id):
+    copied = []
+    for row in accounts or []:
+        if isinstance(row, dict):
+            copied.append(dict(row))
+        else:
+            copied.append({key: row[key] for key in row.keys()})
+    _ACCOUNT_BAR.accounts = copied
+    _ACCOUNT_BAR.selected_id = selected_id
+
+
+def clear_account_bar():
+    _ACCOUNT_BAR.accounts = None
+    _ACCOUNT_BAR.selected_id = None
+
+
+def bind_request_accounts():
+    try:
+        with db_session() as db:
+            bind_account_bar(list_accounts(db, active_only=True), selected_account_id(db))
+    except Exception:
+        clear_account_bar()
+
+
+def account_label(row):
+    name = (row.get("page_name") if isinstance(row, dict) else row["page_name"]) or "Page"
+    username = (row.get("ig_username") if isinstance(row, dict) else row["ig_username"]) or ""
+    if username:
+        return f"{name} · @{username}"
+    return name
+
+
+def account_switch_html(title):
+    accounts = getattr(_ACCOUNT_BAR, "accounts", None) or []
+    if not accounts:
+        return ""
+    if title in {"Create post", "Compose"}:
+        nxt = "/schedule"
+    elif title in {"Planning", "Schedule"}:
+        nxt = "/schedule"
+    else:
+        nxt = "/"
+    selected = getattr(_ACCOUNT_BAR, "selected_id", None)
+    options = []
+    for row in accounts:
+        label = account_label(row)
+        chosen = " selected" if row.get("id") == selected else ""
+        options.append(
+            f'<option value="{int(row["id"])}"{chosen}>{html.escape(label)}</option>'
+        )
+    return (
+        '<form class="account-switch" method="post" action="/account">'
+        '<select name="account_id" aria-label="Account">'
+        + "".join(options)
+        + "</select>"
+        + f'<input type="hidden" name="next" value="{html.escape(nxt)}">'
+        + '<button type="submit">Open</button></form>'
+    )
+
+
+def post_on_account(db, post_id, account_id):
+    if account_id is None:
+        return True
+    if not str(post_id).isdigit():
+        return False
+    row = db.execute("SELECT account_id FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if row is None:
+        return False
+    return int(row["account_id"] or 1) == int(account_id)
+
+
+def remember_media(db, name, account_id):
+    if not name or account_id is None:
+        return
+    safe = Path(name).name
+    if not re.fullmatch(r"[0-9a-f]{16}\.[A-Za-z0-9]+", safe):
+        return
+    db.execute(
+        """
+        INSERT INTO media_file (name, account_id) VALUES (?, ?)
+        ON CONFLICT(name) DO NOTHING
+        """,
+        (safe, int(account_id)),
+    )
+    db.commit()
+
+
+def media_allowed(db, name, account_id):
+    if not name or account_id is None:
+        return True
+    row = db.execute(
+        "SELECT account_id FROM media_file WHERE name = ?",
+        (Path(name).name,),
+    ).fetchone()
+    if row is None:
+        return True
+    return int(row["account_id"]) == int(account_id)
+
+
+def resolved_folder(raw):
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return text
+
+
+def folder_taken(db, raw, account_id):
+    target = resolved_folder(raw)
+    if not target:
+        return False
+    for other in list_accounts(db, active_only=False):
+        if account_id is not None and int(other["id"]) == int(account_id):
+            continue
+        for key in ("reel_inbox", "music_dir"):
+            if resolved_folder(read_setting(db, key, other["id"])) == target:
+                return True
+    return False
+
+
 def insert_post(
     db,
     caption,
@@ -532,17 +934,20 @@ def insert_post(
     prepare_note="",
     cover_ms=None,
     frame_ms="",
+    account_id=None,
 ):
     if status not in {"queued", "draft"}:
         raise ValueError("A new post has to be queued or a draft.")
+    if account_id is None:
+        account_id = selected_account_id(db) or 1
     moment = now_iso()
     cursor = db.execute(
         """
         INSERT INTO post (
             caption, media_path, media_kind, public_image_url, networks,
             publish_at, status, created_at, updated_at, tags, audio_label,
-            source_name, hook, prepare_note, cover_ms, frame_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_name, hook, prepare_note, cover_ms, frame_ms, account_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             caption,
@@ -561,6 +966,7 @@ def insert_post(
             prepare_note or "",
             cover_ms,
             frame_ms or "",
+            int(account_id),
         ),
     )
     post_id = cursor.lastrowid
@@ -763,6 +1169,7 @@ def duplicate_post(db, post_id):
     if row is None:
         return None
     networks = [item for item in (row["networks"] or "").split(",") if item]
+    owned = row["account_id"] if "account_id" in row.keys() else None
     new_id = insert_post(
         db,
         row["caption"],
@@ -779,6 +1186,7 @@ def duplicate_post(db, post_id):
         prepare_note=row["prepare_note"] if "prepare_note" in row.keys() else "",
         cover_ms=row["cover_ms"] if "cover_ms" in row.keys() else None,
         frame_ms=row["frame_ms"] if "frame_ms" in row.keys() else "",
+        account_id=owned,
     )
     copy_post_frames(row["id"], new_id, row["frame_ms"] if "frame_ms" in row.keys() else "")
     return new_id
@@ -884,7 +1292,7 @@ def list_reels(raw, limit=24):
     return names, None
 
 
-def list_library():
+def list_library(db=None, account_id=None):
     if not MEDIA_DIR.is_dir():
         return []
     found = []
@@ -893,9 +1301,21 @@ def list_library():
     for path in files:
         if re.fullmatch(r"[0-9a-f]{16}\.[A-Za-z0-9]+", path.name):
             found.append(path.name)
-        if len(found) == 8:
-            break
-    return found
+    if db is None or account_id is None:
+        return found[:8]
+    owned = {
+        row["name"]
+        for row in db.execute("SELECT name FROM media_file WHERE account_id = ?", (int(account_id),))
+    }
+    for row in db.execute(
+        """
+        SELECT media_path FROM post
+        WHERE account_id = ? AND media_path IS NOT NULL AND media_path != ''
+        """,
+        (int(account_id),),
+    ):
+        owned.add(row["media_path"])
+    return [name for name in found if name in owned][:8]
 
 
 def safe_music_root(raw):
@@ -920,8 +1340,8 @@ def parse_volume(raw, default):
     return max(0, min(100, value))
 
 
-def stored_volume(db, key, default):
-    return parse_volume(state_get(db, key), default)
+def stored_volume(db, key, default, account_id=None):
+    return parse_volume(read_setting(db, key, account_id), default)
 
 
 def track_files(root):
@@ -939,10 +1359,10 @@ def track_files(root):
     return found
 
 
-def track_index(db, count):
+def track_index(db, count, account_id=None):
     if count <= 0:
         return 0
-    raw = state_get(db, "music_next") or "0"
+    raw = read_setting(db, "music_next", account_id) or "0"
     try:
         index = int(raw)
     except ValueError:
@@ -950,18 +1370,148 @@ def track_index(db, count):
     return index % count
 
 
-def choose_track(root, db):
+def music_mode(db, account_id=None):
+    raw = (read_setting(db, "music_mode", account_id) or "order").strip()
+    if raw not in {"order", "random", "match"}:
+        return "order"
+    return raw
+
+
+def music_mix_on(db, account_id=None):
+    """Missing and any value other than 1 leave the reel's own audio in place."""
+    return read_setting(db, "music_mix", account_id) == "1"
+
+
+def choose_track(root, db, account_id=None, avoid=None):
     files = track_files(root)
     if not files:
         return None
-    return files[track_index(db, len(files))]
+    if music_mode(db, account_id) == "order":
+        return files[track_index(db, len(files), account_id)]
+    skipped = {str(name) for name in (avoid or [])}
+    pool = [item for item in files if item.name not in skipped] or files
+    return random.choice(pool)
 
 
-def advance_track(db, root):
+def advance_track(db, root, account_id=None):
     count = len(track_files(root))
     if count <= 0:
         return
-    state_set(db, "music_next", str((track_index(db, count) + 1) % count))
+    write_setting(db, "music_next", str((track_index(db, count, account_id) + 1) % count), account_id)
+
+
+def song_choices(tracks):
+    """Keep the prompt small. A long folder is sampled evenly across name order."""
+    files = list(tracks or [])
+    if len(files) <= MATCH_SONG_LIMIT:
+        return files
+    step = (len(files) - 1) / (MATCH_SONG_LIMIT - 1)
+    picked = []
+    seen = set()
+    for index in range(MATCH_SONG_LIMIT):
+        choice = files[min(len(files) - 1, int(round(index * step)))]
+        if choice.name in seen:
+            continue
+        seen.add(choice.name)
+        picked.append(choice)
+    return picked
+
+
+_LOUDNESS = {}
+
+
+def track_energy_label(path):
+    path = Path(path)
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return ""
+    if key in _LOUDNESS:
+        return _LOUDNESS[key]
+    label = ""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-nostdin", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+                check=False,
+                capture_output=True,
+                timeout=8,
+            )
+            text = (result.stderr or b"").decode(errors="replace")
+            found = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", text)
+            if found:
+                mean = float(found.group(1))
+                if mean >= -16:
+                    label = "driving"
+                elif mean >= -28:
+                    label = "medium"
+                else:
+                    label = "calm"
+        except (subprocess.SubprocessError, OSError, ValueError):
+            label = ""
+    _LOUDNESS[key] = label
+    return label
+
+
+def named_track(tracks, wanted):
+    cleaned = " ".join(str(wanted or "").replace("\\", "/").split())
+    name = Path(cleaned).name
+    if not name or name in {".", ".."}:
+        return None
+    by_name = {path.name: path for path in tracks}
+    if name in by_name:
+        return by_name[name]
+    folded = [path for item, path in by_name.items() if item.lower() == name.lower()]
+    if len(folded) == 1:
+        return folded[0]
+    return None
+
+
+def match_track(video_path, tracks, asker=None):
+    """Ask gemma4 which saved song fits this reel. The queue thread never calls this."""
+    choices = song_choices(tracks)
+    if not choices:
+        return None
+    lines = []
+    for path in choices:
+        bits = [" ".join(path.name.split())]
+        seconds = media_seconds(path)
+        if seconds:
+            total = int(seconds)
+            bits.append(f"{total // 60}:{total % 60:02d}")
+        energy = track_energy_label(path)
+        if energy:
+            bits.append(energy)
+        lines.append(" | ".join(bits))
+    frames = []
+    try:
+        grabbed = grab_frames(video_path)
+    except (OSError, subprocess.SubprocessError):
+        grabbed = []
+    if grabbed:
+        indexes = {0, len(grabbed) // 2, len(grabbed) - 1}
+        frames = [grabbed[index][1] for index in sorted(indexes)]
+    prompt = (
+        "You are choosing background music for one short reel. "
+        "The attached pictures are frames from that reel, in time order. "
+        "Pick the one song that fits the pace and the mood. "
+        "A calm or quiet reel needs a calmer song. A fast or busy reel needs a driving song. "
+        "The file name is a hint when it describes the music. "
+        'Reply with JSON only: {"song": "exact-file-name"}. '
+        "Copy the song value from this list:\n"
+        + "\n".join(f"- {line}" for line in lines)
+    )
+    asker = asker or ollama_chat
+    try:
+        parsed = asker(prompt, frames or None)
+    except Exception as error:
+        print("music:", scrub(error), file=sys.stderr)
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return named_track(choices, parsed.get("song"))
 
 
 def probe_value(path, args):
@@ -1062,8 +1612,10 @@ def mix_into_media(video_path, audio_path, music_volume, video_volume):
     return stored, None
 
 
-def make_reel_draft(db, filename, publish_at=None):
-    root, error = safe_reel_root(state_get(db, "reel_inbox"))
+def make_reel_draft(db, filename, publish_at=None, account_id=None, avoid_tracks=None):
+    if account_id is None:
+        account_id = selected_account_id(db)
+    root, error = safe_reel_root(read_setting(db, "reel_inbox", account_id))
     if error:
         return None, error
     if root is None:
@@ -1076,18 +1628,30 @@ def make_reel_draft(db, filename, publish_at=None):
         return None, "That file is not in the reel folder."
     if source.stat().st_size > MAX_UPLOAD:
         return None, "That file is larger than 100 MB."
-    music_root, music_error = safe_music_root(state_get(db, "music_dir"))
-    if music_error:
-        return None, music_error
+    digest = reel_frame_hash(source)
+    if digest and reel_hash_taken(db, account_id or 1, digest):
+        return None, "This reel looks like one already used."
     label = ""
+    track = None
+    if music_mix_on(db, account_id):
+        music_root, music_error = safe_music_root(read_setting(db, "music_dir", account_id))
+        if music_error:
+            return None, music_error
+    else:
+        music_root = None
+    mode = music_mode(db, account_id)
     if music_root is None:
         stored, kind = save_upload({"filename": safe, "data": source.read_bytes()})
     else:
-        music_volume = stored_volume(db, "music_volume", 80)
-        video_volume = stored_volume(db, "video_volume", 40)
+        music_volume = stored_volume(db, "music_volume", 80, account_id)
+        video_volume = stored_volume(db, "video_volume", 40, account_id)
         if music_volume == 0 and video_volume == 0:
             return None, "Set a volume above 0 for the song or the original audio."
-        track = choose_track(music_root, db)
+        tracks = track_files(music_root)
+        matched = None
+        if mode == "match":
+            matched = match_track(source, tracks)
+        track = matched or choose_track(music_root, db, account_id, avoid=avoid_tracks)
         if track is None:
             return None, "The music folder has no audio files."
         stored, error = mix_into_media(source, track, music_volume, video_volume)
@@ -1095,8 +1659,12 @@ def make_reel_draft(db, filename, publish_at=None):
             return None, error
         kind = "video"
         label = f"{track.name} · music {music_volume} · original {video_volume}"
-        advance_track(db, music_root)
+        if mode == "match" and matched is None:
+            label = f"{label} · {SONG_FALLBACK}"
+        if mode == "order":
+            advance_track(db, music_root, account_id)
     networks = ["facebook", "instagram"]
+    owner = account_id or 1
     post_id = insert_post(
         db,
         "",
@@ -1108,7 +1676,14 @@ def make_reel_draft(db, filename, publish_at=None):
         status="draft",
         audio_label=label,
         source_name=safe,
+        account_id=owner,
     )
+    remember_media(db, stored, owner)
+    if digest:
+        db.execute("UPDATE post SET frame_hash = ? WHERE id = ?", (digest, post_id))
+        db.commit()
+    if avoid_tracks is not None and track is not None:
+        avoid_tracks.append(track.name)
     return post_id, None
 
 
@@ -1156,10 +1731,19 @@ def next_open_times(hours, taken, count, now=None):
     return found
 
 
-def taken_minutes(db):
-    rows = db.execute(
-        "SELECT publish_at FROM post WHERE status != 'cancelled' AND publish_at IS NOT NULL"
-    ).fetchall()
+def taken_minutes(db, account_id=None):
+    if account_id is None:
+        rows = db.execute(
+            "SELECT publish_at FROM post WHERE status != 'cancelled' AND publish_at IS NOT NULL"
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT publish_at FROM post
+            WHERE status != 'cancelled' AND publish_at IS NOT NULL AND account_id = ?
+            """,
+            (int(account_id),),
+        ).fetchall()
     taken = set()
     for row in rows:
         moment = parse_iso(row["publish_at"])
@@ -1168,15 +1752,28 @@ def taken_minutes(db):
     return taken
 
 
-def drafted_sources(db):
-    rows = db.execute(
-        "SELECT source_name FROM post WHERE status != 'cancelled' AND source_name != ''"
-    ).fetchall()
+def drafted_sources(db, account_id=None):
+    if account_id is None:
+        rows = db.execute(
+            "SELECT source_name FROM post WHERE status != 'cancelled' AND source_name != ''"
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT source_name FROM post
+            WHERE status != 'cancelled' AND source_name != '' AND account_id = ?
+            """,
+            (int(account_id),),
+        ).fetchall()
     return {row["source_name"] for row in rows}
 
 
-def best_labels_from_db(db):
-    row = db.execute("SELECT payload_json FROM metric_snapshot WHERE id = 1").fetchone()
+def best_labels_from_db(db, account_id=None):
+    snapshot_id = account_id if account_id is not None else (selected_account_id(db) or 1)
+    row = db.execute(
+        "SELECT payload_json FROM metric_snapshot WHERE id = ?",
+        (snapshot_id,),
+    ).fetchone()
     if row is None:
         return []
     try:
@@ -1187,13 +1784,15 @@ def best_labels_from_db(db):
     return labels
 
 
-def fill_reels(db, count, labels, slots, now=None, progress=None):
+def fill_reels(db, count, labels, slots, now=None, progress=None, account_id=None):
     try:
         wanted = int(count)
     except (TypeError, ValueError):
         wanted = 7
     wanted = max(1, min(wanted, 14))
-    inbox = state_get(db, "reel_inbox") or ""
+    if account_id is None:
+        account_id = selected_account_id(db)
+    inbox = read_setting(db, "reel_inbox", account_id) or ""
     root, error = safe_reel_root(inbox)
     if error:
         return [], [{"file": "", "error": error}]
@@ -1204,13 +1803,17 @@ def fill_reels(db, count, labels, slots, now=None, progress=None):
         return [], [{"file": "", "error": error}]
     if not names:
         return [], [{"file": "", "error": "The reel folder has no videos."}]
-    candidates = [name for name in names if name not in drafted_sources(db)]
+    candidates = [name for name in names if name not in drafted_sources(db, account_id)]
     if not candidates:
         return [], [{"file": "", "error": "Every video in the folder already has a draft."}]
+    mode = music_mode(db, account_id)
+    if music_mix_on(db, account_id) and mode == "random":
+        random.shuffle(candidates)
     hours = placement_hours(labels, slots)
-    taken = taken_minutes(db)
+    taken = taken_minutes(db, account_id)
     created = []
     skipped = []
+    used_songs = []
     for name in candidates:
         if len(created) >= wanted:
             break
@@ -1230,7 +1833,9 @@ def fill_reels(db, count, labels, slots, now=None, progress=None):
                 "created": list(created),
                 "skipped": list(skipped),
             })
-        post_id, draft_error = make_reel_draft(db, name, publish_at=publish_at)
+        post_id, draft_error = make_reel_draft(
+            db, name, publish_at=publish_at, account_id=account_id, avoid_tracks=used_songs,
+        )
         if draft_error:
             skipped.append({"file": name, "error": draft_error})
             continue
@@ -1266,6 +1871,25 @@ def outgoing_caption(post):
         suffix = " ".join(extra)
         text = f"{text}\n\n{suffix}" if text else suffix
     return text[:CAPTION_LIMIT]
+
+
+def instagram_caption(post):
+    """Instagram caption without the hashtag block. Those go out as the first comment."""
+    return combined_text(post_field(post, "hook", ""), post_field(post, "caption", ""))[:CAPTION_LIMIT]
+
+
+def hashtag_comment(post):
+    full = outgoing_caption(post)
+    body = instagram_caption(post)
+    if not body:
+        extra = full.strip()
+    elif full.startswith(body):
+        extra = full[len(body):].strip()
+    else:
+        extra = ""
+    if not extra.startswith("#"):
+        return ""
+    return extra[:2200]
 
 
 def cover_offset(post):
@@ -1409,6 +2033,139 @@ def speech_excerpt(path):
     return None
 
 
+def transcribe_speech(wav_bytes):
+    """Words spoken in the excerpt. Empty when Whisper is not installed."""
+    try:
+        model_ready = WHISPER_BIN.is_file() and WHISPER_MODEL.is_file() and WHISPER_MODEL.stat().st_size == WHISPER_BYTES
+    except OSError:
+        model_ready = False
+    if not wav_bytes or len(wav_bytes) < 8000 or not model_ready:
+        return ""
+    work = Path(tempfile.mkdtemp(prefix="pp-whisper-"))
+    wav = work / "speech.wav"
+    try:
+        wav.write_bytes(wav_bytes)
+        result = subprocess.run(
+            [
+                str(WHISPER_BIN), "-m", str(WHISPER_MODEL), "-f", str(wav),
+                "-np", "-nt", "-l", "auto", "-ng", "-t", "4",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=90,
+            env={**os.environ, "LD_LIBRARY_PATH": str(WHISPER_BIN.parent)},
+        )
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    text = (result.stdout or b"").decode(errors="replace")
+    return " ".join(text.split())[:800]
+
+
+def image_dhash(data):
+    if not data:
+        return ""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return ""
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        return ""
+    small = cv2.resize(image, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = small[:, 1:] > small[:, :-1]
+    value = 0
+    for bit in diff.flatten():
+        value = (value << 1) | int(bool(bit))
+    return f"{value:016x}"
+
+
+def hash_distance(left, right):
+    try:
+        return (int(str(left), 16) ^ int(str(right), 16)).bit_count()
+    except (TypeError, ValueError):
+        return 64
+
+
+def reel_frame_hash(path):
+    seconds = media_seconds(path) or 1
+    data = grab_frame_bytes(path, int(max(seconds, 0) * 500)) or grab_frame_bytes(path, 0)
+    return image_dhash(data)
+
+
+def reel_hash_taken(db, account_id, digest):
+    if not digest or account_id is None:
+        return False
+    rows = db.execute(
+        """
+        SELECT frame_hash FROM post
+        WHERE status != 'cancelled' AND frame_hash != '' AND account_id = ?
+        """,
+        (int(account_id),),
+    ).fetchall()
+    return any(hash_distance(digest, row["frame_hash"]) <= HASH_CLOSE for row in rows)
+
+
+def parse_silence_edges(text, duration):
+    """Leading and trailing quiet, in seconds. Middle quiet stays."""
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    starts = [float(item) for item in re.findall(r"silence_start:\s*([0-9.]+)", text or "")]
+    ends = [float(item) for item in re.findall(r"silence_end:\s*([0-9.]+)", text or "")]
+    lead = 0.0
+    trail = 0.0
+    for index, start in enumerate(starts):
+        end = ends[index] if index < len(ends) else duration
+        if start <= 0.08:
+            lead = max(lead, end)
+        if end >= duration - 0.08:
+            trail = max(trail, duration - start)
+    if lead < 0.35:
+        lead = 0.0
+    if trail < 0.35:
+        trail = 0.0
+    if duration - lead - trail < 1:
+        return 0.0, 0.0
+    return lead, trail
+
+
+def trim_edge_silence(path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return ""
+    seconds = media_seconds(path)
+    if not seconds or seconds < 2:
+        return ""
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-i", str(path),
+                "-af", "silencedetect=noise=-35dB:d=0.35",
+                "-f", "null", "-",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    log = (result.stderr or b"").decode(errors="replace")
+    lead, trail = parse_silence_edges(log, seconds)
+    if lead <= 0 and trail <= 0:
+        return ""
+    try:
+        rewrite_kept(path, [(lead, max(lead + 0.2, seconds - trail))])
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return ""
+    where = " and ".join(part for part, flag in (("the start", lead), ("the end", trail)) if flag)
+    return f"Trimmed quiet at {where}."
+
+
 def parse_model_json(message):
     if isinstance(message, dict):
         return message
@@ -1440,11 +2197,13 @@ def ollama_chat(prompt, images):
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    try:
-        with urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
-            body = json.loads(response.read().decode(errors="replace"))
-    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as error:
-        raise RuntimeError(scrub(error)) from None
+    reply_first = bool(getattr(_REPLY_FIRST, "on", False))
+    with MODEL_GATE.hold(reply=reply_first):
+        try:
+            with urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+                body = json.loads(response.read().decode(errors="replace"))
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(scrub(error)) from None
     content = ""
     if isinstance(body, dict):
         content = (body.get("message") or {}).get("content") or ""
@@ -1460,17 +2219,21 @@ def cover_prompt(count):
     )
 
 
-def caption_prompt(voice, liked):
+def caption_prompt(voice, liked, spoken=""):
     voice_line = ""
     if (voice or "").strip():
         voice_line = "Write in this voice: " + " ".join(voice.split())[:800] + " "
     liked_line = ""
     if liked:
         liked_line = "These hashtags already earned likes on this account: " + " ".join(f"#{tag}" for tag in liked) + ". "
+    spoken_line = ""
+    if (spoken or "").strip():
+        spoken_line = "Words spoken in the reel: " + " ".join(spoken.split())[:800] + " "
     return (
         "Write a short Instagram Reel. "
         + voice_line
         + liked_line
+        + spoken_line
         + "Use the cover image and the short audio clip when they are attached. "
         'Reply with JSON only: {"hook": "", "caption": "", "tags": ["tag"]}. '
         "hook is one short line. caption is the post text without repeating the hook. "
@@ -1478,15 +2241,81 @@ def caption_prompt(voice, liked):
     )
 
 
-def liked_tags(db):
+def match_prompt(hook, caption):
+    return (
+        "You are checking an Instagram caption against the attached frames. "
+        "matches is false only when the words describe a place, object, or action that is not in the frames. "
+        'Reply with JSON only: {"matches": true}\n\n'
+        f"Hook: {hook}\nCaption: {caption}"
+    )
+
+
+def caption_matches(verdict):
+    if not isinstance(verdict, dict) or "matches" not in verdict:
+        return True
+    value = verdict.get("matches")
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no"}
+    return bool(value)
+
+
+def strong_captions(db, account_id, limit=8):
+    if account_id is None:
+        return []
     rows = db.execute(
         """
-        SELECT post.tags AS tags, post.caption AS caption
+        SELECT post.hook AS hook, post.caption AS caption, MAX(COALESCE(delivery.likes, 0)) AS likes
         FROM post
         JOIN delivery ON delivery.post_id = post.id
-        WHERE COALESCE(delivery.likes, 0) > 0
-        """
+        WHERE post.account_id = ? AND COALESCE(delivery.likes, 0) > 0
+        GROUP BY post.id
+        ORDER BY likes DESC, post.id DESC
+        LIMIT ?
+        """,
+        (int(account_id), int(limit)),
     ).fetchall()
+    lines = []
+    for row in rows:
+        text = " ".join(combined_text(row["hook"], row["caption"]).split())[:240]
+        if text:
+            lines.append(text)
+    return lines
+
+
+def voice_from_captions(lines):
+    prompt = (
+        "Write a voice note for future Instagram captions. "
+        "Describe the rhythm, the words to keep using, and the words to avoid. "
+        "Base it only on these captions that earned likes. "
+        'Reply with JSON only: {"voice": ""}\n\n'
+        + "\n".join(f"- {line}" for line in lines)
+    )
+    parsed = ollama_chat(prompt, None)
+    if not isinstance(parsed, dict):
+        return ""
+    return " ".join(str(parsed.get("voice") or "").split())[:800]
+
+
+def liked_tags(db, account_id=None):
+    if account_id is None:
+        rows = db.execute(
+            """
+            SELECT post.tags AS tags, post.caption AS caption
+            FROM post
+            JOIN delivery ON delivery.post_id = post.id
+            WHERE COALESCE(delivery.likes, 0) > 0
+            """
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT post.tags AS tags, post.caption AS caption
+            FROM post
+            JOIN delivery ON delivery.post_id = post.id
+            WHERE COALESCE(delivery.likes, 0) > 0 AND post.account_id = ?
+            """,
+            (int(account_id),),
+        ).fetchall()
     found = []
     for row in rows:
         for item in clean_tags(row["tags"] or ""):
@@ -1579,8 +2408,345 @@ def store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, n
     return True
 
 
+_FACE_DETECTOR = None
+
+
+def yunet_detector(width, height):
+    global _FACE_DETECTOR
+    import cv2
+    if not YUNET_PATH.is_file():
+        raise RuntimeError("The face model is missing.")
+    if _FACE_DETECTOR is None:
+        _FACE_DETECTOR = cv2.FaceDetectorYN.create(
+            str(YUNET_PATH), "", (int(width), int(height)), 0.8, 0.3, 5000,
+        )
+    _FACE_DETECTOR.setInputSize((int(width), int(height)))
+    return _FACE_DETECTOR
+
+
+def align_frame(image):
+    import cv2
+    height, width = image.shape[:2]
+    width = max(32, (width // 32) * 32)
+    height = max(32, (height // 32) * 32)
+    if (image.shape[1], image.shape[0]) != (width, height):
+        image = cv2.resize(image, (width, height))
+    return image
+
+
+def sample_kind(image):
+    """'bad' is two or more faces. 'odd' needs a closer look. 'clear' is one steady face."""
+    frame = align_frame(image)
+    _count, rows = yunet_detector(frame.shape[1], frame.shape[0]).detect(frame)
+    if rows is None or len(rows) == 0:
+        return "odd"
+    if len(rows) >= 2:
+        return "bad"
+    row = rows[0]
+    box_x, box_y, box_w, box_h = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+    score = float(row[14]) if len(row) > 14 else 1.0
+    width, height = frame.shape[1], frame.shape[0]
+    clipped_x = box_x <= 1 or box_x + box_w >= width - 1
+    clipped_y = box_y <= 1 or box_y + box_h >= height - 1
+    tiny = box_w < width * 0.08 or box_h < height * 0.08
+    if score < 0.85 or tiny or (clipped_x and clipped_y):
+        return "odd"
+    return "clear"
+
+
+def bad_stretches(flags):
+    """Index pairs, end exclusive. One bad sample is not a stretch."""
+    found = []
+    start = None
+    for index, flag in enumerate(flags):
+        if flag and start is None:
+            start = index
+        elif not flag and start is not None:
+            if index - start >= 2:
+                found.append((start, index))
+            start = None
+    if start is not None and len(flags) - start >= 2:
+        found.append((start, len(flags)))
+    return found
+
+
+def keep_spans(flags, duration, fps=QC_FPS):
+    """Return ('keep'|'cut'|'leave', spans, note). A cut drops only confirmed stretches."""
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        duration = 0
+    step = 1.0 / fps
+    cuts = []
+    bad = 0.0
+    for start, end in bad_stretches(flags):
+        cut_start = start * step
+        cut_end = min(duration, end * step)
+        if cut_end - cut_start <= 0:
+            continue
+        cuts.append((cut_start, cut_end))
+        bad += cut_end - cut_start
+    if not cuts:
+        return "keep", [], ""
+    if duration <= 0 or bad / duration > QC_BAD_SHARE or duration - bad < 1:
+        return "leave", [], "Too much of this reel looks bad, so the video was left as it is."
+    keeps = []
+    cursor = 0.0
+    for start, end in cuts:
+        if start - cursor >= 0.05:
+            keeps.append((round(cursor, 3), round(start, 3)))
+        cursor = end
+    if duration - cursor >= 0.05:
+        keeps.append((round(cursor, 3), round(duration, 3)))
+    if not keeps:
+        return "leave", [], "Too much of this reel looks bad, so the video was left as it is."
+    shown = f"{bad:.1f}".rstrip("0").rstrip(".")
+    return "cut", keeps, f"Cut {shown} seconds that showed two people or a broken face."
+
+
+def look_indexes(start, end):
+    """Every frame in an odd stretch. The look budget stops the pass when it is full."""
+    if end <= start:
+        return []
+    return list(range(start, end))
+
+
+def judge_samples(kinds, jpegs, ask, limit):
+    """Mark a whole odd stretch bad when any looked-at frame in it is broken."""
+    flags = [kind == "bad" for kind in kinds]
+    looks = 0
+    unchecked = 0
+    index = 0
+    count = len(kinds)
+    while index < count:
+        if kinds[index] != "odd" or flags[index]:
+            index += 1
+            continue
+        end = index
+        while end < count and kinds[end] == "odd" and not flags[end]:
+            end += 1
+        broken = False
+        for pick in look_indexes(index, end):
+            if looks >= limit:
+                unchecked += 1
+                continue
+            try:
+                broken = broken or bool(ask(jpegs[pick]))
+            except Exception as error:
+                print("prepare:", scrub(error), file=sys.stderr)
+                unchecked += 1
+            else:
+                looks += 1
+        if broken:
+            for cursor in range(index, end):
+                flags[cursor] = True
+        index = end
+    return flags, unchecked
+
+
+def parse_bad_flag(text):
+    matches = list(re.finditer(r"\{[^{}]*\}", str(text or "")))
+    if not matches:
+        raise RuntimeError("The reel check did not return an answer.")
+    try:
+        parsed = json.loads(matches[-1].group(0))
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The reel check did not return an answer.") from error
+    if not isinstance(parsed, dict) or "bad" not in parsed:
+        raise RuntimeError("The reel check did not return an answer.")
+    return bool(parsed["bad"])
+
+
+def qwen_frame_bad(jpeg):
+    payload = {
+        "model": QC_MODEL,
+        "stream": False,
+        "format": "json",
+        "think": False,
+        "keep_alive": "3m",
+        "messages": [{
+            "role": "user",
+            "content": QC_PROMPT,
+            "images": [base64.b64encode(jpeg).decode("ascii")],
+        }],
+        "options": {"temperature": 0, "num_predict": 300},
+    }
+    request = Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with MODEL_GATE.hold(reply=False):
+        try:
+            with urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+                body = json.loads(response.read().decode(errors="replace"))
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(scrub(error)) from None
+    message = body.get("message") if isinstance(body, dict) else {}
+    content = (message or {}).get("content") or ""
+    if not str(content).strip():
+        content = (message or {}).get("thinking") or ""
+    return parse_bad_flag(content)
+
+
+def read_reel_samples(path):
+    import cv2
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not available")
+    if not YUNET_PATH.is_file():
+        raise RuntimeError("The face model is missing.")
+    work = Path(tempfile.mkdtemp(prefix="pp-qc-"))
+    try:
+        subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-y",
+                "-i", str(path),
+                "-vf", f"fps={QC_FPS},scale=320:-2",
+                "-q:v", "5",
+                str(work / "f-%04d.jpg"),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=120,
+        )
+        files = sorted(work.glob("f-*.jpg"))
+        if not files:
+            raise RuntimeError("The reel check found no frames.")
+        kinds = []
+        jpegs = []
+        for item in files:
+            data = item.read_bytes()
+            image = cv2.imread(str(item))
+            if image is None:
+                kinds.append("clear")
+            else:
+                kinds.append(sample_kind(image))
+            jpegs.append(data)
+        return kinds, jpegs
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def rewrite_kept(path, keeps):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not available")
+    has_audio = file_has_audio(path)
+    chains = []
+    labels = []
+    for index, (start, end) in enumerate(keeps):
+        chains.append(
+            f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{index}]"
+        )
+        if has_audio:
+            chains.append(
+                f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{index}]"
+            )
+            labels.append(f"[v{index}][a{index}]")
+        else:
+            labels.append(f"[v{index}]")
+    if has_audio:
+        chains.append(f"{''.join(labels)}concat=n={len(keeps)}:v=1:a=1[v][a]")
+        maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    else:
+        chains.append(f"{''.join(labels)}concat=n={len(keeps)}:v=1:a=0[v]")
+        maps = ["-map", "[v]"]
+    dest = path.parent / (".qc-" + secrets.token_hex(4) + ".mp4")
+    command = [
+        ffmpeg, "-nostdin", "-y",
+        "-i", str(path),
+        "-filter_complex", ";".join(chains),
+        *maps,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(dest),
+    ]
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, timeout=180)
+    except (subprocess.SubprocessError, OSError) as error:
+        if dest.is_file():
+            dest.unlink()
+        raise RuntimeError(str(error)) from error
+    size = dest.stat().st_size if dest.is_file() else 0
+    if result.returncode != 0 or size < 32 or size > MAX_UPLOAD:
+        if dest.is_file():
+            dest.unlink()
+        detail = (result.stderr or b"").decode(errors="replace")[-400:]
+        raise RuntimeError(detail or "ffmpeg failed")
+    os.chmod(dest, 0o600)
+    os.replace(dest, path)
+    os.chmod(path, 0o600)
+
+
+def check_reel(path, ask=None):
+    """Cut bad stretches from a media copy. The reel folder is never this path."""
+    path = Path(path)
+    try:
+        inside = path.resolve().parent == MEDIA_DIR.resolve()
+    except OSError:
+        inside = False
+    if not inside:
+        return "Could not check the reel. The draft is still usable."
+    seconds = media_seconds(path)
+    if not seconds or seconds < 1:
+        return ""
+    ask = ask or qwen_frame_bad
+    try:
+        kinds, jpegs = read_reel_samples(path)
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return "Could not check the reel. The draft is still usable."
+    if len(kinds) < 2:
+        return ""
+    flags, unchecked = judge_samples(kinds, jpegs, ask, QC_MAX_LOOKS)
+    action, keeps, note = keep_spans(flags, seconds)
+    if action == "cut" and unchecked:
+        note = f"{note} Some odd frames were not checked."
+    elif action == "keep" and unchecked:
+        note = "Some odd frames were not checked."
+    if action != "cut":
+        return note
+    try:
+        rewrite_kept(path, keeps)
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return "Could not cut the bad frames. The draft is still usable."
+    return note
+
+
+def jpeg_face_kind(data):
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return ""
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return ""
+    try:
+        return sample_kind(image)
+    except Exception:
+        return ""
+
+
+def pick_cover_index(frames, asker):
+    """Use the one clear face. Gemma breaks a tie, or chooses when none is clear."""
+    kinds = [jpeg_face_kind(data) for _ms, data in frames]
+    clear = [index for index, kind in enumerate(kinds) if kind == "clear"]
+    if len(clear) == 1:
+        return clear[0]
+    pool = clear if len(clear) > 1 else list(range(len(frames)))
+    if len(pool) == 1:
+        return pool[0]
+    choice = asker(cover_prompt(len(pool)), [frames[index][1] for index in pool])
+    picked = chosen_index(choice.get("frame", 0) if isinstance(choice, dict) else 0, len(pool))
+    return pool[picked]
+
+
 def prepare_draft(db, post_id, asker=None):
-    """Pick a cover and a caption for one new draft. The queue thread never calls this."""
+    """Check the media copy, then pick a cover and a caption. The queue thread never calls this."""
     asker = asker or ollama_chat
     row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
     if row is None or row["status"] != "draft":
@@ -1595,10 +2761,19 @@ def prepare_draft(db, post_id, asker=None):
             "The video file is missing. The draft is still usable.",
         )
         return "The video file is missing. The draft is still usable."
-    voice = state_get(db, "voice_note") or ""
-    liked = liked_tags(db)
+    owner = row["account_id"] if "account_id" in row.keys() and row["account_id"] else None
+    voice = read_setting(db, "voice_note", owner) or ""
+    liked = liked_tags(db, owner)
     db.commit()
-    note = ""
+    try:
+        qc_note = check_reel(path) or ""
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        qc_note = "Could not check the reel. The draft is still usable."
+    note = qc_note
+    silence_note = trim_edge_silence(path)
+    if silence_note:
+        note = f"{note} {silence_note}".strip()
     hook = ""
     caption = ""
     tags = ""
@@ -1611,7 +2786,8 @@ def prepare_draft(db, post_id, asker=None):
         frames = []
     if not frames:
         video_still(path, "media:" + path.name, MEDIA_DIR)
-        note = "Could not grab cover frames. The draft is still usable."
+        extra = "Could not grab cover frames. The draft is still usable."
+        note = f"{note} {extra}".strip() if note else extra
         store_prepare_fields(
             db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], row["frame_ms"], note,
         )
@@ -1619,30 +2795,32 @@ def prepare_draft(db, post_id, asker=None):
     for index, (ms, data) in enumerate(frames):
         write_thumb(f"frame:{post_id}:{index}", data)
     frame_ms = ",".join(str(ms) for ms, _data in frames)
-    if not store_prepare_fields(db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], frame_ms, ""):
+    if not store_prepare_fields(db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], frame_ms, note):
         return "That draft is no longer editable."
     chosen = 0
     try:
-        choice = asker(cover_prompt(len(frames)), [data for _ms, data in frames])
-        chosen = chosen_index(choice.get("frame", 0), len(frames))
+        chosen = pick_cover_index(frames, asker)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
         chosen = 0
-        note = "Could not choose a cover. The first frame is used."
+        extra = "Could not choose a cover. The first frame is used."
+        note = f"{note} {extra}".strip() if note else extra
     cover_ms = frames[chosen][0]
     cover_bytes = frames[chosen][1]
     fresh = db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()
     if fresh is None or fresh["status"] != "draft":
         return "That draft is no longer editable."
     images = [cover_bytes]
+    spoken = ""
     try:
         speech = speech_excerpt(path)
     except (OSError, subprocess.SubprocessError):
         speech = None
     if speech:
         images.append(speech)
+        spoken = transcribe_speech(speech)
     try:
-        text = asker(caption_prompt(voice, liked), images)
+        text = asker(caption_prompt(voice, liked, spoken), images)
         hook = " ".join(str(text.get("hook") or "").split())[:180]
         caption = str(text.get("caption") or "").strip()
         tags = ",".join(merge_tags(text.get("tags"), liked))
@@ -1653,6 +2831,21 @@ def prepare_draft(db, post_id, asker=None):
         hook = ""
         caption = ""
         tags = ""
+    if hook or caption:
+        try:
+            verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
+            if not caption_matches(verdict):
+                extra = "The caption may not match this reel."
+                note = f"{note} {extra}".strip() if note else extra
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+    digest = image_dhash(cover_bytes)
+    if digest:
+        db.execute(
+            "UPDATE post SET frame_hash = ? WHERE id = ? AND status = 'draft'",
+            (digest, post_id),
+        )
+        db.commit()
     fresh = db.execute("SELECT status, cover_ms FROM post WHERE id = ?", (post_id,)).fetchone()
     if fresh is None or fresh["status"] != "draft":
         return "That draft is no longer editable."
@@ -1699,7 +2892,7 @@ def choose_frame(db, post_id, index):
     return None
 
 
-def queue_drafts(db, ids, now=None):
+def queue_drafts(db, ids, now=None, account_id=None):
     moment_now = now or datetime.now(timezone.utc)
     if moment_now.tzinfo is None:
         moment_now = moment_now.replace(tzinfo=timezone.utc)
@@ -1714,10 +2907,13 @@ def queue_drafts(db, ids, now=None):
             continue
         seen.add(post_id)
         row = db.execute(
-            "SELECT id, status, publish_at, networks FROM post WHERE id = ?",
+            "SELECT id, status, publish_at, networks, account_id FROM post WHERE id = ?",
             (post_id,),
         ).fetchone()
         if row is None or row["status"] != "draft":
+            skipped.append({"id": post_id, "error": "Only a draft can be queued."})
+            continue
+        if account_id is not None and int(row["account_id"] or 1) != int(account_id):
             skipped.append({"id": post_id, "error": "Only a draft can be queued."})
             continue
         when = parse_iso(row["publish_at"])
@@ -1778,7 +2974,7 @@ def remove_draft_files(db, post_id, media_path, frame_ms):
         unlink_thumb(f"frame:{post_id}:{index}")
 
 
-def delete_drafts(db, ids):
+def delete_drafts(db, ids, account_id=None):
     deleted = []
     skipped = []
     cleanup = []
@@ -1791,10 +2987,13 @@ def delete_drafts(db, ids):
             continue
         seen.add(post_id)
         row = db.execute(
-            "SELECT id, status, media_path, frame_ms FROM post WHERE id = ?",
+            "SELECT id, status, media_path, frame_ms, account_id FROM post WHERE id = ?",
             (post_id,),
         ).fetchone()
         if row is None or row["status"] != "draft":
+            skipped.append({"id": post_id, "error": "Only a draft can be deleted."})
+            continue
+        if account_id is not None and int(row["account_id"] or 1) != int(account_id):
             skipped.append({"id": post_id, "error": "Only a draft can be deleted."})
             continue
         cursor = db.execute("DELETE FROM post WHERE id = ? AND status = 'draft'", (post_id,))
@@ -1810,12 +3009,16 @@ def delete_drafts(db, ids):
     return deleted, skipped
 
 
-def set_prepare_status(db, payload):
-    state_set(db, "prepare_status", json.dumps(payload))
+def set_prepare_status(db, payload, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db)
+    write_setting(db, "prepare_status", json.dumps(payload), account_id)
 
 
-def load_prepare_status(db):
-    raw = state_get(db, "prepare_status")
+def load_prepare_status(db, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db)
+    raw = read_setting(db, "prepare_status", account_id)
     if not raw:
         return None
     try:
@@ -1828,12 +3031,14 @@ def load_prepare_status(db):
 def start_prepare(count):
     if not PREPARE_LOCK.acquire(blocking=False):
         return False
+    account_id = None
     try:
         wanted = 14 if int(count) == 14 else 7
     except (TypeError, ValueError):
         wanted = 7
     try:
         with db_session() as db:
+            account_id = selected_account_id(db)
             set_prepare_status(db, {
                 "stage": "fill",
                 "file": "",
@@ -1842,10 +3047,10 @@ def start_prepare(count):
                 "when": "",
                 "created": [],
                 "skipped": [],
-            })
+            }, account_id)
         thread = threading.Thread(
             target=run_prepare_job,
-            args=(wanted,),
+            args=(wanted, account_id),
             name="personal-poster-prepare",
             daemon=True,
         )
@@ -1861,7 +3066,7 @@ def start_prepare(count):
                     "when": "",
                     "created": [],
                     "skipped": [{"file": "", "error": "The prepare stopped. Run it again."}],
-                })
+                }, account_id)
         except Exception:
             pass
         PREPARE_LOCK.release()
@@ -1869,16 +3074,18 @@ def start_prepare(count):
     return True
 
 
-def run_prepare_job(count):
+def run_prepare_job(count, account_id=None):
     try:
         with db_session() as db:
-            labels = best_labels_from_db(db)
-            slots = parse_slots(state_get(db, "slots") or "")
+            if account_id is None:
+                account_id = selected_account_id(db)
+            labels = best_labels_from_db(db, account_id)
+            slots = parse_slots(read_setting(db, "slots", account_id) or "")
 
             def progress(payload):
-                set_prepare_status(db, payload)
+                set_prepare_status(db, payload, account_id)
 
-            created, skipped = fill_reels(db, count, labels, slots, progress=progress)
+            created, skipped = fill_reels(db, count, labels, slots, progress=progress, account_id=account_id)
             ids = [item["post_id"] for item in created]
             for index, post_id in enumerate(ids):
                 row = db.execute("SELECT source_name FROM post WHERE id = ?", (post_id,)).fetchone()
@@ -1891,7 +3098,7 @@ def run_prepare_job(count):
                     "when": "",
                     "created": created,
                     "skipped": list(skipped),
-                })
+                }, account_id)
                 try:
                     note = prepare_draft(db, post_id)
                 except Exception as error:
@@ -1911,18 +3118,18 @@ def run_prepare_job(count):
                 "when": "",
                 "created": created,
                 "skipped": skipped,
-            })
+            }, account_id)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
         try:
             with db_session() as db:
-                current = load_prepare_status(db) or {}
+                current = load_prepare_status(db, account_id) or {}
                 skipped = list(current.get("skipped") or [])
                 skipped.append({"file": "", "error": "The prepare stopped. Run it again."})
                 current["stage"] = "done"
                 current["file"] = ""
                 current["skipped"] = skipped
-                set_prepare_status(db, current)
+                set_prepare_status(db, current, account_id)
         except Exception:
             pass
     finally:
@@ -1933,14 +3140,18 @@ def clear_stale_prepare():
     if PREPARE_LOCK.locked():
         return
     with db_session() as db:
-        status = load_prepare_status(db)
-        if not status or status.get("stage") not in {"fill", "prepare"}:
-            return
-        skipped = list(status.get("skipped") or [])
-        skipped.append({"file": "", "error": "The prepare stopped. Run it again."})
-        status["stage"] = "done"
-        status["skipped"] = skipped
-        set_prepare_status(db, status)
+        targets = [None]
+        for row in list_accounts(db, active_only=False):
+            targets.append(row["id"])
+        for account_id in targets:
+            status = load_prepare_status(db, account_id)
+            if not status or status.get("stage") not in {"fill", "prepare"}:
+                continue
+            skipped = list(status.get("skipped") or [])
+            skipped.append({"file": "", "error": "The prepare stopped. Run it again."})
+            status["stage"] = "done"
+            status["skipped"] = skipped
+            set_prepare_status(db, status, account_id)
 
 
 def refresh_delivery_counts(db, account):
@@ -1950,9 +3161,11 @@ def refresh_delivery_counts(db, account):
         FROM delivery
         JOIN post ON post.id = delivery.post_id
         WHERE delivery.status = 'published' AND delivery.remote_id IS NOT NULL
+          AND (? IS NULL OR post.account_id = ?)
         ORDER BY post.publish_at DESC
         LIMIT 8
-        """
+        """,
+        (account.get("id"), account.get("id")),
     ).fetchall()
     token = account["page_token"]
     for row in rows:
@@ -1994,20 +3207,42 @@ def comment_is_recent(value, days=14):
     return moment >= datetime.now(timezone.utc) - timedelta(days=days)
 
 
-def comment_targets(db):
-    return db.execute(
+def comment_targets(db, account_id=None):
+    """Published posts to scan for new comments.
+
+    The newest posts are always included. Older posts are included too. When
+    there are more than the scan budget, the older ones rotate so each pass
+    stays short and every post is still reached.
+    """
+    rows = db.execute(
         """
         SELECT delivery.network, delivery.remote_id
         FROM delivery
         JOIN post ON post.id = delivery.post_id
         WHERE delivery.status = 'published' AND delivery.remote_id IS NOT NULL AND delivery.remote_id != ''
+          AND (? IS NULL OR post.account_id = ?)
         ORDER BY post.publish_at DESC
-        LIMIT 8
-        """
+        """,
+        (account_id, account_id),
     ).fetchall()
+    budget = COMMENT_SCAN_NEWEST + COMMENT_SCAN_OLDER
+    if len(rows) <= budget:
+        return rows
+    newest = rows[:COMMENT_SCAN_NEWEST]
+    older = rows[COMMENT_SCAN_NEWEST:]
+    try:
+        start = int(read_setting(db, "comment_scan", account_id) or "0")
+    except ValueError:
+        start = 0
+    count = len(older)
+    start %= count
+    span = min(COMMENT_SCAN_OLDER, count)
+    picked = [older[(start + offset) % count] for offset in range(span)]
+    write_setting(db, "comment_scan", str((start + span) % count), account_id)
+    return list(newest) + picked
 
 
-def fetch_post_comments(network, remote_id, token, page_id, ig_username):
+def fetch_post_comments(network, remote_id, token, page_id, ig_username, recent_only=True):
     if network == "instagram":
         payload, error = graph_optional(
             f"{remote_id}/comments",
@@ -2021,7 +3256,7 @@ def fetch_post_comments(network, remote_id, token, page_id, ig_username):
             if ig_username and username.lower() == str(ig_username).lower():
                 continue
             text = (item.get("text") or "").strip()
-            if not item.get("id") or not text or not comment_is_recent(item.get("timestamp")):
+            if not item.get("id") or not text or (recent_only and not comment_is_recent(item.get("timestamp"))):
                 continue
             found.append(
                 {
@@ -2045,7 +3280,7 @@ def fetch_post_comments(network, remote_id, token, page_id, ig_username):
         if page_id and author == str(page_id):
             continue
         text = (item.get("message") or "").strip()
-        if not item.get("id") or not text or not comment_is_recent(item.get("created_time")):
+        if not item.get("id") or not text or (recent_only and not comment_is_recent(item.get("created_time"))):
             continue
         name = str((item.get("from") or {}).get("name") or "")
         found.append(
@@ -2134,7 +3369,48 @@ def send_comment_reply(network, comment_id, token, message):
     return graph_post(path, token, {"message": message})
 
 
+def like_comment(network, comment_id, account):
+    """Like as the connected account. Instagram uses the user token. Facebook uses the Page token."""
+    if network == "instagram":
+        ig_user_id = account.get("ig_user_id")
+        token = account.get("user_token")
+        if not ig_user_id or not token:
+            raise RuntimeError("Instagram likes need the connected account.")
+        return graph_post(f"{ig_user_id}/likes", token, {"comment_id": comment_id})
+    return graph_post(f"{comment_id}/likes", account["page_token"], {})
+
+
+REPLY_REFUSED = "Meta refused the thank-you. This login can read comments, but it is not allowed to reply yet."
+LIKE_REFUSED = "Meta refused the like. This login can read comments, but it is not allowed to like them yet."
+LIKE_REFUSED_IG = "Meta refused the Instagram like. This login can read comments, but it is not allowed to like them yet."
+LIKE_REFUSED_FB = "Meta refused the Facebook like. This login can read comments, but it is not allowed to like them yet."
+LIKE_FAILED_IG = "Instagram could not save the like. Meta returned an internal error."
+
+
+def object_gone(error):
+    text = str(error).lower()
+    return "does not exist" in text or "unsupported get request" in text
+
+
+def permission_refused(error):
+    if object_gone(error):
+        return False
+    text = str(error).lower()
+    return (
+        "permission" in text
+        or "authorization" in text
+        or "(#10)" in text
+        or "(#200)" in text
+        or "not allowed" in text
+    )
+
+
+def like_refused(error):
+    return permission_refused(error)
+
+
 THANK_FALLBACK = "Okay you win, this comment made my whole day 😂"
+REPLY_WAITING = "Replies are waiting. The local model is not answering."
 STIFF_MARKERS = (
     "kind words",
     "means a lot",
@@ -2192,52 +3468,136 @@ def casual_line(text):
     return cleaned[:220]
 
 
-def thankful_reply(comment_text, author="", network=""):
+def recent_reply_lines(db, account_id, limit=6):
+    rows = db.execute(
+        """
+        SELECT comment_reply.message AS message
+        FROM comment_reply
+        JOIN delivery ON delivery.remote_id = comment_reply.remote_id
+        JOIN post ON post.id = delivery.post_id
+        WHERE post.account_id = ?
+        ORDER BY comment_reply.id DESC
+        LIMIT ?
+        """,
+        (int(account_id), int(limit)),
+    ).fetchall()
+    lines = []
+    for row in rows:
+        text = " ".join((row["message"] or "").split())[:120]
+        if text and text not in lines:
+            lines.append(text)
+    return lines
+
+
+def store_hold(db, account_id, comment, kind):
+    if kind not in {"question", "complaint", "skip"}:
+        return
+    db.execute(
+        """
+        INSERT OR IGNORE INTO comment_hold
+            (comment_id, account_id, network, remote_id, kind, body, author, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(comment.get("id") or ""),
+            int(account_id),
+            comment.get("network") or "",
+            comment.get("remote_id") or "",
+            kind,
+            " ".join((comment.get("text") or "").split())[:240],
+            " ".join((comment.get("author") or "").split())[:40],
+            now_iso(),
+        ),
+    )
+    db.commit()
+
+
+def reply_tone_text(tone):
+    return " ".join((tone or "").split())[:800]
+
+
+def reply_plan(comment_text, author="", network="", recent=None, tone=""):
+    """kind is compliment, question, complaint, skip, or down. down means the model call failed."""
     mention = comment_mention(author, network)
     cleaned = " ".join((comment_text or "").split())[:500]
     if not cleaned:
-        return address_reply("", mention)
+        return {"kind": "compliment", "message": address_reply("", mention)}
     who = mention or "(none). Do not invent a name or an @handle."
+    lines = [line for line in (recent or []) if line][:6]
+    avoid = ""
+    if lines:
+        avoid = "Do not repeat these replies:\n" + "\n".join(f"- {line}" for line in lines) + "\n"
+    custom = reply_tone_text(tone)
+    if custom:
+        voice = "Follow this tone: " + custom + " "
+    else:
+        voice = (
+            "Be casual, funny, and a little witty. React to what they actually wrote. "
+            "One or two short sentences. Use their name once if a name is given. "
+            "Use one emoji, such as 😂 😄 😅 🙃 or ✨. "
+        )
     prompt = (
         "Write one public reply to this comment, the way a real person types on their phone. "
-        "Be casual, funny, and a little witty. React to what they actually wrote. "
-        "One or two short sentences. Use their name once if a name is given. "
-        "Use one emoji, such as 😂 😄 😅 🙃 or ✨. "
+        + voice
+        + "Reply in the language of the comment. Hindi and Hinglish stay as they are. "
         "Do not sound like a consultant, a brand, or a generated reply. "
         "Do not say kind words, means a lot, so glad, thank you so much, or your support. "
         "Do not flirt, do not compliment a body, and do not use a pet name. "
-        'Reply with JSON only: {"reply": ""}\n\n'
+        "kind is compliment, question, complaint, or skip. "
+        "A question asks for something. A complaint is anger or a problem. "
+        "skip is emoji only, spam, or giveaway bait. compliment is a comment worth a thank-you. "
+        "Write reply only when kind is compliment. "
+        + avoid
+        + 'Reply with JSON only: {"kind": "compliment", "reply": ""}\n\n'
         f"Name: {who}\nComment:\n{cleaned}"
     )
-    text = ""
+    _REPLY_FIRST.on = True
     try:
         parsed = ollama_chat(prompt, None)
-        if isinstance(parsed, dict):
-            text = str(parsed.get("reply") or "")
     except Exception:
-        text = ""
-    text = " ".join(text.split())[:220]
+        return {"kind": "down", "message": None}
+    finally:
+        _REPLY_FIRST.on = False
+    kind = str((parsed or {}).get("kind") or "compliment").strip().lower() if isinstance(parsed, dict) else "compliment"
+    if kind not in {"compliment", "question", "complaint", "skip"}:
+        kind = "compliment"
+    if kind != "compliment":
+        return {"kind": kind, "message": ""}
+    text = " ".join(str((parsed or {}).get("reply") or "").split())[:220] if isinstance(parsed, dict) else ""
     blocked = ("flirt", "babe", "sexy", "kiss", "darling", "gorgeous", "cutie", "love you", "honey", "sweetheart")
     lowered = text.lower()
     if not text or any(marker in lowered for marker in blocked) or any(marker in lowered for marker in STIFF_MARKERS):
         text = THANK_FALLBACK
     else:
         text = casual_line(text)
-    return address_reply(text, mention)
+    return {"kind": "compliment", "message": address_reply(text, mention)}
 
 
-def thank_new_comments():
+def thankful_reply(comment_text, author="", network=""):
+    plan = reply_plan(comment_text, author, network)
+    if plan["kind"] == "down":
+        return None
+    if plan["kind"] != "compliment":
+        return ""
+    return plan["message"]
+
+
+def thank_one_account(account, announce_wait=True):
+    account_id = account["id"]
     with db_session() as db:
-        if state_get(db, "comment_thanks") != "1":
-            return 0
-        row = load_connection(db)
-        if row is None:
-            return 0
-        account = dict(row)
-        targets = [dict(item) for item in comment_targets(db)]
+        if read_setting(db, "comment_thanks", account_id) != "1":
+            return 0, False
+        targets = [dict(item) for item in comment_targets(db, account_id)]
         known = {item["comment_id"] for item in db.execute("SELECT comment_id FROM comment_reply")}
+        held = {
+            item["comment_id"]
+            for item in db.execute("SELECT comment_id FROM comment_hold WHERE account_id = ?", (account_id,))
+        }
+        recent = recent_reply_lines(db, account_id)
+        tone = read_setting(db, "reply_tone", account_id) or ""
     sent = 0
     errors = []
+    model_down = False
     for target in targets:
         if sent >= COMMENT_THANKS_LIMIT:
             break
@@ -2249,12 +3609,22 @@ def thank_new_comments():
             account.get("ig_username"),
         )
         if error:
-            errors.append(scrub(error))
+            if not object_gone(error):
+                errors.append(scrub(error))
             continue
         for comment in comments:
-            if sent >= COMMENT_THANKS_LIMIT or comment["id"] in known:
+            if sent >= COMMENT_THANKS_LIMIT or comment["id"] in known or comment["id"] in held:
                 continue
-            message = thankful_reply(comment["text"], comment.get("author") or "", comment["network"])
+            plan = reply_plan(comment["text"], comment.get("author") or "", comment["network"], recent, tone)
+            if plan["kind"] == "down" or (plan["kind"] == "compliment" and not plan["message"]):
+                model_down = True
+                break
+            if plan["kind"] != "compliment":
+                with db_session() as db:
+                    store_hold(db, account_id, comment, plan["kind"])
+                held.add(comment["id"])
+                continue
+            message = plan["message"]
             try:
                 send_comment_reply(comment["network"], comment["id"], account["page_token"], message)
             except Exception as reply_error:
@@ -2271,13 +3641,133 @@ def thank_new_comments():
                 db.commit()
             known.add(comment["id"])
             sent += 1
+        if model_down:
+            break
     with db_session() as db:
         if sent:
             noun = "comment" if sent == 1 else "comments"
-            state_set(db, "comment_notice", f"Thanked {sent} {noun}.")
-        elif errors:
-            state_set(db, "comment_notice", "Meta refused the thank-you. This login can read comments, but it is not allowed to reply yet.")
+            write_setting(db, "comment_notice", f"Thanked {sent} {noun}.", account_id)
+        elif any(permission_refused(error) for error in errors):
+            write_setting(db, "comment_notice", REPLY_REFUSED, account_id)
+        elif model_down:
+            if announce_wait:
+                print("thanks: reply model is not answering", file=sys.stderr)
+            write_setting(db, "comment_notice", REPLY_WAITING, account_id)
+        elif read_setting(db, "comment_notice", account_id) == REPLY_REFUSED:
+            write_setting(db, "comment_notice", "", account_id)
+    return sent, model_down
+
+
+def thank_new_comments():
+    with db_session() as db:
+        accounts = [dict(row) for row in list_accounts(db, active_only=True)]
+    total = 0
+    announced = False
+    for account in accounts:
+        sent, model_down = thank_one_account(account, announce_wait=not announced)
+        total += sent
+        if model_down:
+            announced = True
+    return total
+
+
+def like_one_account(account):
+    account_id = account["id"]
+    with db_session() as db:
+        if read_setting(db, "comment_likes", account_id) != "1":
+            return 0
+        targets = [dict(item) for item in comment_targets(db, account_id)]
+        known = {item["comment_id"] for item in db.execute("SELECT comment_id FROM comment_like")}
+        complaints = {
+            item["comment_id"]
+            for item in db.execute(
+                "SELECT comment_id FROM comment_hold WHERE account_id = ? AND kind = 'complaint'",
+                (account_id,),
+            )
+        }
+        thanks_on = read_setting(db, "comment_thanks", account_id) == "1"
+        tone = read_setting(db, "reply_tone", account_id) or ""
+    sent = 0
+    blocked = set()
+    failed = set()
+    for target in targets:
+        if sent >= COMMENT_THANKS_LIMIT:
+            break
+        network = target["network"]
+        if network in blocked:
+            continue
+        comments, error = fetch_post_comments(
+            network,
+            target["remote_id"],
+            account["page_token"],
+            account["page_id"],
+            account.get("ig_username"),
+            recent_only=False,
+        )
+        if error:
+            if permission_refused(error):
+                blocked.add(network)
+            continue
+        for comment in comments:
+            if sent >= COMMENT_THANKS_LIMIT:
+                break
+            if comment["id"] in known or comment["id"] in complaints:
+                continue
+            if not thanks_on:
+                plan = reply_plan(comment["text"], comment.get("author") or "", comment["network"], tone=tone)
+                if plan["kind"] == "complaint":
+                    with db_session() as db:
+                        store_hold(db, account_id, comment, "complaint")
+                    complaints.add(comment["id"])
+                    continue
+                if plan["kind"] in {"question", "skip"}:
+                    with db_session() as db:
+                        store_hold(db, account_id, comment, plan["kind"])
+            try:
+                like_comment(comment["network"], comment["id"], account)
+            except Exception as like_error:
+                if permission_refused(like_error):
+                    blocked.add(comment["network"])
+                    break
+                failed.add(comment["network"])
+                continue
+            with db_session() as db:
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO comment_like (comment_id, network, remote_id, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (comment["id"], comment["network"], comment["remote_id"], now_iso()),
+                )
+                db.commit()
+            known.add(comment["id"])
+            sent += 1
+    with db_session() as db:
+        if sent:
+            noun = "comment" if sent == 1 else "comments"
+            notice = f"Liked {sent} {noun}."
+            if "instagram" in blocked:
+                notice += " Instagram likes are not allowed with this login yet."
+            elif "facebook" in blocked:
+                notice += " Facebook likes are not allowed with this login yet."
+            write_setting(db, "comment_like_notice", notice, account_id)
+        elif blocked == {"instagram"}:
+            write_setting(db, "comment_like_notice", LIKE_REFUSED_IG, account_id)
+        elif blocked == {"facebook"}:
+            write_setting(db, "comment_like_notice", LIKE_REFUSED_FB, account_id)
+        elif blocked:
+            write_setting(db, "comment_like_notice", LIKE_REFUSED, account_id)
+        elif "instagram" in failed:
+            write_setting(db, "comment_like_notice", LIKE_FAILED_IG, account_id)
+        elif read_setting(db, "comment_like_notice", account_id) in {LIKE_REFUSED, LIKE_REFUSED_IG, LIKE_REFUSED_FB, LIKE_FAILED_IG}:
+            write_setting(db, "comment_like_notice", "", account_id)
     return sent
+
+
+def like_new_comments():
+    with db_session() as db:
+        accounts = [dict(row) for row in list_accounts(db, active_only=True)]
+    return sum(like_one_account(account) for account in accounts)
 
 
 def run_comment_thanks():
@@ -2285,6 +3775,10 @@ def run_comment_thanks():
         thank_new_comments()
     except Exception as error:
         print("thanks:", scrub(error), file=sys.stderr)
+    try:
+        like_new_comments()
+    except Exception as error:
+        print("likes:", scrub(error), file=sys.stderr)
     finally:
         if COMMENT_LOCK.locked():
             COMMENT_LOCK.release()
@@ -2311,6 +3805,7 @@ def page_shell(title, body):
     def nav_class(name):
         return "on" if active == name else ""
 
+    account_menu = account_switch_html(title)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -2383,6 +3878,19 @@ def page_shell(title, body):
   }}
   .topbar nav a.on {{ color: #fff; border-bottom-color: var(--lime); }}
   .topbar .create {{ margin-left: auto; background: var(--lime); color: var(--ink); box-shadow: none; }}
+  .account-switch {{ margin-left: auto; display: flex; gap: 0.45rem; align-items: center; }}
+  .account-switch select {{
+    max-width: 16rem;
+    background: #3a2740;
+    color: #fff;
+    border: 0;
+    border-radius: 10px;
+    padding: 0.35rem 0.5rem;
+    font: inherit;
+    font-size: 0.85rem;
+  }}
+  .account-switch button {{ background: var(--lime); color: var(--ink); padding: 0.4rem 0.7rem; }}
+  .topbar .account-switch + .create {{ margin-left: 0.6rem; }}
   .topbar a.create.on {{ box-shadow: 0 0 0 2px #fff; }}
   .create {{
     background: #1a1020;
@@ -2819,6 +4327,7 @@ def page_shell(title, body):
     <a class="{nav_class("analytics")}" href="/">Analytics</a>
     <a class="{nav_class("planning")}" href="/schedule">Planning</a>
   </nav>
+  {account_menu}
   <a class="create {nav_class("compose")}" href="/compose">+ Create post</a>
 </header>
 <div class="rainbow"></div>
@@ -3005,6 +4514,15 @@ def render_hashtags(tags):
     return f"<h3>Hashtags on stronger posts</h3><div class=\"mix\">{chips}</div>"
 
 
+def reply_parts(replies, comment_id):
+    value = (replies or {}).get(str(comment_id or ""))
+    if isinstance(value, str):
+        return value, ""
+    if isinstance(value, dict):
+        return str(value.get("message") or ""), str(value.get("at") or "")
+    return "", ""
+
+
 def render_thread(thread, replies):
     items = [item for item in (thread or []) if (item.get("text") or "").strip()]
     if not items:
@@ -3017,7 +4535,7 @@ def render_thread(thread, replies):
         initial = next((char for char in name if char.isalnum()), "?").upper()
         stamp = format_ist(comment.get("at"))
         thanked = ""
-        message = (replies or {}).get(str(comment.get("id") or ""))
+        message, _reply_at = reply_parts(replies, comment.get("id"))
         if message and not own:
             thanked = (
                 f'<p class="reply"><span class="status published">Thanked</span> {html.escape(message)}</p>'
@@ -3124,12 +4642,34 @@ def comment_moment(value):
     return moment
 
 
-def render_thanks(thanks):
+def render_holds(holds):
+    rows = []
+    for item in holds or []:
+        kind = item.get("kind")
+        if kind not in {"question", "complaint"}:
+            continue
+        label = "Question" if kind == "question" else "Complaint"
+        author = item.get("author") or "Someone"
+        rows.append(
+            f'<p><span class="status queued">{html.escape(label)}</span> '
+            f'<strong>{html.escape(author)}</strong> {html.escape(item.get("body") or "")}</p>'
+        )
+        if len(rows) == 8:
+            break
+    if not rows:
+        return ""
+    return "<h3>Waiting on you</h3>" + "".join(rows)
+
+
+def render_thanks(thanks, holds=None):
     if not thanks:
         return ""
     checked = "checked" if thanks.get("enabled") else ""
+    like_checked = "checked" if thanks.get("likes") else ""
     notice = thanks.get("notice") or ""
+    like_notice = thanks.get("like_notice") or ""
     warn = f'<p class="warn">{html.escape(notice)}</p>' if notice else ""
+    like_warn = f'<p class="warn">{html.escape(like_notice)}</p>' if like_notice else ""
     return f"""
     <section class="panel">
       {warn}
@@ -3138,12 +4678,36 @@ def render_thanks(thanks):
         <label class="field"><input type="checkbox" name="enabled" value="1" {checked}> Send thank-you replies</label>
         <button class="pill" type="submit">Save</button>
       </form>
-      <p class="hint">A short casual reply goes out on its own for a new comment from the last 14 days. It uses their name, stays funny, and shows under that comment. Turn this off to stop.</p>
+      <p class="hint">A short casual reply goes out on its own for a compliment from the last 14 days. It uses their name, stays in the language they wrote in, and shows under that comment. A question or a complaint waits here. Emoji-only and giveaway bait are skipped. Turn this off to stop.</p>
+      {like_warn}
+      <form class="thanks-row" method="post" action="/analytics/likes">
+        <input type="hidden" name="enabled" value="0">
+        <label class="field"><input type="checkbox" name="enabled" value="1" {like_checked}> Like comments</label>
+        <button class="pill" type="submit">Save</button>
+      </form>
+      <p class="hint">A like goes out on its own for a comment on a post this app published, including older comments. Your own comments are skipped. A complaint is not liked. Turn this off to stop.</p>
+      {render_holds(holds)}
     </section>
     """
 
 
-def render_home(row, snapshot, notice, thanks=None, replies=None, history=None):
+def render_reply_tone(tone):
+    shown = html.escape(tone or "")
+    return f"""
+    <section class="panel">
+      <h2>Reply tone</h2>
+      <p class="hint">This prompt sets the tone of thank-you replies for this Page. Leave it empty to keep the usual casual tone. Each Page has its own. It is not posted by itself.</p>
+      <form method="post" action="/analytics/tone">
+        <label class="field">Prompt
+          <textarea name="reply_tone" maxlength="800">{shown}</textarea>
+        </label>
+        <button class="pill" type="submit">Save tone</button>
+      </form>
+    </section>
+    """
+
+
+def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, holds=None, tone=""):
     instagram = f"@{row['ig_username']}" if row["ig_username"] else "No linked Instagram"
     body = f"""
     <div class="page-head">
@@ -3160,14 +4724,14 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None):
     body += login_note(row)
     if notice:
         body += f'<p class="warn">{html.escape(notice)}</p>'
-    body += render_thanks(thanks)
+    body += render_thanks(thanks, holds)
+    body += render_reply_tone(tone)
     if snapshot is None:
         body += '<section class="panel"><p>Analytics have not been loaded yet. Refresh to pull the last 30 days.</p></section>'
         return page_shell("Analytics", body)
     payload = json.loads(snapshot["payload_json"])
     apply_follower_history(payload, history or [], snapshot["fetched_at"])
     body += f'<p class="muted">Updated {html.escape(format_ist(snapshot["fetched_at"]))}. Facebook view counts often lag by a day or two.</p>'
-    body += render_network("Facebook", payload.get("facebook"), replies)
     body += render_network("Instagram", payload.get("instagram"), replies)
     labels, weekdays = best_time_summary((payload.get("instagram") or {}).get("posts") or [])
     if labels:
@@ -3186,6 +4750,7 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None):
             f'<div class="week heat" style="margin-bottom:0.8rem">{"".join(cells)}</div>'
             f'<div class="mix">{chips}</div></section>'
         )
+    body += render_network("Facebook", payload.get("facebook"), replies)
     shared = payload.get("errors") or []
     if shared:
         body += error_page(shared)
@@ -3522,7 +5087,7 @@ def prepare_banner(status):
         else:
             line = f"Starting {total} drafts."
     elif stage == "prepare":
-        line = f"Writing the cover and caption {done + 1} of {max(total, 1)}"
+        line = f"Checking the reel, then the cover and caption {done + 1} of {max(total, 1)}"
         if name:
             line += f": {name}"
     elif stage == "done":
@@ -3565,7 +5130,71 @@ def frame_forms(row):
     return '<div class="frame-pick">' + "".join(buttons) + "</div>"
 
 
-def render_prepare_tools(voice_note, status):
+def prepare_intro(mode, music_mix=False):
+    if not music_mix:
+        return (
+            "Takes the next videos in the reel folder that are not already drafted. "
+            "Each reel keeps the audio it already has. "
+            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+        )
+    if mode == "random":
+        return (
+            "Takes videos at random from the reel folder, skipping ones that already have a draft. "
+            "Each one gets a random song from the music folder. "
+            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+        )
+    if mode == "match":
+        return (
+            "Takes the next videos in the reel folder that are not already drafted. "
+            "Gemma picks the song that fits each reel. If that model is not answering, a random song is used. "
+            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+        )
+    return (
+        "Takes the next videos in the reel folder that are not already drafted. "
+        "A music folder mixes the next song. "
+        "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+    )
+
+
+def music_choice_html(mode):
+    if mode not in {"order", "random", "match"}:
+        mode = "order"
+    options = (
+        ("order", "Next song in order"),
+        ("random", "Random from the folder"),
+        ("match", "Best song for this reel"),
+    )
+    parts = []
+    for value, label in options:
+        checked = " checked" if value == mode else ""
+        parts.append(
+            f'<label><input type="radio" name="music_mode" value="{value}"{checked}> {html.escape(label)}</label>'
+        )
+    return '<div class="segment" role="radiogroup" aria-label="Song choice">' + "".join(parts) + "</div>"
+
+
+def music_choice_hint(mode):
+    if mode == "random":
+        return "Prepare picks videos at random from the reel folder. Each one gets a random song from this folder."
+    if mode == "match":
+        return "Prepare takes the next videos in the reel folder. Gemma looks at the reel and picks the song that fits. If the model is not answering, a random song is used."
+    return "Prepare takes the next song in this folder, in name order. Random picks a reel and a song from the folders. Best song asks gemma4, already on this computer, which song fits the reel."
+
+
+def music_folder_hint(mode, music_dir, music_next, music_count, music_mix=False):
+    if not music_mix:
+        return '<p class="hint">Off. Reels keep the audio they already have. The song choice, folder, and volumes stay saved and are used when mixing is on.</p>'
+    if not music_dir or int(music_count or 0) <= 0:
+        return '<p class="hint">Add mp3, m4a, aac, or wav files, then save the folder.</p>'
+    count = int(music_count)
+    if mode == "random":
+        return f'<p class="hint">{count} songs. Each reel gets a random one.</p>'
+    if mode == "match":
+        return f'<p class="hint">{count} songs. Gemma picks the one that fits the reel.</p>'
+    return f'<p class="hint">Next song: {html.escape(music_next)}. {count} songs in the folder.</p>'
+
+
+def render_prepare_tools(voice_note, status, mode="order", voice_notice="", music_mix=False):
     running = bool(status) and status.get("stage") in {"fill", "prepare"}
     if running:
         action = '<p class="hint">Preparing the next drafts. This page refreshes until it finishes.</p>'
@@ -3581,15 +5210,21 @@ def render_prepare_tools(voice_note, status):
         </form>
         """
     voice = html.escape(voice_note or "")
+    voice_warn = f'<p class="warn">{html.escape(voice_notice)}</p>' if voice_notice else ""
     return f"""
     <section class="panel accent">
       <h2>Prepare drafts</h2>
-      <p class="hint">Takes the next videos in the reel folder that are not already drafted. A music folder mixes the next song. Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts.</p>
+      <p class="hint">{html.escape(prepare_intro(mode, music_mix))}</p>
       {action}
     </section>
     <section class="panel">
       <h2>Voice note</h2>
       <p class="hint">Saved here and included each time a caption is written. It is not posted by itself.</p>
+      {voice_warn}
+      <form method="post" action="/planner/settings">
+        <input type="hidden" name="action" value="voice_from_posts">
+        <button class="pill" type="submit">Write voice note from posts that did well</button>
+      </form>
       <form method="post" action="/planner/settings">
         <input type="hidden" name="action" value="voice">
         <label class="field">Note
@@ -3624,6 +5259,31 @@ def planner_monday(now=None):
     return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+NOT_READY_MARKS = (
+    "could not",
+    "left as it is",
+    "may not match",
+    "no video",
+    "missing",
+    "not checked",
+)
+
+
+def draft_is_ready(row):
+    try:
+        keys = row.keys()
+    except AttributeError:
+        return False
+    if "status" not in keys or row["status"] != "draft":
+        return False
+    hook = row["hook"] if "hook" in keys else ""
+    caption = row["caption"] if "caption" in keys else ""
+    if not (hook or "").strip() and not (caption or "").strip():
+        return False
+    note = ((row["prepare_note"] if "prepare_note" in keys else "") or "").lower()
+    return not any(mark in note for mark in NOT_READY_MARKS)
+
+
 def render_draft_strip(drafts, running, select_all=False, selected_id=None, month=False):
     cards = []
     delete_forms = []
@@ -3650,11 +5310,12 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
                 f'<input type="hidden" name="action" value="delete">{view_field}'
                 f'<input type="hidden" name="post_id" value="{post_id}"></form>'
             )
+        ready = '<span class="status published">Ready</span>' if draft_is_ready(row) else ""
         cards.append(
             '<div class="check-row">'
             f'<input type="checkbox" name="post_id" value="{post_id}"{checked}>'
             f'<div class="draft-card"><a class="idea-card" href="{schedule_href(post_id, select_all, month)}">{plan_thumb(post)}'
-            f'<span class="status draft">Draft</span><strong>{html.escape(caption)}</strong>{bits}</a>{delete}</div>'
+            f'<span class="status draft">Draft</span>{ready}<strong>{html.escape(caption)}</strong>{bits}</a>{delete}</div>'
             "</div>"
         )
     inner = "".join(cards) if cards else '<p class="hint">No drafts yet. Save a draft from Create post, or prepare the next reels.</p>'
@@ -3817,6 +5478,7 @@ def render_side_panel(posts, selected_id, month=False):
     <aside class="panel side-panel">
       <div class="plan-main">
         <span class="status {html.escape(row["status"])}">{html.escape(row["status"])}</span>
+        {('<span class="status published">Ready</span>' if draft_is_ready(row) else '')}
         <span class="muted">{html.escape(when)}</span>
       </div>
       {plan_thumb(chosen, large=True)}
@@ -3832,7 +5494,7 @@ def render_side_panel(posts, selected_id, month=False):
     """
 
 
-def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, voice_note="", prepare_status=None, queue_notice="", select_all=False, month=False):
+def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, voice_note="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", voice_notice="", music_mix=False):
     posts = unique_posts(rows)
     drafts = [post for post in posts if post["row"]["status"] == "draft"]
     running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare"}
@@ -3840,7 +5502,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     banner = prepare_banner(prepare_status)
     if queue_notice:
         banner += f'<p class="warn">{html.escape(queue_notice)}</p>'
-    prepare_tools = render_prepare_tools(voice_note, prepare_status)
+    prepare_tools = render_prepare_tools(voice_note, prepare_status, music_mode, voice_notice, music_mix)
     mix = week_mix(posts, 4 if month else 1)
     mix_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in sorted(mix.items()))
     empty_mix = "Tag a post to see the mix for this month." if month else "Tag a post to see the mix for this week."
@@ -3886,6 +5548,8 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
             f'<form method="post" action="/planner/settings"><input type="hidden" name="action" value="draft_reel"><input type="hidden" name="filename" value="{html.escape(name)}"><button class="pill" type="submit">Make draft</button></form></div>'
         )
     reel_note = f'<p class="error">{html.escape(reel_error)}</p>' if reel_error else ""
+    mix_checked = " checked" if music_mix else ""
+    choice_hint = music_choice_hint(music_mode) if music_mix else "Saved for when mixing is on."
     body = f"""
     <div class="page-head">
       <div>
@@ -3952,7 +5616,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
       </section>
       <section class="panel">
         <h2>Reel folder</h2>
-        <p class="hint">A folder inside your home directory. Making a draft copies the video. A music folder mixes the next song into that copy. Nothing is published until you schedule it.</p>
+        <p class="hint">A folder inside your home directory. Making a draft copies the video. A song is mixed in only when Mix a song into each reel is on for this Page. Nothing is published until you schedule it.</p>
         {reel_note}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="inbox">
@@ -3965,10 +5629,13 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
       </section>
       <section class="panel">
         <h2>Music</h2>
-        <p class="hint">Songs stay in a folder inside your home directory. Each new reel draft takes the next file and saves a mixed video for Instagram and Facebook.</p>
+        <p class="hint">Songs stay in a folder inside your home directory. When mixing is on, Prepare mixes one song into each reel and saves that copy for Instagram and Facebook.</p>
         {f'<p class="error">{html.escape(music_error)}</p>' if music_error else ''}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="music">
+          <label class="field"><input type="checkbox" name="music_mix" value="1"{mix_checked}> Mix a song into each reel</label>
+          {music_choice_html(music_mode)}
+          <p class="hint">{html.escape(choice_hint)}</p>
           <label class="field">Folder
             <input type="text" name="music_dir" value="{html.escape(music_dir or "")}">
           </label>
@@ -3982,7 +5649,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
           </div>
           <button class="pill" type="submit">Save music</button>
         </form>
-        {f'<p class="hint">Next song: {html.escape(music_next)}. {int(music_count)} songs in the folder.</p>' if music_dir and music_next else '<p class="hint">Add mp3, m4a, aac, or wav files, then save the folder.</p>'}
+        {music_folder_hint(music_mode, music_dir, music_next, music_count, music_mix)}
       </section>
       </div>
     </section>
@@ -4609,22 +6276,26 @@ def fetch_analytics(row):
     return {"facebook": facebook, "instagram": instagram, "errors": []}
 
 
-def store_analytics(db, payload):
+def store_analytics(db, payload, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db) or 1
     db.execute(
         """
         INSERT INTO metric_snapshot (id, payload_json, fetched_at)
-        VALUES (1, ?, ?)
+        VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             payload_json = excluded.payload_json,
             fetched_at = excluded.fetched_at
         """,
-        (json.dumps(payload), now_iso()),
+        (int(account_id), json.dumps(payload), now_iso()),
     )
-    record_metric_points(db, payload)
+    record_metric_points(db, payload, account_id)
     db.commit()
 
 
-def record_metric_points(db, payload):
+def record_metric_points(db, payload, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db) or 1
     moment = now_iso()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).replace(microsecond=0).isoformat()
     db.execute("DELETE FROM metric_point WHERE fetched_at < ?", (cutoff,))
@@ -4637,10 +6308,10 @@ def record_metric_points(db, payload):
             continue
         db.execute(
             """
-            INSERT INTO metric_point (fetched_at, network, followers, views, interactions, reach)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO metric_point (fetched_at, network, followers, views, interactions, reach, account_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (moment, network, *[value if isinstance(value, int) else None for value in values]),
+            (moment, network, *[value if isinstance(value, int) else None for value in values], int(account_id)),
         )
 
 
@@ -4659,8 +6330,13 @@ def transient_failure(payload):
     return all(any(marker in message.lower() for marker in TRANSIENT_MARKERS) for message in messages)
 
 
-def analytics_stale(db):
-    row = db.execute("SELECT fetched_at, payload_json FROM metric_snapshot WHERE id = 1").fetchone()
+def analytics_stale(db, account_id=None):
+    if account_id is None:
+        account_id = selected_account_id(db) or 1
+    row = db.execute(
+        "SELECT fetched_at, payload_json FROM metric_snapshot WHERE id = ?",
+        (int(account_id),),
+    ).fetchone()
     if row is None:
         return True
     age = datetime.now(timezone.utc) - parse_iso(row["fetched_at"])
@@ -4692,10 +6368,16 @@ def maybe_refresh_token(db, row):
             },
         )
         pages = fetch_pages(renewed["access_token"])
+        fresh_token = renewed["access_token"]
+        fresh_expiry = expiry_iso(renewed.get("expires_in"))
+        for saved in list_accounts(db, active_only=False):
+            match = next((page for page in pages if page["id"] == saved["page_id"]), None)
+            if match is None:
+                continue
+            save_connection(db, match, fresh_token, fresh_expiry, activate=False)
         chosen = next((page for page in pages if page["id"] == row["page_id"]), None)
         if chosen is None:
             raise RuntimeError("The saved Page was not in the renewed login.")
-        save_connection(db, chosen, renewed["access_token"], expiry_iso(renewed.get("expires_in")))
         state_set(db, "token_notice", "")
         return None
     except RuntimeError as error:
@@ -4800,7 +6482,7 @@ def publish_facebook(post, token, page_id):
 def publish_instagram(post, token, ig_id, container_id=None, on_container=None):
     if not ig_id:
         raise RuntimeError("Instagram is not connected.")
-    caption = outgoing_caption(post)
+    caption = instagram_caption(post)
     if post["media_kind"] == "video":
         needs_upload = True
         if container_id:
@@ -4828,7 +6510,9 @@ def publish_instagram(post, token, ig_id, container_id=None, on_container=None):
             upload_bytes(upload_url, token, MEDIA_DIR / post["media_path"])
         wait_ig_ready(container_id, token)
         published = graph_post(f"{ig_id}/media_publish", token, {"creation_id": container_id})
-        return published.get("id") or container_id, container_id
+        remote = published.get("id") or container_id
+        post_hashtag_comment(remote, token, post)
+        return remote, container_id
     image_url = instagram_image_url(post["public_image_url"], post["media_path"], post["media_kind"])
     if not image_url:
         raise RuntimeError("Instagram feed photos need a public https image URL.")
@@ -4839,15 +6523,38 @@ def publish_instagram(post, token, ig_id, container_id=None, on_container=None):
             on_container(container_id)
     wait_ig_ready(container_id, token)
     published = graph_post(f"{ig_id}/media_publish", token, {"creation_id": container_id})
-    return published.get("id") or container_id, container_id
+    remote = published.get("id") or container_id
+    post_hashtag_comment(remote, token, post)
+    return remote, container_id
+
+
+def post_hashtag_comment(remote_id, token, post):
+    comment = hashtag_comment(post)
+    if not comment or not remote_id:
+        return
+    try:
+        graph_post(f"{remote_id}/comments", token, {"message": comment})
+    except Exception as error:
+        print("instagram:", scrub(error), file=sys.stderr)
 
 
 def publish_claimed(db, post_id):
     post_row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
-    connection_row = load_connection(db)
-    if post_row is None or connection_row is None:
+    if post_row is None:
         return
     post = dict(post_row)
+    account_id = post.get("account_id") or 1
+    connection_row = load_connection(db, account_id)
+    if connection_row is None or not connection_row["active"]:
+        db.execute(
+            """
+            UPDATE post SET status = 'queued', updated_at = ?
+            WHERE id = ? AND status = 'publishing'
+            """,
+            (now_iso(), post_id),
+        )
+        db.commit()
+        return
     account = dict(connection_row)
     deliveries = [dict(item) for item in db.execute("SELECT * FROM delivery WHERE post_id = ?", (post_id,))]
     db.commit()
@@ -4897,35 +6604,112 @@ def run_due(db, publisher=publish_claimed):
         publisher(db, post_id)
 
 
+def weekly_facts(payload):
+    posts = list(((payload or {}).get("instagram") or {}).get("posts") or [])
+    labels, _weekdays = best_time_summary(posts)
+    tags = stronger_hashtags(posts)[:8]
+    bits = []
+    if labels:
+        bits.append("Better hours: " + ", ".join(str(item) for item in labels))
+    if tags:
+        bits.append("Stronger tags: " + ", ".join(tags))
+    for post in sorted(posts, key=post_score, reverse=True)[:5]:
+        caption = " ".join(str(post.get("caption") or "").split())[:140]
+        if caption:
+            bits.append(f"{post_score(post)} from likes, comments, saves, and shares: {caption}")
+    return "\n".join(bits)
+
+
+def weekly_needed(db):
+    today = datetime.now(IST).date().isoformat()
+    needed = []
+    for row in list_accounts(db, active_only=True):
+        account = dict(row)
+        if read_setting(db, "weekly_note_on", account["id"]) == today:
+            continue
+        snap = db.execute(
+            "SELECT payload_json FROM metric_snapshot WHERE id = ?",
+            (account["id"],),
+        ).fetchone()
+        if snap is None:
+            continue
+        try:
+            payload = json.loads(snap["payload_json"])
+        except json.JSONDecodeError:
+            continue
+        facts = weekly_facts(payload)
+        if facts:
+            needed.append((account, facts))
+    return needed
+
+
+def write_weekly_note(account_id, facts):
+    prompt = (
+        "Write three short sentences about this Page's recent posts. "
+        "Be casual. Do not use hashtags. Do not invent numbers. "
+        'Reply with JSON only: {"note": ""}\n\n'
+        + facts
+    )
+    parsed = ollama_chat(prompt, None)
+    note = " ".join(str((parsed or {}).get("note") or "").split())[:500] if isinstance(parsed, dict) else ""
+    if not note:
+        return False
+    with db_session() as db:
+        today = datetime.now(IST).date().isoformat()
+        write_setting(db, "weekly_note", note, account_id)
+        write_setting(db, "weekly_note_on", today, account_id)
+    return True
+
+
+def run_weekly(pending):
+    try:
+        for account, facts in pending:
+            try:
+                write_weekly_note(account["id"], facts)
+            except Exception as error:
+                print("weekly:", scrub(error), file=sys.stderr)
+    finally:
+        if WEEKLY_LOCK.locked():
+            WEEKLY_LOCK.release()
+
+
+def start_weekly(pending):
+    if not pending or not WEEKLY_LOCK.acquire(blocking=False):
+        return False
+    threading.Thread(target=run_weekly, args=(list(pending),), name="personal-poster-weekly", daemon=True).start()
+    return True
+
+
 def maintenance_cycle():
-    copied = None
+    copied = []
     thanks_on = False
     with db_session() as db:
         run_due(db)
-        row = load_connection(db)
-        if row is None:
+        saved = [dict(row) for row in list_accounts(db, active_only=False)]
+        if not saved:
             return
-        maybe_refresh_token(db, row)
-        row = load_connection(db)
-        if analytics_stale(db):
-            copied = dict(row)
-        thanks_on = state_get(db, "comment_thanks") == "1"
+        maybe_refresh_token(db, saved[0])
+        for row in list_accounts(db, active_only=True):
+            account = dict(row)
+            if analytics_stale(db, account["id"]):
+                copied.append(account)
+            if read_setting(db, "comment_thanks", account["id"]) == "1" or read_setting(db, "comment_likes", account["id"]) == "1":
+                thanks_on = True
         db.commit()
     if thanks_on:
         start_comment_thanks()
-    if copied is None:
-        return
-    try:
-        payload = fetch_analytics(copied)
-    except Exception as error:
-        print("analytics:", scrub(error), file=sys.stderr)
-        return
-    with db_session() as db:
-        store_analytics(db, payload)
+    for account in copied:
         try:
-            refresh_delivery_counts(db, copied)
+            payload = fetch_analytics(account)
         except Exception as error:
-            print("results:", scrub(error), file=sys.stderr)
+            print("analytics:", scrub(error), file=sys.stderr)
+            continue
+        with db_session() as db:
+            store_analytics(db, payload, account["id"])
+            try:
+                refresh_delivery_counts(db, account)
+            except Exception as error:
+                print("results:", scrub(error), file=sys.stderr)
 
 
 def worker():
@@ -4938,15 +6722,27 @@ def worker():
         WAKE.clear()
 
 
-def list_posts(db):
+def list_posts(db, account_id=None):
+    if account_id is None:
+        return db.execute(
+            """
+            SELECT post.*, delivery.network, delivery.status AS delivery_status, delivery.error AS delivery_error,
+                   delivery.likes, delivery.comments, delivery.remote_id
+            FROM post
+            LEFT JOIN delivery ON delivery.post_id = post.id
+            ORDER BY post.publish_at DESC, post.id DESC, delivery.network
+            """
+        ).fetchall()
     return db.execute(
         """
         SELECT post.*, delivery.network, delivery.status AS delivery_status, delivery.error AS delivery_error,
                delivery.likes, delivery.comments, delivery.remote_id
         FROM post
         LEFT JOIN delivery ON delivery.post_id = post.id
+        WHERE post.account_id = ?
         ORDER BY post.publish_at DESC, post.id DESC, delivery.network
-        """
+        """,
+        (int(account_id),),
     ).fetchall()
 
 
@@ -5005,6 +6801,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        bind_request_accounts()
         try:
             if parsed.path == "/":
                 self.handle_home(parse_qs(parsed.query))
@@ -5024,6 +6821,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(404, page_shell("Not found", "<p>That page does not exist.</p>"))
         except Exception as error:
             self.send_error_page(error)
+        finally:
+            clear_account_bar()
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -5037,9 +6836,12 @@ class Handler(BaseHTTPRequestHandler):
             if client_disconnected(error):
                 return
             raise
+        bind_request_accounts()
         try:
             if parsed.path == "/auth/meta/choose":
-                self.handle_choose((fields.get("page_id") or [""])[0])
+                self.handle_choose(fields.get("page_id") or [])
+            elif parsed.path == "/account":
+                self.handle_account(fields)
             elif parsed.path == "/compose":
                 self.handle_compose_post(fields, upload)
             elif parsed.path == "/posts/action":
@@ -5048,6 +6850,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_refresh()
             elif parsed.path == "/analytics/thanks":
                 self.handle_thanks(fields)
+            elif parsed.path == "/analytics/likes":
+                self.handle_likes(fields)
+            elif parsed.path == "/analytics/tone":
+                self.handle_tone(fields)
             elif parsed.path == "/planner/settings":
                 self.handle_planner_settings(fields)
             elif parsed.path == "/hashtags":
@@ -5056,6 +6862,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(404, page_shell("Not found", "<p>That page does not exist.</p>"))
         except Exception as error:
             self.send_error_page(error)
+        finally:
+            clear_account_bar()
 
     def send_error_page(self, error):
         if client_disconnected(error):
@@ -5069,14 +6877,39 @@ class Handler(BaseHTTPRequestHandler):
     def handle_thanks(self, fields):
         enabled = (fields.get("enabled") or ["0"])[-1] == "1"
         with db_session() as db:
-            if load_connection(db) is None:
+            row = load_connection(db)
+            if row is None:
                 self.redirect("/")
                 return
-            state_set(db, "comment_thanks", "1" if enabled else "0")
+            write_setting(db, "comment_thanks", "1" if enabled else "0", row["id"])
             if not enabled:
-                state_set(db, "comment_notice", "")
+                write_setting(db, "comment_notice", "", row["id"])
         if enabled:
             start_comment_thanks()
+        self.redirect("/")
+
+    def handle_likes(self, fields):
+        enabled = (fields.get("enabled") or ["0"])[-1] == "1"
+        with db_session() as db:
+            row = load_connection(db)
+            if row is None:
+                self.redirect("/")
+                return
+            write_setting(db, "comment_likes", "1" if enabled else "0", row["id"])
+            if not enabled:
+                write_setting(db, "comment_like_notice", "", row["id"])
+        if enabled:
+            start_comment_thanks()
+        self.redirect("/")
+
+    def handle_tone(self, fields):
+        text = (fields.get("reply_tone") or [""])[0].strip()[:800]
+        with db_session() as db:
+            row = load_connection(db)
+            if row is None:
+                self.redirect("/")
+                return
+            write_setting(db, "reply_tone", text, row["id"])
         self.redirect("/")
 
     def handle_home(self, query=None):
@@ -5092,24 +6925,53 @@ class Handler(BaseHTTPRequestHandler):
                 """
                 self.send_html(200, page_shell("Connect", body))
                 return
-            snapshot = db.execute("SELECT * FROM metric_snapshot WHERE id = 1").fetchone()
+            snapshot = db.execute(
+                "SELECT * FROM metric_snapshot WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
             notice = state_get(db, "token_notice")
             thanks = {
-                "enabled": state_get(db, "comment_thanks") == "1",
-                "notice": state_get(db, "comment_notice") or "",
+                "enabled": read_setting(db, "comment_thanks", row["id"]) == "1",
+                "notice": read_setting(db, "comment_notice", row["id"]) or "",
+                "likes": read_setting(db, "comment_likes", row["id"]) == "1",
+                "like_notice": read_setting(db, "comment_like_notice", row["id"]) or "",
             }
-            replies = {item["comment_id"]: item["message"] for item in db.execute("SELECT comment_id, message FROM comment_reply")}
+            replies = {
+                item["comment_id"]: {"message": item["message"], "at": item["created_at"]}
+                for item in db.execute("SELECT comment_id, message, created_at FROM comment_reply")
+            }
+            holds = [
+                dict(item)
+                for item in db.execute(
+                    """
+                    SELECT kind, body, author FROM comment_hold
+                    WHERE account_id = ? AND kind IN ('question', 'complaint')
+                    ORDER BY created_at DESC
+                    LIMIT 8
+                    """,
+                    (row["id"],),
+                )
+            ]
+            tone = read_setting(db, "reply_tone", row["id"]) or ""
             history = [
                 dict(item)
                 for item in db.execute(
-                    "SELECT fetched_at, network, followers FROM metric_point WHERE followers IS NOT NULL"
+                    """
+                    SELECT fetched_at, network, followers FROM metric_point
+                    WHERE followers IS NOT NULL AND account_id = ?
+                    """,
+                    (row["id"],),
                 )
             ]
-        self.send_html(200, render_home(row, snapshot, notice, thanks, replies, history))
+        self.send_html(200, render_home(row, snapshot, notice, thanks, replies, history, holds, tone))
 
     def compose_extras(self, db):
-        sets = db.execute("SELECT id, name, body FROM hashtag_set ORDER BY name, id").fetchall()
-        return [dict(item) for item in sets], list_library()
+        account_id = selected_account_id(db) or 1
+        sets = db.execute(
+            "SELECT id, name, body FROM hashtag_set WHERE account_id = ? ORDER BY name, id",
+            (account_id,),
+        ).fetchall()
+        return [dict(item) for item in sets], list_library(db, account_id)
 
     def prefill_form(self, db, query, row):
         selected = ["facebook", "instagram"] if row and row["ig_user_id"] else ["facebook"]
@@ -5119,12 +6981,12 @@ class Handler(BaseHTTPRequestHandler):
             form["reuse_media"] = media
         day = (query.get("day") or [""])[0]
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-            slots = parse_slots(state_get(db, "slots") or "")
+            slots = parse_slots(read_setting(db, "slots", selected_account_id(db)) or "")
             hour = slots[0] if slots else "18:00"
             form["when"] = "schedule"
             form["publish_local"] = f"{day}T{hour}"
         elif (query.get("slot") or [""])[0] == "next":
-            slots = parse_slots(state_get(db, "slots") or "")
+            slots = parse_slots(read_setting(db, "slots", selected_account_id(db)) or "")
             moment = next_slot(slots)
             if moment is not None:
                 form["when"] = "schedule"
@@ -5141,6 +7003,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(200, render_compose(row, form=form, sets=sets, library=library))
                 return
             post = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
+            owner = row["id"]
+        if post is not None and int(post["account_id"] or 1) != int(owner):
+            self.redirect("/schedule")
+            return
         if post is None or post["status"] not in {"queued", "draft"}:
             self.send_html(400, page_shell("Compose", error_page(["Only a draft or a queued post can be edited."])))
             return
@@ -5161,20 +7027,39 @@ class Handler(BaseHTTPRequestHandler):
     def handle_schedule(self, query=None):
         query = query or {}
         with db_session() as db:
-            rows = list_posts(db)
-            slots = parse_slots(state_get(db, "slots") or "")
-            hashtags = [dict(item) for item in db.execute("SELECT id, name, body FROM hashtag_set ORDER BY name, id").fetchall()]
-            reel_inbox = state_get(db, "reel_inbox") or ""
-            music_dir = state_get(db, "music_dir") or ""
-            music_volume = stored_volume(db, "music_volume", 80)
-            video_volume = stored_volume(db, "video_volume", 40)
-            music_cursor = state_get(db, "music_next") or "0"
-            snapshot = db.execute("SELECT payload_json FROM metric_snapshot WHERE id = 1").fetchone()
-            voice_note = state_get(db, "voice_note") or ""
-            prepare_status = load_prepare_status(db)
-            queue_notice = state_get(db, "planner_notice") or ""
+            account_id = selected_account_id(db)
+            rows = list_posts(db, account_id)
+            slots = parse_slots(read_setting(db, "slots", account_id) or "")
+            if account_id is None:
+                hashtags = [dict(item) for item in db.execute("SELECT id, name, body FROM hashtag_set ORDER BY name, id").fetchall()]
+            else:
+                hashtags = [
+                    dict(item)
+                    for item in db.execute(
+                        "SELECT id, name, body FROM hashtag_set WHERE account_id = ? ORDER BY name, id",
+                        (account_id,),
+                    ).fetchall()
+                ]
+            reel_inbox = read_setting(db, "reel_inbox", account_id) or ""
+            music_dir = read_setting(db, "music_dir", account_id) or ""
+            music_volume = stored_volume(db, "music_volume", 80, account_id)
+            video_volume = stored_volume(db, "video_volume", 40, account_id)
+            music_cursor = read_setting(db, "music_next", account_id) or "0"
+            chosen_music_mode = music_mode(db, account_id)
+            chosen_music_mix = music_mix_on(db, account_id)
+            snapshot_id = account_id or 1
+            snapshot = db.execute(
+                "SELECT payload_json FROM metric_snapshot WHERE id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            voice_note = read_setting(db, "voice_note", account_id) or ""
+            voice_notice = read_setting(db, "voice_notice", account_id) or ""
+            if voice_notice:
+                write_setting(db, "voice_notice", "", account_id)
+            prepare_status = load_prepare_status(db, account_id)
+            queue_notice = read_setting(db, "planner_notice", account_id) or ""
             if queue_notice:
-                state_set(db, "planner_notice", "")
+                write_setting(db, "planner_notice", "", account_id)
         reel_files, reel_error = list_reels(reel_inbox) if reel_inbox else ([], None)
         music_root, music_error = safe_music_root(music_dir)
         tracks = track_files(music_root) if music_root else []
@@ -5216,16 +7101,20 @@ class Handler(BaseHTTPRequestHandler):
                 music_count=len(tracks),
                 music_next=music_next,
                 music_error=music_error,
+                music_mode=chosen_music_mode,
+                music_mix=chosen_music_mix,
                 voice_note=voice_note,
+                voice_notice=voice_notice,
                 prepare_status=prepare_status,
                 queue_notice=queue_notice,
             ),
         )
         if finished:
             with db_session() as db:
-                current = load_prepare_status(db)
+                current_account = selected_account_id(db)
+                current = load_prepare_status(db, current_account)
                 if current and current.get("stage") == "done":
-                    state_set(db, "prepare_status", "")
+                    write_setting(db, "prepare_status", "", current_account)
 
     def handle_media(self, name):
         safe = Path(name).name
@@ -5277,6 +7166,9 @@ class Handler(BaseHTTPRequestHandler):
             existing = None
             if post_id_raw:
                 existing = db.execute("SELECT * FROM post WHERE id = ?", (post_id_raw,)).fetchone()
+                if existing is not None and int(existing["account_id"] or 1) != int(row["id"]):
+                    self.redirect("/schedule")
+                    return
                 if existing is None or existing["status"] not in {"queued", "draft"}:
                     self.send_html(400, page_shell("Compose", error_page(["Only a draft or a queued post can be edited."])))
                     return
@@ -5297,6 +7189,8 @@ class Handler(BaseHTTPRequestHandler):
                 "reuse_media": media_path or "",
             }
             try:
+                if media_path and not media_allowed(db, media_path, row["id"]):
+                    raise ValueError("That saved file belongs to another account.")
                 if upload is not None:
                     media_kind = media_kind_for(upload["filename"])
                     if media_kind is None:
@@ -5328,8 +7222,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("\n".join(messages))
                 if upload is not None:
                     media_path, media_kind = save_upload(upload)
+                    remember_media(db, media_path, row["id"])
                     if existing and existing["media_path"] and existing["media_path"] != media_path:
                         delete_media(existing["media_path"], db, existing["id"])
+                elif media_path:
+                    remember_media(db, media_path, row["id"])
                 status = "draft" if saving_draft else "queued"
             except ValueError as error:
                 messages = [line for line in str(error).split("\n") if line]
@@ -5339,7 +7236,10 @@ class Handler(BaseHTTPRequestHandler):
                 update_saved_post(db, existing["id"], caption, media_path, media_kind, public_image_url, networks, publish_at, tags, status, hook=hook)
                 saved_id = existing["id"]
             else:
-                saved_id = insert_post(db, caption, media_path, media_kind, public_image_url, networks, publish_at, status=status, tags=tags, hook=hook)
+                saved_id = insert_post(
+                    db, caption, media_path, media_kind, public_image_url, networks, publish_at,
+                    status=status, tags=tags, hook=hook, account_id=row["id"],
+                )
         if intent != "draft":
             WAKE.set()
         self.redirect(f"/schedule?post={saved_id}")
@@ -5352,7 +7252,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         saved = int(post_id)
         with db_session() as db:
-            if action == "cancel":
+            account_id = selected_account_id(db)
+            if account_id is not None and not post_on_account(db, saved, account_id):
+                ok = False
+            elif action == "cancel":
                 ok = cancel_post(db, saved)
             elif action == "retry":
                 ok = retry_post(db, saved)
@@ -5378,7 +7281,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = fetch_analytics(copied)
         with db_session() as db:
-            store_analytics(db, payload)
+            store_analytics(db, payload, copied["id"])
             try:
                 refresh_delivery_counts(db, copied)
             except Exception as error:
@@ -5388,9 +7291,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_planner_settings(self, fields):
         action = (fields.get("action") or [""])[0]
         with db_session() as db:
+            account_id = selected_account_id(db)
             if action == "slots":
                 slots = parse_slots((fields.get("slots") or [""])[0])
-                state_set(db, "slots", ",".join(slots))
+                write_setting(db, "slots", ",".join(slots), account_id)
             elif action == "inbox":
                 raw = (fields.get("reel_inbox") or [""])[0].strip()
                 if raw:
@@ -5398,7 +7302,10 @@ class Handler(BaseHTTPRequestHandler):
                     if error:
                         self.send_html(400, page_shell("Planning", error_page([error])))
                         return
-                state_set(db, "reel_inbox", raw)
+                    if folder_taken(db, raw, account_id):
+                        self.send_html(400, page_shell("Planning", error_page(["Another account already uses that folder."])))
+                        return
+                write_setting(db, "reel_inbox", raw, account_id)
             elif action == "music":
                 raw = (fields.get("music_dir") or [""])[0].strip()
                 if raw:
@@ -5406,16 +7313,23 @@ class Handler(BaseHTTPRequestHandler):
                     if error:
                         self.send_html(400, page_shell("Planning", error_page([error])))
                         return
+                    if folder_taken(db, raw, account_id):
+                        self.send_html(400, page_shell("Planning", error_page(["Another account already uses that folder."])))
+                        return
                 music_volume = parse_volume((fields.get("music_volume") or ["80"])[0], 80)
                 video_volume = parse_volume((fields.get("video_volume") or ["40"])[0], 40)
                 if music_volume == 0 and video_volume == 0:
                     self.send_html(400, page_shell("Planning", error_page(["Set a volume above 0 for the song or the original audio."])))
                     return
-                state_set(db, "music_dir", raw)
-                state_set(db, "music_volume", str(music_volume))
-                state_set(db, "video_volume", str(video_volume))
+                write_setting(db, "music_dir", raw, account_id)
+                write_setting(db, "music_volume", str(music_volume), account_id)
+                write_setting(db, "video_volume", str(video_volume), account_id)
+                write_setting(db, "music_mix", "1" if (fields.get("music_mix") or [""])[0] == "1" else "0", account_id)
+                chosen_mode = (fields.get("music_mode") or [""])[0]
+                if chosen_mode in {"order", "random", "match"}:
+                    write_setting(db, "music_mode", chosen_mode, account_id)
             elif action == "draft_reel":
-                post_id, error = make_reel_draft(db, (fields.get("filename") or [""])[0])
+                post_id, error = make_reel_draft(db, (fields.get("filename") or [""])[0], account_id=account_id)
                 if error:
                     self.send_html(400, page_shell("Planning", error_page([error])))
                     return
@@ -5425,28 +7339,57 @@ class Handler(BaseHTTPRequestHandler):
                 raw_count = (fields.get("count") or ["7"])[0]
                 count = 14 if raw_count == "14" else 7
                 if not start_prepare(count):
-                    state_set(db, "planner_notice", "A prepare is already running.")
+                    write_setting(db, "planner_notice", "A prepare is already running.", account_id)
                 self.redirect("/schedule")
                 return
             elif action == "voice":
                 if (fields.get("clear") or [""])[0] == "1":
-                    state_set(db, "voice_note", "")
+                    write_setting(db, "voice_note", "", account_id)
                 else:
                     note = (fields.get("voice_note") or [""])[0].strip()[:800]
-                    state_set(db, "voice_note", note)
+                    write_setting(db, "voice_note", note, account_id)
+                write_setting(db, "voice_notice", "", account_id)
+                self.redirect("/schedule")
+                return
+            elif action == "voice_from_posts":
+                lines = strong_captions(db, account_id)
+                if not lines:
+                    write_setting(
+                        db, "voice_notice",
+                        "Publish a few posts first. The note is written from captions that earned likes.",
+                        account_id,
+                    )
+                else:
+                    try:
+                        note = voice_from_captions(lines)
+                    except Exception as error:
+                        print("voice:", scrub(error), file=sys.stderr)
+                        note = ""
+                    if note:
+                        write_setting(db, "voice_note", note, account_id)
+                        write_setting(db, "voice_notice", "", account_id)
+                    else:
+                        write_setting(
+                            db, "voice_notice",
+                            "The voice note could not be written. The saved note is unchanged.",
+                            account_id,
+                        )
                 self.redirect("/schedule")
                 return
             elif action == "cover":
                 post_id = (fields.get("post_id") or [""])[0]
-                error = choose_frame(db, post_id, (fields.get("frame") or [""])[0])
+                if account_id is not None and str(post_id).isdigit() and not post_on_account(db, post_id, account_id):
+                    error = "That post can no longer be changed."
+                else:
+                    error = choose_frame(db, post_id, (fields.get("frame") or [""])[0])
                 if error:
-                    state_set(db, "planner_notice", error)
+                    write_setting(db, "planner_notice", error, account_id)
                 location = f"/schedule?post={int(post_id)}" if str(post_id).isdigit() else "/schedule"
                 self.redirect(location)
                 return
             elif action == "queue":
                 ids = fields.get("post_id") or []
-                queued, skipped = queue_drafts(db, ids)
+                queued, skipped = queue_drafts(db, ids, account_id=account_id)
                 if not ids:
                     notice = "Choose a draft first."
                 elif queued and not skipped:
@@ -5457,14 +7400,14 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     noun = "draft" if len(queued) == 1 else "drafts"
                     notice = f"Queued {len(queued)} {noun}. " + " ".join(item["error"] for item in skipped)
-                state_set(db, "planner_notice", notice)
+                write_setting(db, "planner_notice", notice, account_id)
                 if queued:
                     WAKE.set()
                 self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month"))
                 return
             elif action == "delete":
                 ids = fields.get("post_id") or []
-                deleted, skipped = delete_drafts(db, ids)
+                deleted, skipped = delete_drafts(db, ids, account_id=account_id)
                 if not ids:
                     notice = "Choose a draft first."
                 elif deleted and not skipped:
@@ -5475,7 +7418,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     noun = "draft" if len(deleted) == 1 else "drafts"
                     notice = f"Deleted {len(deleted)} {noun}. " + " ".join(item["error"] for item in skipped)
-                state_set(db, "planner_notice", notice)
+                write_setting(db, "planner_notice", notice, account_id)
                 self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month"))
                 return
             else:
@@ -5486,10 +7429,14 @@ class Handler(BaseHTTPRequestHandler):
     def handle_hashtags(self, fields):
         action = (fields.get("action") or [""])[0]
         with db_session() as db:
+            account_id = selected_account_id(db) or 1
             if action == "delete":
                 set_id = (fields.get("set_id") or [""])[0]
                 if str(set_id).isdigit():
-                    db.execute("DELETE FROM hashtag_set WHERE id = ?", (int(set_id),))
+                    db.execute(
+                        "DELETE FROM hashtag_set WHERE id = ? AND account_id = ?",
+                        (int(set_id), account_id),
+                    )
                     db.commit()
             elif action == "save":
                 name = " ".join((fields.get("name") or [""])[0].split())[:40]
@@ -5498,8 +7445,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_html(400, page_shell("Planning", error_page(["A hashtag set needs a name and some text."])))
                     return
                 db.execute(
-                    "INSERT INTO hashtag_set (name, body, created_at) VALUES (?, ?, ?)",
-                    (name, body, now_iso()),
+                    "INSERT INTO hashtag_set (name, body, created_at, account_id) VALUES (?, ?, ?, ?)",
+                    (name, body, now_iso(), account_id),
                 )
                 db.commit()
             else:
@@ -5588,30 +7535,68 @@ class Handler(BaseHTTPRequestHandler):
                 """,
                 (user_token, user_expiry, json.dumps(pages), now_iso()),
             )
+            active_ids = {row["page_id"] for row in list_accounts(db, active_only=True)}
             db.commit()
+        listed = {page["id"] for page in pages}
+        already = listed & active_ids
+        precheck = already or listed
         options = []
         for page in pages:
             instagram = (page.get("instagram_business_account") or {}).get("username")
             label = page["name"] + (f" · Instagram @{instagram}" if instagram else " · no linked Instagram")
+            checked = " checked" if page["id"] in precheck else ""
             options.append(
-                f'<label><input type="radio" name="page_id" value="{html.escape(page["id"])}" required> {html.escape(label)}</label><br>'
+                f'<label><input type="checkbox" name="page_id" value="{html.escape(page["id"])}"{checked}> {html.escape(label)}</label><br>'
             )
-        body = "<p>Choose the Page to connect.</p><form method=\"post\" action=\"/auth/meta/choose\">" + "".join(options) + '<p><button type="submit">Save</button></p></form>'
+        body = "<p>Choose the Pages to connect. Leave a Page unticked to hide it. Its posts stay on this computer.</p><form method=\"post\" action=\"/auth/meta/choose\">" + "".join(options) + '<p><button type="submit">Save</button></p></form>'
         self.send_html(200, page_shell("Choose a Page", body))
 
     def handle_choose(self, page_id):
+        if isinstance(page_id, str):
+            chosen_ids = [page_id] if page_id else []
+        else:
+            chosen_ids = [item for item in (page_id or []) if item]
         with db_session() as db:
             pending = db.execute("SELECT * FROM pending_login WHERE id = 1").fetchone()
             if pending is None:
                 self.send_html(400, page_shell("Choose a Page", error_page(["The Page list expired. Connect again."])))
                 return
             pages = json.loads(pending["pages_json"])
-            chosen = next((page for page in pages if page["id"] == page_id), None)
-            if chosen is None:
+            by_id = {page["id"]: page for page in pages}
+            if not chosen_ids:
+                self.send_html(400, page_shell("Choose a Page", error_page(["Choose at least one Page."])))
+                return
+            if any(item not in by_id for item in chosen_ids):
                 self.send_html(400, page_shell("Choose a Page", error_page(["That Page was not in the list."])))
                 return
-            save_connection(db, chosen, pending["user_token"], pending["user_token_expires_at"])
+            for item in chosen_ids:
+                save_connection(db, by_id[item], pending["user_token"], pending["user_token_expires_at"])
+            listed = set(by_id)
+            chosen = set(chosen_ids)
+            moment = now_iso()
+            for row in list_accounts(db, active_only=False):
+                if row["page_id"] in listed and row["page_id"] not in chosen:
+                    db.execute(
+                        "UPDATE connection SET active = 0, updated_at = ? WHERE id = ?",
+                        (moment, row["id"]),
+                    )
+            db.commit()
         self.redirect("/")
+
+    def handle_account(self, fields):
+        raw = (fields.get("account_id") or [""])[0]
+        nxt = (fields.get("next") or ["/"])[0]
+        if nxt not in {"/", "/schedule"}:
+            nxt = "/"
+        with db_session() as db:
+            if str(raw).isdigit():
+                row = db.execute(
+                    "SELECT id FROM connection WHERE id = ? AND COALESCE(active, 1) = 1",
+                    (int(raw),),
+                ).fetchone()
+                if row is not None:
+                    state_set(db, "account_id", str(row["id"]))
+        self.redirect(nxt)
 
 
 def main():
