@@ -116,7 +116,7 @@ Unknown paths return 404. Successful HTML is `no-store`.
 | --- | --- |
 | `/` | Analytics, or the connect panel when no Page is saved |
 | `/compose` | Create post. `?id=` edits a draft or a queued post. `?day=YYYY-MM-DD` prefills that day at the first slot, or 18:00. `?slot=next` prefills the next open slot. `?media=` reuses a saved file. |
-| `/schedule` | Planning. `?post=` opens a post. `?select=all` checks every draft. `?view=month` shows four weeks. |
+| `/schedule` | Planning. `?post=` opens a post. `?select=all` checks every draft. `?view=month` shows four weeks. After Browse, `?use=reel` or `?use=music` with `?path=` fills that box and does not save it. |
 | `/media/{name}` | A stored upload. The name must be 16 hex characters, a dot, and an extension. |
 | `/thumbs/{name}` | A cached picture. The name must be 20 hex characters and end in `.jpg`, `.png`, or `.webp`. |
 | `/auth/meta/start` | Starts Facebook Login. |
@@ -137,6 +137,8 @@ The account menu is a POST form. It lists each turned-on Page as the Page name a
 | `/analytics/tone` | Saves the reply-tone prompt for the open Page. |
 | `/analytics/likes` | Saves the like switch. |
 | `/planner/settings` | Slots, folders, music, one reel draft, prepare, voice, a voice note from posts that did well, cover, queue, or delete. |
+| `/planner/browse` | Opens the computer's folder window for the reel folder or the music folder. A choice redirects back with the path filled in and does not save it. Cancel leaves the box as it was. |
+| `/compose/browse` | Opens the computer's file window for a photo or video. A choice returns to Create post with that file selected. |
 | `/hashtags` | Saves or deletes a hashtag set. |
 
 Request bodies larger than 100 MB plus 2 MB are rejected. Uploaded files themselves are capped at 100 MB.
@@ -169,7 +171,7 @@ Fields:
 - Caption.
 - Hashtags. The cleaner keeps up to 8 unique lowercase tags. Each tag keeps letters, numbers, `_`, and `-`, and is cut at 24 characters. Saved hashtag sets can be inserted into the caption.
 - Networks: Facebook, Instagram, or both.
-- A local image or video, a public image URL, or a previously saved file. The two media choices are exclusive with a video: a video file and an image URL together are rejected.
+- A local image or video, a public image URL, or a previously saved file. The Photo or video Browse button posts to `/compose/browse` and opens the computer's file window, including mounted drives. The chosen file is named beside the button and is copied into `media/` when the post is saved. The two media choices are exclusive with a video: a video file and an image URL together are rejected.
 - When: now, or a date and time. Schedule with an empty time asks for a date and time.
 - Intent: schedule, or save a draft.
 
@@ -298,9 +300,11 @@ A set needs a name and a body. The name is cut at 40 characters and the body at 
 
 ### Reel folder
 
-The folder must resolve inside `/home/prateekdwivedi`. An empty setting is allowed. A path outside that home directory, or a path that is not a directory, is rejected. The same path cannot be the reel folder or the music folder of another Page, including a hidden Page. The message is "Another account already uses that folder." An empty path is not a conflict. One Page may use the same folder for reels and music. Each Page has its own folder, volumes, next track, song choice, mix switch, and voice note.
+The folder must resolve inside `/home/prateekdwivedi` or on a mounted drive under `/mnt`, `/media`, `/run/media`, or a desktop `gvfs` mount. An empty setting is allowed. `/tmp` and other system folders are rejected. The message says the folder has to stay inside the home directory or on a mounted drive. A path that is not a directory is rejected. The same path cannot be the reel folder or the music folder of another Page, including a hidden Page. The message is "Another account already uses that folder." An empty path is not a conflict. One Page may use the same folder for reels and music. Each Page has its own folder, volumes, next track, song choice, mix switch, and voice note.
 
-The list shows the newest 24 video files. Directories, unreadable entries, and symlinks whose target leaves the folder are skipped. Prepare uses the same filter with no 24-file cap.
+The folder box has a Browse button. It posts to `/planner/browse` and opens the computer's folder window on this login's desktop. The window starts in the saved folder when that folder is allowed, otherwise in the home directory. Choosing a folder fills the box and does not write the setting. Save folder still does. Cancel leaves the box unchanged. A folder outside home and the mounted drives is refused. If the window cannot open, Planning says "The folder window could not open." Planning stays free of page script.
+
+The list under the form shows the newest 24 video files once the browser is closed. Directories, unreadable entries, and symlinks whose target leaves the folder are skipped. Prepare uses the same filter with no 24-file cap.
 
 Make draft:
 
@@ -314,7 +318,7 @@ A source file over 100 MB is rejected. The original file in the reel folder is n
 
 ### Music
 
-The music folder follows the same home-directory rule. Tracks are regular files whose resolved parent is the folder, in case-insensitive name order. Extensions are `.mp3`, `.m4a`, `.aac`, `.wav`, `.ogg`, and `.flac`.
+The music folder follows the same home-directory and mounted-drive rule. Its box has the same Browse button as the reel folder, and that window does not change the next song. Save music stores the folder, the volumes, and the song choice. Tracks are regular files whose resolved parent is the folder, in case-insensitive name order. Extensions are `.mp3`, `.m4a`, `.aac`, `.wav`, `.ogg`, and `.flac`.
 
 The Music card has a checkbox, "Mix a song into each reel," saved with the folder, the volumes, and the song choice. A missing value is off, and so is `0`. Off keeps the reel's own audio. The folder and volumes stay saved. An empty folder, a folder of songs, or a bad saved path does not block the draft and does not move the next-song index. Prepare takes reels newest-first. The song choice is not used, and Gemma is not asked to pick a song. Saving the form with the box unchecked stores off for that Page only. Saving it checked stores on for that Page only. One Page's switch does not change another's.
 
@@ -334,25 +338,26 @@ Defaults before a saved volume are song 80 and original 40.
 
 Prepare is a background job for the Page that was open when it was clicked. The form offers 7 or 14 reels. Any other count becomes 7. One prepare runs at a time on this computer. A second prepare, from any Page, sets that Page's notice to "A prepare is already running." The other Page's Planning screen stays idle and does not name the busy Page. Drafts land only on the Page that started the job.
 
+The same card has one checkbox for each quality check: Duplicate reel, One face, Quiet edges, and Caption match. Each is on until this Page saves it off. Clicking Prepare drafts saves the four choices for the open Page, including when a prepare is already running. A missing value stays on. An unchecked box skips only that check. Duplicate reel also applies when Make draft copies one file. One face off skips the reel check. Quiet edges off skips the silence trim. Caption match off skips the caption check. Cover frames, spoken words, and the hook, caption, and tags are still written.
+
 The job:
 
 1. Reads better Instagram hours from that Page's analytics snapshot. Those hours become the placement times. If none parse, that Page's slots are used. If those are empty, the times are 10:00 and 18:00 IST.
 2. Walks reel files that are not already the source of a non-cancelled post. Random mode shuffles that list first only when mixing is on. Otherwise, and for the other modes, the order stays newest-first.
 3. Places each draft on the next free minute. A minute is taken when any non-cancelled post already uses it. The search looks 120 days ahead. If it runs out, the rest of the batch stops with "No open time in the next few months."
 4. Makes each draft. Music is mixed only when that Page's mix switch is on and a folder is set.
-5. Prepares each new draft: a reel check on the media copy, a trim of quiet at the start and the end, then frames, cover, spoken words, hook, caption, a caption check, and tags.
+5. Prepares each new draft. The reel check, the quiet-edge trim, and the caption check run only when that Page's checkbox for them is on. Frames, cover, spoken words, hook, caption, and tags still run.
 
 While the stage is `fill` or `prepare`, Planning adds a meta refresh every 3 seconds. The banner names the file and the count. During `prepare` it says it is checking the reel, then the cover and caption. When the stage is `done`, the next Planning view shows the created count and the skip reasons once, then clears the status. A prepare that was still `fill` or `prepare` when the process starts is marked done with "The prepare stopped. Run it again."
 
 ### Reel check
 
-The check runs only while preparing a new video draft, on the file in `media/`, before cover frames are taken. It does not run on an existing draft, and the queue thread does not call it. The file in the reel folder is not written.
+The check runs only while preparing a new video draft, and only when this Page's One face box is checked. It runs on the file in `media/`, before cover frames are taken. It does not run on an existing draft, and the queue thread does not call it. The file in the reel folder is not written. An unchecked box skips the check and does not add a note.
 
-About two frames a second are sampled. YuNet counts faces in each sample.
+About two frames a second are sampled. YuNet finds every face in those samples, and the reel is kept to one face. Faces are grouped across the whole reel. Two faces in the same sample stay different people unless the boxes sit on top of each other. Across samples, a face joins a person when the aligned picture is close. A face that stays near the same place can join that person with a looser match. The person in the most samples is the reel's face. A tie keeps the larger face. A sample that shows anyone else is bad, including a sample that shows the reel's face and another person together. Samples of only that one face are not bad for this reason. A reel with no face does not fail this part.
 
-- Two or more faces mark that sample bad.
-- One face is clear when its score is at least 0.85, the box is at least 8% of the frame on both sides, and the box is not clipped on both axes.
-- Zero faces, or one face that fails those tests, is odd.
+- The reel's face is clear when its score is at least 0.85, the box is at least 8% of the frame on both sides, and the box is not clipped on both axes.
+- A sample with no face, or only the reel's face when that face fails those tests, is odd.
 
 Qwen3-VL 8B looks at odd stretches only. It sees every frame in the stretch, up to 24 frames for the whole reel. Clear frames are not sent. It is asked to mark a frame bad only for a melted face, half a face, a smear, a face torn away, or a hard seam. A normal frame with no person, and a clear single face, are not bad. If any looked-at frame in a stretch is bad, the whole stretch is bad. A model error does not mark the stretch bad. Frames past the 24-look budget are noted as not checked. The reel check waits behind a reply that is already waiting for the local chat. The call that is already running finishes first.
 
@@ -370,7 +375,7 @@ YuNet looks at the frames first. One clear face becomes the cover, and Gemma is 
 
 The caption call can include the cover JPEG and a 12-second mono 16 kHz speech excerpt starting one second in, when the file has audio. Whisper small reads that excerpt on the CPU and the prompt can include "Words spoken in the reel". The excerpt is still attached for Gemma. Spoken text is left blank when the Whisper program is missing, the model file is missing or not the full small model, the excerpt is too short, or the program fails. The prompt also includes the voice note and up to 16 hashtags that already appear on posts with a like count above zero. The model returns a hook, a caption, and up to 8 tags. Liked tags are merged in after the model's tags. The hook is cut at 180 characters. Hook plus caption stay within 2200.
 
-After a hook or caption is written, the same frames are checked once more. The note "The caption may not match this reel." is added only when the model says the words describe a place, object, or action that is not in the frames. A missing answer, or a failed call, does not add that note and does not clear the caption. The draft stays a draft.
+After a hook or caption is written, and when this Page's Caption match box is checked, the same frames are checked once more. An unchecked box skips that call. The note "The caption may not match this reel." is added only when the model says the words describe a place, object, or action that is not in the frames. A missing answer, or a failed call, does not add that note and does not clear the caption. The draft stays a draft.
 
 Text the user has already typed is kept. A hook, caption, tag list, or cover that is already stored is not replaced by the model. If the draft is deleted or queued before the model returns, the result is discarded.
 
@@ -378,9 +383,9 @@ A failure to grab frames, choose a cover, or write a caption stores a short note
 
 The voice note is saved on Planning, included in later caption prompts, and can be cleared. It is not posted by itself. A button, "Write voice note from posts that did well", asks Gemma for a note from this Page's captions that have a like count above zero, up to 8 captions. With none, Planning says to publish a few posts first and the saved note stays. If the model fails or returns an empty note, the saved note stays and Planning says it could not be written. The message is shown once.
 
-Before the media copy is made, one frame near the middle is hashed. A reel whose hash is within 8 bits of a non-cancelled post on the same Page is skipped with "This reel looks like one already used." A hash that cannot be computed does not skip the reel. The cover chosen later replaces that hash while the row is still a draft.
+Duplicate reel runs before the media copy is made, when this Page's Duplicate reel box is checked. An unchecked box still stores the picture hash and does not skip the file. One frame near the middle is hashed. A reel whose hash is within 8 bits of a non-cancelled post on the same Page is skipped with "Duplicate reel." A hash that cannot be computed does not skip the reel. The cover chosen later replaces that hash while the row is still a draft.
 
-After the reel check, quiet at the very start or the very end is trimmed when it lasts at least 0.35 seconds. Quiet in the middle stays. The file is left unchanged when the reel is shorter than 2 seconds, less than 1 second would remain, or ffmpeg fails. The note says "Trimmed quiet at the start", "the end", or both.
+After the reel check, and when this Page's Quiet edges box is checked, quiet at the very start or the very end is trimmed when it lasts at least 0.35 seconds. An unchecked box leaves the audio untouched. Quiet in the middle stays. The file is left unchanged when the reel is shorter than 2 seconds, less than 1 second would remain, or ffmpeg fails. The note says "Trimmed quiet at the start", "the end", or both.
 
 ## 11. Analytics
 
@@ -567,12 +572,12 @@ Thumbnail bytes written by the app must be JPEG, between 32 bytes and 2 MB.
 
 `python3 test_mvp.py` from this folder runs the suite. It uses an in-memory database and fake HTTP handlers. Tokens in the tests are placeholders. The suite covers compose rules, OAuth state matching, publish branching, the queue and crash recovery, planner placement, music and reel path checks, prepare text retention, the reel check's cut rules, analytics math and tiles, comment threads, the casual reply rules including the replacement line and the permission notice, and separate Pages that do not share a screen, a folder, a queue, or a reply pass.
 
-A passing run prints `OK`. The current file contains 144 test methods. The tests do not call the live Page, do not send a reply, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a lookalike reel, spoken words in the caption prompt, the voice note from liked posts, the reply-tone prompt, Instagram hashtags as the first comment, and a waiting reply running before the next prepare call.
+A passing run prints `OK`. The current file contains 149 test methods. The tests do not call the live Page, do not send a reply, do not open the folder window, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a duplicate reel, one face per reel, optional quality checks, spoken words in the caption prompt, the voice note from liked posts, the reply-tone prompt, Instagram hashtags as the first comment, a waiting reply running before the next prepare call, a mounted drive as an allowed folder, and the folder window filling the box.
 
 ## 16. Operational notes
 
 - Keep a single process on port 8000.
 - Restart the service only when this code has changed, prepare is idle, nothing is `publishing`, and no queued post is already due. A restart with the reply switch on starts a reply pass. Comments already stored are not sent again.
 - Do not commit `.env`, the database, certificates, `media/`, `thumbs/`, `.vendor/`, or `models/`.
-- Reel and music folders must stay inside `/home/prateekdwivedi`.
+- Reel and music folders must stay inside `/home/prateekdwivedi` or on a mounted drive.
 - Covers, captions, replies, and the voice note use `gemma4:12b`. The reel check uses `qwen3-vl:8b`. Whisper small runs on the CPU and does not use Ollama. One local chat runs at a time, and a waiting reply goes first. The queue must not wait on either model. Prepare and replies already run on their own threads.

@@ -64,6 +64,9 @@ WHISPER_BIN = ROOT / ".vendor" / "whisper" / "whisper-cli"
 WHISPER_MODEL = ROOT / "models" / "ggml-small.bin"
 WHISPER_BYTES = 487601967
 HASH_CLOSE = 8
+FACE_MATCH = 0.75
+FACE_TRACK = 0.55
+SAME_BOX_IOU = 0.5
 QC_PROMPT = (
     "This is one frame from a reel that already has a new face. "
     "Mark it bad only when the picture is visibly broken: a melted face, half a face, "
@@ -728,7 +731,17 @@ ACCOUNT_KEYS = frozenset({
     "reply_tone",
     "weekly_note",
     "weekly_note_on",
+    "qc_duplicate",
+    "qc_face",
+    "qc_quiet",
+    "qc_caption",
 })
+QC_CHECKS = (
+    ("qc_duplicate", "Duplicate reel"),
+    ("qc_face", "One face"),
+    ("qc_quiet", "Quiet edges"),
+    ("qc_caption", "Caption match"),
+)
 _ACCOUNT_BAR = threading.local()
 
 
@@ -1256,16 +1269,173 @@ def home_directory():
     return Path("/home/prateekdwivedi").resolve()
 
 
-def safe_reel_root(raw):
+SKIP_FS = {
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup2", "cgroup", "tmpfs",
+    "securityfs", "pstore", "bpf", "tracefs", "debugfs", "configfs",
+    "fusectl", "mqueue", "hugetlbfs", "ramfs", "nsfs", "autofs",
+    "binfmt_misc", "rpc_pipefs", "overlay",
+}
+OUTSIDE_FOLDER = "That folder has to stay inside your home directory or on a mounted drive."
+BROWSE_NOTICES = {
+    "window": "The folder window could not open.",
+    "outside": OUTSIDE_FOLDER,
+    "file": "Use a jpg, png, or webp image, or an mp4 or mov video.",
+    "missing": "That file is not available.",
+    "large": "That file is larger than 100 MB.",
+}
+
+
+def path_under_roots(path, roots):
+    for root in roots:
+        if path == root or root in path.parents:
+            return True
+    return False
+
+
+def storage_roots():
+    """Home, plus mounted drives the folder window can open."""
+    roots = [home_directory()]
+    try:
+        lines = Path("/proc/mounts").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[2] in SKIP_FS:
+            continue
+        mount = (
+            parts[1]
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+        )
+        try:
+            path = Path(mount).resolve()
+        except OSError:
+            continue
+        text = str(path)
+        mounted = (
+            text == "/mnt" or text.startswith("/mnt/")
+            or text == "/media" or text.startswith("/media/")
+            or text.startswith("/run/media/")
+            or "/gvfs/" in text or text.endswith("/gvfs")
+        )
+        if mounted and path not in roots:
+            roots.append(path)
+    return roots
+
+
+def path_under_storage(path):
+    return path_under_roots(path, storage_roots())
+
+
+def storage_directory(raw):
     if not (raw or "").strip():
         return None, None
-    root = Path(raw).expanduser().resolve()
-    home = home_directory()
-    if root != home and home not in root.parents:
-        return None, "The reel folder has to stay inside your home directory."
+    try:
+        root = Path(raw).expanduser().resolve()
+    except OSError:
+        return None, "That folder could not be opened."
+    if not path_under_storage(root):
+        return None, OUTSIDE_FOLDER
     if not root.is_dir():
-        return None, "That reel folder is not a directory."
+        return None, "That folder is not a directory."
     return root, None
+
+
+def storage_file(raw):
+    if not (raw or "").strip():
+        return None, None
+    try:
+        path = Path(raw).expanduser().resolve()
+    except OSError:
+        return None, "That file could not be opened."
+    if not path_under_storage(path):
+        return None, OUTSIDE_FOLDER
+    if not path.is_file():
+        return None, "That file is not available."
+    if media_kind_for(path.name) is None:
+        return None, "Use a jpg, png, or webp image, or an mp4 or mov video."
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None, "That file could not be opened."
+    if size > MAX_UPLOAD:
+        return None, "That file is larger than 100 MB."
+    return path, None
+
+
+def picked_file_fields(query):
+    chosen = (query.get("file") or [""])[0]
+    if not chosen:
+        return {}, None
+    path, error = storage_file(chosen)
+    if error or path is None:
+        return {}, error or "That file is not available."
+    return {"local_file": str(path), "local_name": path.name}, None
+
+
+def session_env():
+    """Let a service process open a window on this login's desktop."""
+    env = os.environ.copy()
+    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = runtime
+    runtime_path = Path(runtime)
+    if not env.get("WAYLAND_DISPLAY"):
+        for name in ("wayland-0", "wayland-1"):
+            if (runtime_path / name).exists():
+                env["WAYLAND_DISPLAY"] = name
+                break
+    if not env.get("DISPLAY"):
+        for name in ("X0", "X1"):
+            if (Path("/tmp/.X11-unix") / name).exists():
+                env["DISPLAY"] = ":" + name[1:]
+                break
+    bus = runtime_path / "bus"
+    if bus.exists() and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
+
+
+def open_picker(directory, start=""):
+    """Open the system folder or file window. Returns (path, error). Cancel is empty."""
+    if directory:
+        command = ["zenity", "--file-selection", "--directory", "--title=Choose a folder"]
+    else:
+        command = [
+            "zenity",
+            "--file-selection",
+            "--title=Choose a photo or video",
+            "--file-filter=Photos and videos | *.mp4 *.MP4 *.mov *.MOV *.m4v *.M4V *.jpg *.jpeg *.JPG *.JPEG *.png *.webp",
+        ]
+    if start:
+        folder = str(Path(start))
+        if directory and not folder.endswith("/"):
+            folder += "/"
+        command.append("--filename=" + folder)
+    try:
+        result = subprocess.run(
+            command,
+            env=session_env(),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", "The folder window could not open."
+    if result.returncode == 1:
+        return "", ""
+    if result.returncode != 0 or not (result.stdout or "").strip():
+        return "", "The folder window could not open."
+    return (result.stdout or "").strip().split("\n", 1)[0], ""
+
+
+def safe_reel_root(raw):
+    root, error = storage_directory(raw)
+    if error == "That folder is not a directory.":
+        return None, "That reel folder is not a directory."
+    return root, error
 
 
 def list_reels(raw, limit=24):
@@ -1319,15 +1489,65 @@ def list_library(db=None, account_id=None):
 
 
 def safe_music_root(raw):
-    if not (raw or "").strip():
-        return None, None
-    root = Path(raw).expanduser().resolve()
-    home = home_directory()
-    if root != home and home not in root.parents:
-        return None, "The music folder has to stay inside your home directory."
-    if not root.is_dir():
+    root, error = storage_directory(raw)
+    if error == "That folder is not a directory.":
         return None, "That music folder is not a directory."
-    return root, None
+    return root, error
+
+
+def folder_inside_home(raw):
+    return storage_directory(raw)
+
+
+def browse_listing(raw, kind):
+    """Folders and matching files inside the home directory. Nothing is saved."""
+    home = home_directory()
+    requested = (raw or "").strip()
+    error = ""
+    if requested:
+        current, error = folder_inside_home(requested)
+        if current is None:
+            current = home
+    else:
+        current = home
+    parent = current.parent if current != home and home in current.parents else None
+    folders = []
+    files = []
+    try:
+        entries = sorted(current.iterdir(), key=lambda item: item.name.lower())
+    except OSError:
+        entries = []
+        error = error or "That folder could not be read."
+    for path in entries:
+        if path.name.startswith("."):
+            continue
+        if len(folders) >= 200 and len(files) >= 200:
+            break
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved != home and home not in resolved.parents:
+            continue
+        if resolved.is_dir():
+            if len(folders) < 200:
+                folders.append((path.name, str(resolved)))
+            continue
+        if not resolved.is_file() or resolved.parent != current.resolve():
+            continue
+        if kind == "music":
+            keep = resolved.suffix.lower() in AUDIO_EXTENSIONS
+        else:
+            keep = media_kind_for(path.name) == "video"
+        if keep and len(files) < 200:
+            files.append(path.name)
+    return {
+        "current": str(current),
+        "parent": str(parent) if parent else "",
+        "folders": folders,
+        "files": files,
+        "error": error or "",
+    }
 
 
 def parse_volume(raw, default):
@@ -1380,6 +1600,20 @@ def music_mode(db, account_id=None):
 def music_mix_on(db, account_id=None):
     """Missing and any value other than 1 leave the reel's own audio in place."""
     return read_setting(db, "music_mix", account_id) == "1"
+
+
+def qc_enabled(db, key, account_id=None):
+    """A missing quality check stays on. Only a saved 0 turns it off."""
+    return read_setting(db, key, account_id) != "0"
+
+
+def qc_choices(db, account_id=None):
+    return {key: qc_enabled(db, key, account_id) for key, _label in QC_CHECKS}
+
+
+def save_qc_choices(db, fields, account_id=None):
+    for key, _label in QC_CHECKS:
+        write_setting(db, key, "1" if (fields.get(key) or [""])[0] == "1" else "0", account_id)
 
 
 def choose_track(root, db, account_id=None, avoid=None):
@@ -1629,8 +1863,8 @@ def make_reel_draft(db, filename, publish_at=None, account_id=None, avoid_tracks
     if source.stat().st_size > MAX_UPLOAD:
         return None, "That file is larger than 100 MB."
     digest = reel_frame_hash(source)
-    if digest and reel_hash_taken(db, account_id or 1, digest):
-        return None, "This reel looks like one already used."
+    if digest and qc_enabled(db, "qc_duplicate", account_id) and reel_hash_taken(db, account_id or 1, digest):
+        return None, "Duplicate reel."
     label = ""
     track = None
     if music_mix_on(db, account_id):
@@ -2434,24 +2668,224 @@ def align_frame(image):
     return image
 
 
-def sample_kind(image):
-    """'bad' is two or more faces. 'odd' needs a closer look. 'clear' is one steady face."""
-    frame = align_frame(image)
+def detect_face_rows(frame):
     _count, rows = yunet_detector(frame.shape[1], frame.shape[0]).detect(frame)
     if rows is None or len(rows) == 0:
-        return "odd"
-    if len(rows) >= 2:
-        return "bad"
-    row = rows[0]
+        return []
+    return [tuple(float(item) for item in row) for row in rows]
+
+
+def face_is_clear(frame, row):
     box_x, box_y, box_w, box_h = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
     score = float(row[14]) if len(row) > 14 else 1.0
     width, height = frame.shape[1], frame.shape[0]
     clipped_x = box_x <= 1 or box_x + box_w >= width - 1
     clipped_y = box_y <= 1 or box_y + box_h >= height - 1
     tiny = box_w < width * 0.08 or box_h < height * 0.08
-    if score < 0.85 or tiny or (clipped_x and clipped_y):
+    return not (score < 0.85 or tiny or (clipped_x and clipped_y))
+
+
+def sample_kind(image):
+    """Cover frames still use one sample. 'bad' here means that still shows two faces."""
+    frame = align_frame(image)
+    rows = detect_face_rows(frame)
+    if not rows:
         return "odd"
-    return "clear"
+    if len(rows) >= 2:
+        return "bad"
+    if face_is_clear(frame, rows[0]):
+        return "clear"
+    return "odd"
+
+
+def unit_vector(values):
+    try:
+        total = sum(float(item) * float(item) for item in values) ** 0.5
+    except (TypeError, ValueError):
+        return None
+    if total < 1e-6:
+        return None
+    return tuple(float(item) / total for item in values)
+
+
+def vector_dot(left, right):
+    if not left or not right or len(left) != len(right):
+        return -1.0
+    return sum(a * b for a, b in zip(left, right))
+
+
+def blend_unit(mean, vector, count):
+    mixed = tuple((((count - 1) * left) + right) / count for left, right in zip(mean, vector))
+    return unit_vector(mixed) or mean
+
+
+def box_iou(left, right):
+    lx, ly, lw, lh = left
+    rx, ry, rw, rh = right
+    x1 = max(lx, rx)
+    y1 = max(ly, ry)
+    x2 = min(lx + lw, rx + rw)
+    y2 = min(ly + lh, ry + rh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = (lw * lh) + (rw * rh) - inter
+    if union <= 0:
+        return 0.0
+    return inter / union
+
+
+def centers_close(left, right):
+    if not left or not right:
+        return False
+    lx, ly, lw, lh = left
+    rx, ry, rw, rh = right
+    gap = max(lw, lh, rw, rh, 1.0) * 1.25
+    dx = (lx + lw / 2) - (rx + rw / 2)
+    dy = (ly + lh / 2) - (ry + rh / 2)
+    return dx * dx + dy * dy <= gap * gap
+
+
+def face_chip(frame, row):
+    import cv2
+    import numpy as np
+    height, width = frame.shape[:2]
+    try:
+        src = np.array(
+            [[float(row[4 + (2 * point)]), float(row[5 + (2 * point)])] for point in range(5)],
+            dtype=np.float32,
+        )
+        template = np.array(
+            [[11.0, 13.0], [21.0, 13.0], [16.0, 18.0], [12.5, 23.5], [19.5, 23.5]],
+            dtype=np.float32,
+        )
+        usable = bool(np.isfinite(src).all()) and float(np.linalg.norm(src[0] - src[1])) >= 2
+    except (TypeError, ValueError, IndexError):
+        usable = False
+        src = None
+        template = None
+    chip = None
+    if usable:
+        try:
+            matrix, _inliers = cv2.estimateAffinePartial2D(src, template, method=cv2.LMEDS)
+        except cv2.error:
+            matrix = None
+        if matrix is not None:
+            chip = cv2.warpAffine(frame, matrix, (32, 32), flags=cv2.INTER_LINEAR)
+    if chip is None or getattr(chip, "size", 0) == 0:
+        x, y, w, h = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+        if w < 2 or h < 2:
+            return None
+        left = max(0, int(x))
+        top = max(0, int(y))
+        right = min(width, int(x + w))
+        bottom = min(height, int(y + h))
+        if right - left < 2 or bottom - top < 2:
+            return None
+        chip = cv2.resize(frame[top:bottom, left:right], (32, 32), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(chip, cv2.COLOR_BGR2GRAY) if len(chip.shape) == 3 else chip
+    small = cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA)
+    return unit_vector(float(item) - float(small.mean()) for item in small.reshape(-1))
+
+
+def describe_faces(image):
+    frame = align_frame(image)
+    found = []
+    for row in detect_face_rows(frame):
+        box = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+        found.append({
+            "vector": face_chip(frame, row),
+            "clear": face_is_clear(frame, row),
+            "area": max(0.0, box[2] * box[3]),
+            "box": box,
+        })
+    return found
+
+
+def assign_face_ids(frames):
+    """Group faces across the reel. Two separated faces in one sample stay different people."""
+    means = []
+    last_boxes = []
+    assigned = []
+    areas = []
+    for faces in frames:
+        ids = []
+        frame_areas = []
+        used = {}
+        for face in faces or []:
+            vector = unit_vector(face.get("vector") or ())
+            box = tuple(face.get("box") or (0, 0, 0, 0))
+            area = float(face.get("area") or 0)
+            best = None
+            best_score = -1.0
+            if vector is not None:
+                for index, mean in enumerate(means):
+                    if index in used and box_iou(used[index], box) < SAME_BOX_IOU:
+                        continue
+                    threshold = FACE_TRACK if centers_close(last_boxes[index], box) else FACE_MATCH
+                    score = vector_dot(mean, vector)
+                    if score >= threshold and score > best_score:
+                        best = index
+                        best_score = score
+            if vector is None or best is None:
+                if vector is None:
+                    ids.append(None)
+                else:
+                    means.append(vector)
+                    last_boxes.append(box)
+                    ids.append(len(means) - 1)
+                    used[len(means) - 1] = box
+            else:
+                means[best] = blend_unit(means[best], vector, sum(1 for prior in assigned for ident in prior if ident == best) + 1)
+                last_boxes[best] = box
+                ids.append(best)
+                used[best] = box
+            frame_areas.append(area)
+        assigned.append(ids)
+        areas.append(frame_areas)
+    return assigned, areas
+
+
+def dominant_face_id(assigned, areas):
+    hits = {}
+    size = {}
+    for ids, frame_areas in zip(assigned, areas):
+        seen = {}
+        for ident, area in zip(ids, frame_areas):
+            if ident is None:
+                continue
+            seen[ident] = max(seen.get(ident, 0.0), area)
+        for ident, area in seen.items():
+            hits[ident] = hits.get(ident, 0) + 1
+            size[ident] = size.get(ident, 0.0) + area
+    if not hits:
+        return None
+    return max(hits, key=lambda ident: (hits[ident], size.get(ident, 0.0)))
+
+
+def label_reel_faces(frames):
+    """One face for the reel. A sample that shows anyone else is bad."""
+    readable = [[] if frame is None else frame for frame in frames]
+    assigned, areas = assign_face_ids(readable)
+    dominant = dominant_face_id(assigned, areas)
+    kinds = []
+    for frame, ids in zip(frames, assigned):
+        if frame is None:
+            kinds.append("clear")
+            continue
+        if not frame:
+            kinds.append("odd")
+            continue
+        known = [ident for ident in ids if ident is not None]
+        extra = dominant is not None and any(ident != dominant for ident in known)
+        if not extra and len(frame) >= 2 and len(known) < len(frame) and any(ident == dominant for ident in known):
+            extra = True
+        if extra:
+            kinds.append("bad")
+            continue
+        if any(face.get("clear") and ident == dominant for face, ident in zip(frame, ids)):
+            kinds.append("clear")
+        else:
+            kinds.append("odd")
+    return kinds
 
 
 def bad_stretches(flags):
@@ -2614,17 +3048,14 @@ def read_reel_samples(path):
         files = sorted(work.glob("f-*.jpg"))
         if not files:
             raise RuntimeError("The reel check found no frames.")
-        kinds = []
+        found = []
         jpegs = []
         for item in files:
             data = item.read_bytes()
             image = cv2.imread(str(item))
-            if image is None:
-                kinds.append("clear")
-            else:
-                kinds.append(sample_kind(image))
+            found.append(None if image is None else describe_faces(image))
             jpegs.append(data)
-        return kinds, jpegs
+        return label_reel_faces(found), jpegs
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -2764,14 +3195,19 @@ def prepare_draft(db, post_id, asker=None):
     owner = row["account_id"] if "account_id" in row.keys() and row["account_id"] else None
     voice = read_setting(db, "voice_note", owner) or ""
     liked = liked_tags(db, owner)
+    face_on = qc_enabled(db, "qc_face", owner)
+    quiet_on = qc_enabled(db, "qc_quiet", owner)
+    caption_on = qc_enabled(db, "qc_caption", owner)
     db.commit()
-    try:
-        qc_note = check_reel(path) or ""
-    except Exception as error:
-        print("prepare:", scrub(error), file=sys.stderr)
-        qc_note = "Could not check the reel. The draft is still usable."
+    qc_note = ""
+    if face_on:
+        try:
+            qc_note = check_reel(path) or ""
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            qc_note = "Could not check the reel. The draft is still usable."
     note = qc_note
-    silence_note = trim_edge_silence(path)
+    silence_note = trim_edge_silence(path) if quiet_on else ""
     if silence_note:
         note = f"{note} {silence_note}".strip()
     hook = ""
@@ -2831,7 +3267,7 @@ def prepare_draft(db, post_id, asker=None):
         hook = ""
         caption = ""
         tags = ""
-    if hook or caption:
+    if caption_on and (hook or caption):
         try:
             verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
             if not caption_matches(verdict):
@@ -4225,6 +4661,7 @@ def page_shell(title, body):
   .reel-row {{ display: flex; justify-content: space-between; gap: 0.6rem; align-items: center; padding: 0.35rem 0; }}
   .composer {{ display: grid; grid-template-columns: 1.3fr 0.7fr; gap: 1rem; align-items: start; }}
   .field {{ display: block; margin: 0.85rem 0; font-weight: 600; }}
+  .qc-list .field {{ margin: 0.35rem 0; }}
   .thanks-row {{
     display: flex;
     align-items: center;
@@ -4247,6 +4684,30 @@ def page_shell(title, body):
   }}
   textarea {{ min-height: 9rem; resize: vertical; }}
   input[type="file"] {{ padding: 0.85rem; background: #fbfafc; border-style: dashed; }}
+  .path-line {{ display: flex; gap: 0.5rem; align-items: end; }}
+  .path-line .field {{ flex: 1; min-width: 0; }}
+  .path-line > a.pill, .path-line > button.pill, .path-line > .file-browse {{ margin-bottom: 0.85rem; flex: none; }}
+  .file-browse {{ position: relative; overflow: hidden; cursor: pointer; }}
+  .file-browse input[type="file"] {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    cursor: pointer;
+  }}
+  .browser {{
+    border: 1px solid #e4e0e8;
+    border-radius: 12px;
+    padding: 0.7rem 0.8rem;
+    margin: 0.2rem 0 0.8rem;
+    background: #fff;
+  }}
+  .browser a:not(.pill) {{ display: block; padding: 0.28rem 0; overflow-wrap: anywhere; }}
+  .browser-path {{ margin: 0.2rem 0 0.4rem; font-weight: 600; overflow-wrap: anywhere; }}
   .net-row, .segment {{ display: flex; flex-wrap: wrap; gap: 0.5rem; }}
   .net-toggle, .segment label {{
     display: inline-flex;
@@ -4830,9 +5291,13 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             <label class="field">Tags
               <input type="text" name="tags" placeholder="trend, outfit" value="{html.escape(tags)}">
             </label>
-            <label class="field">Photo or video
-              <input type="file" name="media" accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.m4v">
-            </label>
+            <div class="path-line">
+              <label class="field">Photo or video
+                <span class="hint" id="file-name">{html.escape((form.get("local_name") or "") or "No file chosen")}</span>
+              </label>
+              <button class="pill" type="submit" form="file-browse">Browse</button>
+            </div>
+            <input type="hidden" name="local_file" value="{html.escape(form.get("local_file") or "")}">
             {saved_note}
             {library_row}
             <label class="field">Public image URL
@@ -4858,6 +5323,7 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             <p class="muted" id="preview-when">Next queue check · IST</p>
           </aside>
         </div>
+        <form id="file-browse" method="post" action="/compose/browse">{hidden}</form>
         <script>
         (function () {{
           var caption = document.querySelector("[name=caption]");
@@ -4881,7 +5347,10 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             when.textContent = scheduled && local.value ? local.value.replace("T", " ") + " IST" : "Next queue check · IST";
           }}
           function paintMedia() {{
+            if (!file) return;
             var picked = file.files && file.files[0];
+            var fileName = document.getElementById("file-name");
+            if (fileName) fileName.textContent = picked ? picked.name : "No file chosen";
             if (picked) {{
               if (blobUrl) URL.revokeObjectURL(blobUrl);
               blobUrl = URL.createObjectURL(picked);
@@ -4919,7 +5388,7 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
           if (hook) hook.addEventListener("input", paint);
           local.addEventListener("input", paint);
           url.addEventListener("input", paintMedia);
-          file.addEventListener("change", paintMedia);
+          if (file) file.addEventListener("change", paintMedia);
           document.querySelectorAll("[name=when]").forEach(function (node) {{ node.addEventListener("change", paint); }});
           document.querySelectorAll(".hash-insert").forEach(function (node) {{
             node.addEventListener("click", function () {{
@@ -5194,14 +5663,29 @@ def music_folder_hint(mode, music_dir, music_next, music_count, music_mix=False)
     return f'<p class="hint">Next song: {html.escape(music_next)}. {count} songs in the folder.</p>'
 
 
-def render_prepare_tools(voice_note, status, mode="order", voice_notice="", music_mix=False):
+def qc_boxes(checks, disabled=False):
+    chosen = checks or {}
+    off = " disabled" if disabled else ""
+    parts = []
+    for key, label in QC_CHECKS:
+        checked = " checked" if chosen.get(key, True) else ""
+        parts.append(
+            f'<label class="field"><input type="checkbox" name="{key}" value="1"{checked}{off}> {html.escape(label)}</label>'
+        )
+    return '<div class="qc-list">' + "".join(parts) + "</div>"
+
+
+def render_prepare_tools(voice_note, status, mode="order", voice_notice="", music_mix=False, checks=None):
     running = bool(status) and status.get("stage") in {"fill", "prepare"}
+    boxes = qc_boxes(checks, disabled=running)
     if running:
-        action = '<p class="hint">Preparing the next drafts. This page refreshes until it finishes.</p>'
+        action = '<p class="hint">Preparing the next drafts. This page refreshes until it finishes.</p>' + boxes
     else:
-        action = """
+        action = f"""
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="prepare">
+          <p class="hint">Checked checks run for this Page. Unchecked checks are skipped.</p>
+          {boxes}
           <div class="segment">
             <label><input type="radio" name="count" value="7" checked> 7 reels</label>
             <label><input type="radio" name="count" value="14"> 14 reels</label>
@@ -5241,7 +5725,7 @@ def render_prepare_tools(voice_note, status, mode="order", voice_notice="", musi
     """
 
 
-def schedule_href(post_id=None, select_all=False, month=False):
+def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", use="", path="", notice=""):
     parts = []
     if str(post_id or "").isdigit():
         parts.append(f"post={int(post_id)}")
@@ -5249,9 +5733,77 @@ def schedule_href(post_id=None, select_all=False, month=False):
         parts.append("select=all")
     if month:
         parts.append("view=month")
+    if notice in BROWSE_NOTICES:
+        parts.append("notice=" + notice)
+    if pick in {"reel", "music"}:
+        parts.append("pick=" + pick)
+    if at:
+        parts.append("at=" + quote(str(at), safe="/"))
+    if use in {"reel", "music"}:
+        parts.append("use=" + use)
+    if path:
+        parts.append("path=" + quote(str(path), safe="/"))
     if not parts:
         return "/schedule"
     return "/schedule?" + "&".join(parts)
+
+
+def render_browser(kind, listing, selected_id, select_all, month, saved_folder):
+    if not listing:
+        return ""
+    current = listing["current"]
+    saved = ""
+    if saved_folder:
+        root, _error = folder_inside_home(saved_folder)
+        if root is not None:
+            saved = str(root)
+    rows = []
+    if listing["parent"]:
+        href = schedule_href(selected_id, select_all, month, pick=kind, at=listing["parent"])
+        rows.append(f'<a href="{html.escape(href)}">Up</a>')
+    for name, path in listing["folders"]:
+        href = schedule_href(selected_id, select_all, month, pick=kind, at=path)
+        rows.append(f'<a href="{html.escape(href)}">{html.escape(name)}</a>')
+    file_rows = []
+    same_folder = kind == "reel" and saved and current == saved
+    for name in listing["files"]:
+        if same_folder:
+            file_rows.append(
+                '<div class="reel-row"><span>'
+                + html.escape(name)
+                + '</span><form method="post" action="/planner/settings">'
+                + '<input type="hidden" name="action" value="draft_reel">'
+                + f'<input type="hidden" name="filename" value="{html.escape(name)}">'
+                + '<button class="pill" type="submit">Make draft</button></form></div>'
+            )
+        else:
+            file_rows.append(f'<p class="hint">{html.escape(name)}</p>')
+    use_href = schedule_href(selected_id, select_all, month, use=kind, path=current)
+    close_href = schedule_href(selected_id, select_all, month)
+    error = f'<p class="error">{html.escape(listing["error"])}</p>' if listing["error"] else ""
+    empty = ""
+    if not listing["folders"] and not listing["files"]:
+        empty = '<p class="hint">This folder has no further folders or matching files.</p>'
+    file_note = ""
+    if kind == "reel" and listing["files"] and not same_folder:
+        file_note = '<p class="hint">Save this folder to draft a video from it.</p>'
+    elif kind == "music" and listing["files"]:
+        file_note = '<p class="hint">These songs stay here. Save the folder when it is the one you want.</p>'
+    return f"""
+    <div class="browser">
+      <p class="hint">Choose a folder inside your home directory. Use this folder fills the box. Save folder or Save music stores it.</p>
+      {error}
+      <p class="browser-path">{html.escape(current)}</p>
+      {''.join(rows)}
+      {empty}
+      {file_note}
+      {''.join(file_rows)}
+      <div class="draft-tools">
+        <a class="pill" href="{html.escape(use_href)}">Use this folder</a>
+        <a class="pill" href="{html.escape(close_href)}">Close</a>
+      </div>
+    </div>
+    """
 
 
 def planner_monday(now=None):
@@ -5494,7 +6046,7 @@ def render_side_panel(posts, selected_id, month=False):
     """
 
 
-def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, voice_note="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", voice_notice="", music_mix=False):
+def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, voice_note="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", voice_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None):
     posts = unique_posts(rows)
     drafts = [post for post in posts if post["row"]["status"] == "draft"]
     running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare"}
@@ -5502,7 +6054,9 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     banner = prepare_banner(prepare_status)
     if queue_notice:
         banner += f'<p class="warn">{html.escape(queue_notice)}</p>'
-    prepare_tools = render_prepare_tools(voice_note, prepare_status, music_mode, voice_notice, music_mix)
+    if browse_notice:
+        banner += f'<p class="error">{html.escape(browse_notice)}</p>'
+    prepare_tools = render_prepare_tools(voice_note, prepare_status, music_mode, voice_notice, music_mix, checks)
     mix = week_mix(posts, 4 if month else 1)
     mix_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in sorted(mix.items()))
     empty_mix = "Tag a post to see the mix for this month." if month else "Tag a post to see the mix for this week."
@@ -5549,6 +6103,28 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         )
     reel_note = f'<p class="error">{html.escape(reel_error)}</p>' if reel_error else ""
     mix_checked = " checked" if music_mix else ""
+    kept = ""
+    if str(selected_id or "").isdigit():
+        kept += f'<input type="hidden" name="post" value="{int(selected_id)}">'
+    if select_all:
+        kept += '<input type="hidden" name="select" value="all">'
+    if month:
+        kept += '<input type="hidden" name="view" value="month">'
+    browse_forms = (
+        f'<form id="reel-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="reel">{kept}</form>'
+        f'<form id="music-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="music">{kept}</form>'
+    )
+    browser = render_browser(
+        pick,
+        listing,
+        selected_id,
+        select_all,
+        month,
+        saved_reel if pick == "reel" else saved_music,
+    ) if pick in {"reel", "music"} and listing else ""
+    reel_browser = browser if pick == "reel" else ""
+    music_browser = browser if pick == "music" else ""
+    reel_list = "" if pick == "reel" else ("".join(reel_rows) or '<p class="hint">No videos listed.</p>')
     choice_hint = music_choice_hint(music_mode) if music_mix else "Saved for when mixing is on."
     body = f"""
     <div class="page-head">
@@ -5585,6 +6161,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     <section class="library">
       <h2>Library</h2>
       <p class="hint">Slots, hashtags, the reel folder, and music. Preparing still only makes drafts.</p>
+      {browse_forms}
       <div class="tool-grid">
       {prepare_tools}
       <section class="panel">
@@ -5616,29 +6193,36 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
       </section>
       <section class="panel">
         <h2>Reel folder</h2>
-        <p class="hint">A folder inside your home directory. Making a draft copies the video. A song is mixed in only when Mix a song into each reel is on for this Page. Nothing is published until you schedule it.</p>
+        <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. The chosen folder fills the box and is stored when you press Save folder. Making a draft copies the video. A song is mixed in only when Mix a song into each reel is on for this Page. Nothing is published until you schedule it.</p>
         {reel_note}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="inbox">
-          <label class="field">Folder
-            <input type="text" name="reel_inbox" value="{html.escape(reel_inbox or "")}">
-          </label>
+          <div class="path-line">
+            <label class="field">Folder
+              <input type="text" name="reel_inbox" value="{html.escape(reel_inbox or "")}">
+            </label>
+            <button class="pill" type="submit" form="reel-browse">Browse</button>
+          </div>
           <button class="pill" type="submit">Save folder</button>
         </form>
-        {''.join(reel_rows) or '<p class="hint">No videos listed.</p>'}
+        {reel_browser}
+        {reel_list}
       </section>
       <section class="panel">
         <h2>Music</h2>
-        <p class="hint">Songs stay in a folder inside your home directory. When mixing is on, Prepare mixes one song into each reel and saves that copy for Instagram and Facebook.</p>
+        <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. Save music stores the folder. When mixing is on, Prepare mixes one song into each reel and saves that copy for Instagram and Facebook.</p>
         {f'<p class="error">{html.escape(music_error)}</p>' if music_error else ''}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="music">
           <label class="field"><input type="checkbox" name="music_mix" value="1"{mix_checked}> Mix a song into each reel</label>
           {music_choice_html(music_mode)}
           <p class="hint">{html.escape(choice_hint)}</p>
-          <label class="field">Folder
-            <input type="text" name="music_dir" value="{html.escape(music_dir or "")}">
-          </label>
+          <div class="path-line">
+            <label class="field">Folder
+              <input type="text" name="music_dir" value="{html.escape(music_dir or "")}">
+            </label>
+            <button class="pill" type="submit" form="music-browse">Browse</button>
+          </div>
           <div class="tool-row">
             <label class="field">Song volume
               <input type="number" name="music_volume" min="0" max="100" value="{int(music_volume)}">
@@ -5649,6 +6233,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
           </div>
           <button class="pill" type="submit">Save music</button>
         </form>
+        {music_browser}
         {music_folder_hint(music_mode, music_dir, music_next, music_count, music_mix)}
       </section>
       </div>
@@ -6856,6 +7441,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_tone(fields)
             elif parsed.path == "/planner/settings":
                 self.handle_planner_settings(fields)
+            elif parsed.path == "/planner/browse":
+                self.handle_planner_browse(fields)
+            elif parsed.path == "/compose/browse":
+                self.handle_compose_browse(fields)
             elif parsed.path == "/hashtags":
                 self.handle_hashtags(fields)
             else:
@@ -6998,9 +7587,29 @@ class Handler(BaseHTTPRequestHandler):
             row = load_connection(db)
             sets, library = self.compose_extras(db) if row is not None else ([], [])
             post_id = (query.get("id") or [""])[0]
+            notice = BROWSE_NOTICES.get((query.get("notice") or [""])[0], "")
+            picked, pick_error = picked_file_fields(query)
+            messages = [item for item in (notice, pick_error) if item]
             if not post_id or row is None:
-                form = self.prefill_form(db, query, row) if row is not None and (query.get("day") or query.get("slot") or query.get("media")) else None
-                self.send_html(200, render_compose(row, form=form, sets=sets, library=library))
+                show = row is not None and (
+                    query.get("day") or query.get("slot") or query.get("media") or query.get("file")
+                )
+                form = self.prefill_form(db, query, row) if show else None
+                if picked:
+                    if form is None:
+                        selected = ["facebook", "instagram"] if row and row["ig_user_id"] else ["facebook"]
+                        form = {
+                            "networks": selected,
+                            "when": "now",
+                            "publish_local": "",
+                            "caption": "",
+                            "hook": "",
+                            "public_image_url": "",
+                            "tags": "",
+                            "reuse_media": "",
+                        }
+                    form.update(picked)
+                self.send_html(200, render_compose(row, messages or None, form, sets=sets, library=library))
                 return
             post = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
             owner = row["id"]
@@ -7022,7 +7631,8 @@ class Handler(BaseHTTPRequestHandler):
             "publish_local": ist_input_value(post["publish_at"]) if post["status"] == "queued" or keep_time else "",
             "reuse_media": post["media_path"] or "",
         }
-        self.send_html(200, render_compose(row, form=form, post_id=post["id"], sets=sets, library=library))
+        form.update(picked)
+        self.send_html(200, render_compose(row, messages or None, form, post["id"], sets, library))
 
     def handle_schedule(self, query=None):
         query = query or {}
@@ -7047,6 +7657,7 @@ class Handler(BaseHTTPRequestHandler):
             music_cursor = read_setting(db, "music_next", account_id) or "0"
             chosen_music_mode = music_mode(db, account_id)
             chosen_music_mix = music_mix_on(db, account_id)
+            chosen_checks = qc_choices(db, account_id)
             snapshot_id = account_id or 1
             snapshot = db.execute(
                 "SELECT payload_json FROM metric_snapshot WHERE id = ?",
@@ -7080,6 +7691,26 @@ class Handler(BaseHTTPRequestHandler):
         selected = (query.get("post") or [""])[0]
         select_all = (query.get("select") or [""])[0] == "all"
         month = (query.get("view") or [""])[0] == "month"
+        pick = (query.get("pick") or [""])[0]
+        if pick not in {"reel", "music"}:
+            pick = ""
+        use = (query.get("use") or [""])[0]
+        if use not in {"reel", "music"}:
+            use = ""
+        listing = None
+        reel_value = reel_inbox
+        music_value = music_dir
+        if pick:
+            start = (query.get("at") or [""])[0] or (reel_inbox if pick == "reel" else music_dir)
+            listing = browse_listing(start, pick)
+        elif use:
+            picked, _folder_error = folder_inside_home((query.get("path") or [""])[0])
+            if picked is not None:
+                if use == "reel":
+                    reel_value = str(picked)
+                else:
+                    music_value = str(picked)
+        browse_notice = BROWSE_NOTICES.get((query.get("notice") or [""])[0], "")
         finished = bool(prepare_status) and prepare_status.get("stage") == "done"
         self.send_html(
             200,
@@ -7090,12 +7721,16 @@ class Handler(BaseHTTPRequestHandler):
                 month=month,
                 slots=slots,
                 hashtags=hashtags,
-                reel_inbox=reel_inbox,
+                reel_inbox=reel_value,
                 reel_files=reel_files,
                 reel_error=reel_error,
+                pick=pick,
+                listing=listing,
+                saved_reel=reel_inbox,
+                saved_music=music_dir,
                 good_labels=good_labels,
                 good_weekdays=good_weekdays,
-                music_dir=music_dir,
+                music_dir=music_value,
                 music_volume=music_volume,
                 video_volume=video_volume,
                 music_count=len(tracks),
@@ -7103,10 +7738,12 @@ class Handler(BaseHTTPRequestHandler):
                 music_error=music_error,
                 music_mode=chosen_music_mode,
                 music_mix=chosen_music_mix,
+                checks=chosen_checks,
                 voice_note=voice_note,
                 voice_notice=voice_notice,
                 prepare_status=prepare_status,
                 queue_notice=queue_notice,
+                browse_notice=browse_notice,
             ),
         )
         if finished:
@@ -7115,6 +7752,57 @@ class Handler(BaseHTTPRequestHandler):
                 current = load_prepare_status(db, current_account)
                 if current and current.get("stage") == "done":
                     write_setting(db, "prepare_status", "", current_account)
+
+    def handle_planner_browse(self, fields):
+        target = (fields.get("target") or [""])[0]
+        post = (fields.get("post") or [""])[0]
+        select_all = (fields.get("select") or [""])[0] == "all"
+        month = (fields.get("view") or [""])[0] == "month"
+        if target not in {"reel", "music"}:
+            self.redirect(schedule_href(post, select_all, month))
+            return
+        with db_session() as db:
+            account_id = selected_account_id(db)
+            key = "reel_inbox" if target == "reel" else "music_dir"
+            start = read_setting(db, key, account_id) or ""
+        root, _error = storage_directory(start)
+        chosen, error = open_picker(True, str(root) if root else str(home_directory()))
+        if error:
+            self.redirect(schedule_href(post, select_all, month, notice="window"))
+            return
+        if not chosen:
+            self.redirect(schedule_href(post, select_all, month))
+            return
+        folder, folder_error = storage_directory(chosen)
+        if folder is None:
+            code = "outside" if folder_error and "home directory" in folder_error else "window"
+            self.redirect(schedule_href(post, select_all, month, notice=code))
+            return
+        self.redirect(schedule_href(post, select_all, month, use=target, path=str(folder)))
+
+    def handle_compose_browse(self, fields):
+        post_id = (fields.get("post_id") or [""])[0]
+        chosen, error = open_picker(False, str(home_directory()))
+        parts = {}
+        if str(post_id).isdigit():
+            parts["id"] = str(int(post_id))
+        if error:
+            parts["notice"] = "window"
+        elif chosen:
+            path, file_error = storage_file(chosen)
+            if path is None:
+                if file_error and "100 MB" in file_error:
+                    parts["notice"] = "large"
+                elif file_error and "jpg" in (file_error or ""):
+                    parts["notice"] = "file"
+                elif file_error and "home directory" in (file_error or ""):
+                    parts["notice"] = "outside"
+                else:
+                    parts["notice"] = "missing"
+            else:
+                parts["file"] = str(path)
+        location = "/compose" + (("?" + urlencode(parts)) if parts else "")
+        self.redirect(location)
 
     def handle_media(self, name):
         safe = Path(name).name
@@ -7187,10 +7875,18 @@ class Handler(BaseHTTPRequestHandler):
                 "when": when,
                 "publish_local": (fields.get("publish_local") or [""])[0],
                 "reuse_media": media_path or "",
+                "local_file": (fields.get("local_file") or [""])[0],
+                "local_name": Path((fields.get("local_file") or [""])[0]).name,
             }
             try:
                 if media_path and not media_allowed(db, media_path, row["id"]):
                     raise ValueError("That saved file belongs to another account.")
+                local_file = form_state["local_file"]
+                if upload is None and local_file:
+                    path, file_error = storage_file(local_file)
+                    if file_error:
+                        raise ValueError(file_error)
+                    upload = {"filename": path.name, "data": path.read_bytes(), "type": ""}
                 if upload is not None:
                     media_kind = media_kind_for(upload["filename"])
                     if media_kind is None:
@@ -7336,6 +8032,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.redirect(f"/schedule?post={post_id}")
                 return
             elif action == "prepare":
+                save_qc_choices(db, fields, account_id)
                 raw_count = (fields.get("count") or ["7"])[0]
                 count = 14 if raw_count == "14" else 7
                 if not start_prepare(count):

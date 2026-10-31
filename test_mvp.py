@@ -1614,7 +1614,7 @@ class WeekFillTests(unittest.TestCase):
         self.assertNotIn("No time yet", html)
         self.assertIn(server.thumb_digest(f"cover:{post_id}"), html)
         self.assertIn(f'<input type="checkbox" name="post_id" value="{post_id}">', html)
-        self.assertNotIn(f'value="{post_id}" checked', html)
+        self.assertNotIn(f'name="post_id" value="{post_id}" checked', html)
         self.assertIn("Queue checked drafts", html)
         self.assertIn('value="7" checked', html)
         self.assertNotIn("<script>", html)
@@ -1879,6 +1879,93 @@ class PrepareTests(unittest.TestCase):
                 self.assertEqual(server.state_get(db, "voice_note"), "")
             finally:
                 db.close()
+
+    def test_quality_checks_can_be_turned_off(self):
+        page = server.render_schedule([])
+        for key, _label in server.QC_CHECKS:
+            self.assertIn(f'name="{key}" value="1" checked', page)
+        self.assertNotIn("<script>", page)
+        with isolated_app():
+            fake = Recorder()
+            with patch("server.start_prepare", return_value=True):
+                server.Handler.handle_planner_settings(fake, {
+                    "action": ["prepare"],
+                    "count": ["7"],
+                    "qc_face": ["1"],
+                })
+            self.assertEqual(fake.location, "/schedule")
+            fake = Recorder()
+            server.Handler.handle_schedule(fake, {})
+            self.assertIn('name="qc_face" value="1" checked', fake.html)
+            for key in ("qc_duplicate", "qc_quiet", "qc_caption"):
+                self.assertIn(f'name="{key}" value="1"', fake.html)
+                self.assertNotIn(f'name="{key}" value="1" checked', fake.html)
+            self.assertNotIn("<script>", fake.html)
+            db = server.connect_db()
+            try:
+                self.assertFalse(server.qc_enabled(db, "qc_duplicate", 1))
+                self.assertTrue(server.qc_enabled(db, "qc_face", 1))
+                self.assertTrue(server.qc_enabled(db, "qc_duplicate", 2))
+            finally:
+                db.close()
+        db = memory_db()
+        with tempfile.TemporaryDirectory(dir="/home/prateekdwivedi") as tmp:
+            reels = Path(tmp) / "reels"
+            reels.mkdir()
+            (reels / "clip.mp4").write_bytes(b"copied-video")
+            server.state_set(db, "reel_inbox", str(reels))
+            with patch("server.reel_frame_hash", return_value="aaaaaaaaaaaaaaaa"), patch(
+                "server.reel_hash_taken", return_value=True
+            ):
+                skipped_id, skipped_error = server.make_reel_draft(db, "clip.mp4")
+            self.assertIsNone(skipped_id)
+            self.assertEqual(skipped_error, "Duplicate reel.")
+            server.write_setting(db, "qc_duplicate", "0", 1)
+            with patch("server.reel_frame_hash", return_value="aaaaaaaaaaaaaaaa"), patch(
+                "server.reel_hash_taken", return_value=True
+            ):
+                kept_id, kept_error = server.make_reel_draft(db, "clip.mp4")
+            self.assertIsNone(kept_error)
+            self.assertIsNotNone(kept_id)
+        future = (datetime.now(timezone.utc) + timedelta(days=3)).replace(microsecond=0).isoformat()
+        post_id = server.insert_post(
+            db, "", "dddddddddddddddd.mp4", "video", None, ["instagram"], future, status="draft"
+        )
+        for key in ("qc_face", "qc_quiet", "qc_caption"):
+            server.write_setting(db, key, "0", 1)
+        frames = [(1000, b"\xff\xd8" + b"a" * 40)]
+        calls = []
+
+        def asker(prompt, images):
+            calls.append(prompt)
+            return {"hook": "Hi", "caption": "There", "tags": []}
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("skipped check ran")
+
+        root, media, thumbs = self._patch_dirs()
+        original = (server.MEDIA_DIR, server.THUMB_DIR)
+        server.MEDIA_DIR = media
+        server.THUMB_DIR = thumbs
+        try:
+            (media / "dddddddddddddddd.mp4").write_bytes(b"video")
+            with patch("server.check_reel", side_effect=refuse), patch(
+                "server.trim_edge_silence", side_effect=refuse
+            ), patch("server.grab_frames", return_value=frames), patch(
+                "server.speech_excerpt", return_value=None
+            ):
+                note = server.prepare_draft(db, post_id, asker=asker)
+            self.assertEqual(calls, [calls[0]] if calls else [])
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("may not match", note or "")
+            row = db.execute("SELECT hook, caption, status FROM post WHERE id = ?", (post_id,)).fetchone()
+            self.assertEqual(row["status"], "draft")
+            self.assertEqual(row["hook"], "Hi")
+            self.assertEqual(row["caption"], "There")
+        finally:
+            server.MEDIA_DIR, server.THUMB_DIR = original
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_hook_is_saved_on_the_draft(self):
         with isolated_app():
@@ -2187,6 +2274,48 @@ class PrepareTests(unittest.TestCase):
             import shutil
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_a_reel_keeps_one_face_and_marks_another_person(self):
+        main = (1.0, 0.0)
+        other = (0.0, 1.0)
+        near = (0.99, 0.1)
+        main_box = (10, 10, 40, 40)
+        other_box = (180, 20, 40, 40)
+
+        def seen(vector, box, area=100, clear=True):
+            return {"vector": vector, "box": box, "area": area, "clear": clear}
+
+        alone = [
+            [seen(main, main_box)],
+            [seen(near, (12, 12, 40, 40))],
+            [seen(main, main_box, clear=False)],
+            [],
+        ]
+        self.assertEqual(server.label_reel_faces(alone), ["clear", "clear", "odd", "odd"])
+        together = [
+            [seen(main, main_box)],
+            [seen(main, main_box)],
+            [seen(main, main_box), seen(other, other_box, area=80)],
+            [seen(other, other_box, area=80)],
+            [seen(other, other_box, area=80)],
+        ]
+        self.assertEqual(
+            server.label_reel_faces(together),
+            ["clear", "clear", "bad", "bad", "bad"],
+        )
+        tied = [
+            [seen(main, main_box, area=10)],
+            [seen(main, main_box, area=10)],
+            [seen(other, other_box, area=50)],
+            [seen(other, other_box, area=50)],
+        ]
+        self.assertEqual(server.label_reel_faces(tied), ["bad", "bad", "clear", "clear"])
+        same_moment = [[
+            seen(main, main_box),
+            seen(near, other_box),
+        ]]
+        self.assertEqual(server.label_reel_faces(same_moment), ["bad"])
+        self.assertEqual(server.label_reel_faces([None, []]), ["clear", "odd"])
+
     def test_a_blank_frame_is_not_counted_as_two_people(self):
         try:
             import numpy as np
@@ -2224,8 +2353,8 @@ class QueueBatchTests(unittest.TestCase):
             server.Handler.handle_schedule(plain, {"post": [str(first)]})
             self.assertIn(f'<input type="checkbox" name="post_id" value="{first}">', plain.html)
             self.assertIn(f'<input type="checkbox" name="post_id" value="{second}">', plain.html)
-            self.assertNotIn(f'value="{first}" checked', plain.html)
-            self.assertNotIn(f'value="{second}" checked', plain.html)
+            self.assertNotIn(f'name="post_id" value="{first}" checked', plain.html)
+            self.assertNotIn(f'name="post_id" value="{second}" checked', plain.html)
             self.assertIn(f'href="/schedule?post={first}&select=all"', plain.html)
             self.assertIn(">Select all</a>", plain.html)
             self.assertIn(">Clear selection</a>", plain.html)
@@ -2246,7 +2375,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(">Delete</button>", marked.html)
             ignored = Recorder()
             server.Handler.handle_schedule(ignored, {"select": ["yes"]})
-            self.assertNotIn(f'value="{first}" checked', ignored.html)
+            self.assertNotIn(f'name="post_id" value="{first}" checked', ignored.html)
             self.assertIn(">Select all</a>", ignored.html)
             db = server.connect_db()
             try:
@@ -2258,8 +2387,8 @@ class QueueBatchTests(unittest.TestCase):
                 )
             finally:
                 db.close()
-            self.assertIn(f'value="{first}" checked', running)
-            self.assertIn(f'value="{second}" checked', running)
+            self.assertIn(f'name="post_id" value="{first}" checked', running)
+            self.assertIn(f'name="post_id" value="{second}" checked', running)
             self.assertIn(">Select all</a>", running)
             self.assertNotIn("Queue checked drafts", running)
             self.assertNotIn("Delete checked drafts", running)
@@ -4550,7 +4679,7 @@ class LocalModelTests(unittest.TestCase):
         self.assertEqual(server.parse_silence_edges(too_short, 10), (0.0, 0.0))
         self.assertEqual(server.parse_silence_edges(both, "nope"), (0.0, 0.0))
 
-    def test_a_lookalike_reel_is_skipped(self):
+    def test_a_duplicate_reel_is_skipped(self):
         db = memory_db()
         base = int("aaaaaaaaaaaaaaaa", 16)
         close = f"{base ^ 1:016x}"
@@ -4569,11 +4698,11 @@ class LocalModelTests(unittest.TestCase):
             with patch("server.reel_frame_hash", return_value="aaaaaaaaaaaaaaaa"):
                 same_id, same_error = server.make_reel_draft(db, "clip.mp4")
             self.assertIsNone(same_id)
-            self.assertEqual(same_error, "This reel looks like one already used.")
+            self.assertEqual(same_error, "Duplicate reel.")
             with patch("server.reel_frame_hash", return_value=close):
                 near_id, near_error = server.make_reel_draft(db, "clip.mp4")
             self.assertIsNone(near_id)
-            self.assertEqual(near_error, "This reel looks like one already used.")
+            self.assertEqual(near_error, "Duplicate reel.")
             self.assertEqual(clip.read_bytes(), b"copied-video")
             db.execute("UPDATE post SET status = 'cancelled' WHERE id = ?", (kept,))
             db.commit()
@@ -4592,7 +4721,7 @@ class LocalModelTests(unittest.TestCase):
             with patch("server.reel_frame_hash", return_value=far):
                 far_id, far_error = server.make_reel_draft(db, "other.mp4")
             self.assertIsNone(far_id)
-            self.assertEqual(far_error, "This reel looks like one already used.")
+            self.assertEqual(far_error, "Duplicate reel.")
 
     def test_one_clear_face_skips_the_cover_model(self):
         frames = [(1000, b"a"), (2500, b"b"), (4000, b"c")]
@@ -5151,6 +5280,124 @@ class LocalModelTests(unittest.TestCase):
         waiter.join(3)
         later.join(3)
         self.assertEqual(order, ["prepare", "prepare-done", "reply", "second"])
+
+    def test_browse_stays_inside_home_and_fills_the_folder_box(self):
+        outside = server.browse_listing("/tmp", "reel")
+        self.assertEqual(outside["current"], str(server.home_directory()))
+        self.assertIn("home directory", outside["error"])
+        spaced = server.schedule_href(pick="reel", at="/home/prateekdwivedi/my folder")
+        self.assertIn("pick=reel", spaced)
+        self.assertIn("at=/home/prateekdwivedi/my%20folder", spaced)
+        with tempfile.TemporaryDirectory(dir="/home/prateekdwivedi") as tmp:
+            root = Path(tmp)
+            nested = root / "songs"
+            nested.mkdir()
+            (nested / "alpha.mp3").write_bytes(b"a")
+            (nested / "take.mp4").write_bytes(b"t")
+            (root / "clip.mp4").write_bytes(b"v")
+            (root / ".hidden").mkdir()
+            (root / "escape").symlink_to("/tmp")
+            listed = server.browse_listing(str(root), "reel")
+            names = [name for name, _path in listed["folders"]]
+            self.assertEqual(listed["current"], str(root.resolve()))
+            self.assertIn("songs", names)
+            self.assertNotIn(".hidden", names)
+            self.assertNotIn("escape", names)
+            self.assertIn("clip.mp4", listed["files"])
+            self.assertNotIn("alpha.mp3", listed["files"])
+            music = server.browse_listing(str(nested), "music")
+            self.assertIn("alpha.mp3", music["files"])
+            page = server.render_schedule(
+                [],
+                reel_inbox=str(root.resolve()),
+                pick="reel",
+                listing=listed,
+                saved_reel=str(root.resolve()),
+            )
+            self.assertIn(">Browse</button>", page)
+            self.assertIn("Use this folder", page)
+            self.assertIn("clip.mp4", page)
+            self.assertIn('name="filename" value="clip.mp4"', page)
+            self.assertIn(">Make draft</button>", page)
+            self.assertNotIn("<script>", page)
+            other = server.browse_listing(str(nested), "reel")
+            unsaved = server.render_schedule(
+                [],
+                pick="reel",
+                listing=other,
+                saved_reel=str(root.resolve()),
+            )
+            self.assertIn("Save this folder to draft a video from it.", unsaved)
+            self.assertNotIn("Make draft", unsaved)
+            self.assertNotIn("<script>", unsaved)
+            chosen = server.render_schedule([], reel_inbox=str(nested.resolve()), music_dir=str(nested.resolve()))
+            self.assertIn(f'name="reel_inbox" value="{nested.resolve()}"', chosen)
+            self.assertIn(f'name="music_dir" value="{nested.resolve()}"', chosen)
+            self.assertIn('action="/planner/browse"', chosen)
+            self.assertIn('name="target" value="reel"', chosen)
+            self.assertIn('name="target" value="music"', chosen)
+            self.assertIn('form="reel-browse"', chosen)
+            self.assertIn('form="music-browse"', chosen)
+            self.assertNotIn("<script>", chosen)
+            self.assertTrue(server.path_under_roots(Path("/mnt/clips/reels"), [server.home_directory(), Path("/mnt/clips")]))
+            self.assertFalse(server.path_under_roots(Path("/tmp/nope"), [server.home_directory(), Path("/mnt/clips")]))
+            nasty = dict(listed)
+            nasty["folders"] = [("<script>", str(nested.resolve()))]
+            escaped = server.render_schedule([], pick="reel", listing=nasty, saved_reel="")
+            self.assertIn("&lt;script&gt;", escaped)
+            self.assertNotIn("<script>", escaped)
+
+    def test_create_post_browses_for_a_file(self):
+        page = server.render_compose({"page_name": "Page", "ig_user_id": "", "ig_username": ""})
+        self.assertIn('action="/compose/browse"', page)
+        self.assertIn('form="file-browse"', page)
+        self.assertIn(">Browse", page)
+        self.assertIn('id="file-name"', page)
+        self.assertIn("No file chosen", page)
+        self.assertIn("<script>", page)
+
+    def test_the_folder_window_fills_the_box_and_a_cancel_does_not(self):
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                save_sample_connection(db)
+            finally:
+                db.close()
+            with tempfile.TemporaryDirectory(dir="/home/prateekdwivedi") as tmp:
+                chosen = str(Path(tmp).resolve())
+                calls = []
+
+                def fake_picker(directory, start=""):
+                    calls.append((directory, start))
+                    return chosen, ""
+
+                original = server.open_picker
+                server.open_picker = fake_picker
+                try:
+                    opened = FakeHandler()
+                    opened.handle_planner_browse({"target": ["reel"]})
+                    self.assertEqual(opened.status, 302)
+                    self.assertIn("use=reel", opened.location)
+                    self.assertIn("path=", opened.location)
+                    self.assertTrue(calls[0][0])
+
+                    def cancel(directory, start=""):
+                        return "", ""
+
+                    server.open_picker = cancel
+                    closed = FakeHandler()
+                    closed.handle_planner_browse({"target": ["music"]})
+                    self.assertEqual(closed.location, "/schedule")
+
+                    def broken(directory, start=""):
+                        return "", "The folder window could not open."
+
+                    server.open_picker = broken
+                    failed = FakeHandler()
+                    failed.handle_planner_browse({"target": ["reel"]})
+                    self.assertIn("notice=window", failed.location)
+                finally:
+                    server.open_picker = original
 
 
 if __name__ == "__main__":
