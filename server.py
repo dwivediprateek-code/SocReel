@@ -720,6 +720,7 @@ ACCOUNT_KEYS = frozenset({
     "music_mode",
     "music_mix",
     "voice_note",
+    "caption_prompt",
     "prepare_status",
     "planner_notice",
     "comment_thanks",
@@ -2058,14 +2059,16 @@ def fill_reels(db, count, labels, slots, now=None, progress=None, account_id=Non
         moment = moments[0]
         publish_at = moment.astimezone(timezone.utc).replace(microsecond=0).isoformat()
         if progress:
+            when = format_ist(publish_at)
             progress({
                 "stage": "fill",
                 "file": name,
                 "done": len(created),
                 "total": wanted,
-                "when": format_ist(publish_at),
+                "when": when,
                 "created": list(created),
                 "skipped": list(skipped),
+                **progress_fields("Saving the draft."),
             })
         post_id, draft_error = make_reel_draft(
             db, name, publish_at=publish_at, account_id=account_id, avoid_tracks=used_songs,
@@ -2329,17 +2332,22 @@ def reel_frame_hash(path):
     return image_dhash(data)
 
 
-def reel_hash_taken(db, account_id, digest):
+def reel_hash_taken(db, account_id, digest, except_id=None):
     if not digest or account_id is None:
         return False
     rows = db.execute(
         """
-        SELECT frame_hash FROM post
+        SELECT id, frame_hash FROM post
         WHERE status != 'cancelled' AND frame_hash != '' AND account_id = ?
         """,
         (int(account_id),),
     ).fetchall()
-    return any(hash_distance(digest, row["frame_hash"]) <= HASH_CLOSE for row in rows)
+    for row in rows:
+        if except_id is not None and int(row["id"]) == int(except_id):
+            continue
+        if hash_distance(digest, row["frame_hash"]) <= HASH_CLOSE:
+            return True
+    return False
 
 
 def parse_silence_edges(text, duration):
@@ -2453,10 +2461,37 @@ def cover_prompt(count):
     )
 
 
-def caption_prompt(voice, liked, spoken=""):
-    voice_line = ""
-    if (voice or "").strip():
-        voice_line = "Write in this voice: " + " ".join(voice.split())[:800] + " "
+DEFAULT_CAPTION_ASK = "Write a short Instagram Reel."
+
+
+def caption_ask(prompt):
+    text = " ".join((prompt or "").split())[:800]
+    return text or DEFAULT_CAPTION_ASK
+
+
+def legacy_caption_prompt(voice):
+    voice = " ".join((voice or "").split())
+    if not voice:
+        return ""
+    return (DEFAULT_CAPTION_ASK + " Write in this voice: " + voice)[:800]
+
+
+def stored_caption_prompt(db, account_id):
+    saved = read_setting(db, "caption_prompt", account_id)
+    if saved is not None:
+        return saved
+    return legacy_caption_prompt(read_setting(db, "voice_note", account_id) or "")
+
+
+def caption_prompt_notice(db, account_id):
+    if read_setting(db, "caption_prompt", account_id) is not None:
+        return ""
+    if not legacy_caption_prompt(read_setting(db, "voice_note", account_id) or ""):
+        return ""
+    return "This is the old voice note, written as the caption prompt. Save it to keep it, or clear it."
+
+
+def caption_prompt(instruction, liked, spoken=""):
     liked_line = ""
     if liked:
         liked_line = "These hashtags already earned likes on this account: " + " ".join(f"#{tag}" for tag in liked) + ". "
@@ -2464,8 +2499,8 @@ def caption_prompt(voice, liked, spoken=""):
     if (spoken or "").strip():
         spoken_line = "Words spoken in the reel: " + " ".join(spoken.split())[:800] + " "
     return (
-        "Write a short Instagram Reel. "
-        + voice_line
+        caption_ask(instruction)
+        + " "
         + liked_line
         + spoken_line
         + "Use the cover image and the short audio clip when they are attached. "
@@ -2491,43 +2526,6 @@ def caption_matches(verdict):
     if isinstance(value, str):
         return value.strip().lower() not in {"false", "0", "no"}
     return bool(value)
-
-
-def strong_captions(db, account_id, limit=8):
-    if account_id is None:
-        return []
-    rows = db.execute(
-        """
-        SELECT post.hook AS hook, post.caption AS caption, MAX(COALESCE(delivery.likes, 0)) AS likes
-        FROM post
-        JOIN delivery ON delivery.post_id = post.id
-        WHERE post.account_id = ? AND COALESCE(delivery.likes, 0) > 0
-        GROUP BY post.id
-        ORDER BY likes DESC, post.id DESC
-        LIMIT ?
-        """,
-        (int(account_id), int(limit)),
-    ).fetchall()
-    lines = []
-    for row in rows:
-        text = " ".join(combined_text(row["hook"], row["caption"]).split())[:240]
-        if text:
-            lines.append(text)
-    return lines
-
-
-def voice_from_captions(lines):
-    prompt = (
-        "Write a voice note for future Instagram captions. "
-        "Describe the rhythm, the words to keep using, and the words to avoid. "
-        "Base it only on these captions that earned likes. "
-        'Reply with JSON only: {"voice": ""}\n\n'
-        + "\n".join(f"- {line}" for line in lines)
-    )
-    parsed = ollama_chat(prompt, None)
-    if not isinstance(parsed, dict):
-        return ""
-    return " ".join(str(parsed.get("voice") or "").split())[:800]
 
 
 def liked_tags(db, account_id=None):
@@ -2945,11 +2943,38 @@ def look_indexes(start, end):
     return list(range(start, end))
 
 
-def judge_samples(kinds, jpegs, ask, limit):
+def planned_looks(kinds, limit):
+    """How many odd frames the vision check will look at, capped by the look budget."""
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        return 0
+    planned = 0
+    index = 0
+    count = len(kinds)
+    while index < count:
+        if kinds[index] != "odd":
+            index += 1
+            continue
+        end = index
+        while end < count and kinds[end] == "odd":
+            end += 1
+        planned += min(end - index, limit - planned)
+        if planned >= limit:
+            return planned
+        index = end
+    return planned
+
+
+def judge_samples(kinds, jpegs, ask, limit, progress=None):
     """Mark a whole odd stretch bad when any looked-at frame in it is broken."""
     flags = [kind == "bad" for kind in kinds]
     looks = 0
     unchecked = 0
+    seen = 0
+    planned = planned_looks(kinds, limit)
     index = 0
     count = len(kinds)
     while index < count:
@@ -2964,6 +2989,15 @@ def judge_samples(kinds, jpegs, ask, limit):
             if looks >= limit:
                 unchecked += 1
                 continue
+            seen += 1
+            shown = min(seen, planned or seen)
+            total_shown = planned or shown
+            if progress:
+                progress(
+                    f"Looking at frame {shown} of {total_shown}.",
+                    look=shown,
+                    looks=total_shown,
+                )
             try:
                 broken = broken or bool(ask(jpegs[pick]))
             except Exception as error:
@@ -3111,40 +3145,82 @@ def rewrite_kept(path, keeps):
     os.chmod(path, 0o600)
 
 
-def check_reel(path, ask=None):
+def check_reel(path, ask=None, progress=None):
     """Cut bad stretches from a media copy. The reel folder is never this path."""
     path = Path(path)
+
+    def tell(step, **extra):
+        if progress:
+            progress(step, **extra)
+
     try:
         inside = path.resolve().parent == MEDIA_DIR.resolve()
     except OSError:
         inside = False
     if not inside:
+        tell("Could not check the reel.")
         return "Could not check the reel. The draft is still usable."
     seconds = media_seconds(path)
     if not seconds or seconds < 1:
+        tell("The reel is too short to check.")
         return ""
     ask = ask or qwen_frame_bad
+    tell("Sampling frames.")
     try:
         kinds, jpegs = read_reel_samples(path)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
+        tell("Could not check the reel.")
         return "Could not check the reel. The draft is still usable."
     if len(kinds) < 2:
+        tell("The reel is too short to check.")
         return ""
-    flags, unchecked = judge_samples(kinds, jpegs, ask, QC_MAX_LOOKS)
+    tell(face_sample_step(kinds))
+    flags, unchecked = judge_samples(kinds, jpegs, ask, QC_MAX_LOOKS, progress=progress)
     action, keeps, note = keep_spans(flags, seconds)
     if action == "cut" and unchecked:
         note = f"{note} Some odd frames were not checked."
     elif action == "keep" and unchecked:
         note = "Some odd frames were not checked."
     if action != "cut":
+        tell(note or "Keeping this reel.")
         return note
+    tell("Cutting the bad stretches.")
     try:
         rewrite_kept(path, keeps)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
+        tell("Could not cut the bad frames.")
         return "Could not cut the bad frames. The draft is still usable."
+    tell(note)
     return note
+
+
+def face_sample_step(kinds):
+    stretches = 0
+    index = 0
+    count = len(kinds)
+    while index < count:
+        if kinds[index] != "odd":
+            index += 1
+            continue
+        stretches += 1
+        while index < count and kinds[index] == "odd":
+            index += 1
+    bad = sum(1 for kind in kinds if kind == "bad")
+    clear = sum(1 for kind in kinds if kind == "clear")
+    if bad and stretches:
+        noun = "stretch" if stretches == 1 else "stretches"
+        return f"Another face is in this reel. {stretches} odd {noun} to check."
+    if bad:
+        return "Another face is in this reel."
+    if stretches and clear:
+        noun = "stretch" if stretches == 1 else "stretches"
+        return f"One face, {stretches} odd {noun}."
+    if stretches:
+        noun = "stretch" if stretches == 1 else "stretches"
+        return f"{stretches} odd {noun} to check."
+    return "The frames look clear."
 
 
 def jpeg_face_kind(data):
@@ -3176,7 +3252,7 @@ def pick_cover_index(frames, asker):
     return pool[picked]
 
 
-def prepare_draft(db, post_id, asker=None):
+def prepare_draft(db, post_id, asker=None, progress=None):
     """Check the media copy, then pick a cover and a caption. The queue thread never calls this."""
     asker = asker or ollama_chat
     row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
@@ -3193,21 +3269,47 @@ def prepare_draft(db, post_id, asker=None):
         )
         return "The video file is missing. The draft is still usable."
     owner = row["account_id"] if "account_id" in row.keys() and row["account_id"] else None
-    voice = read_setting(db, "voice_note", owner) or ""
+    instruction = stored_caption_prompt(db, owner)
     liked = liked_tags(db, owner)
     face_on = qc_enabled(db, "qc_face", owner)
     quiet_on = qc_enabled(db, "qc_quiet", owner)
     caption_on = qc_enabled(db, "qc_caption", owner)
+    phases = job_phases("prepare", {"qc_face": face_on, "qc_quiet": quiet_on, "qc_caption": caption_on})
     db.commit()
+
+    def tell(step, name, look=None, looks=None):
+        if not progress or not step:
+            return
+        phase = phases.index(name) if name in phases else None
+        progress(
+            step,
+            phase=phase,
+            phase_name=name if phase is not None else "",
+            look=look,
+            looks=looks,
+            phases=len(phases),
+        )
+
     qc_note = ""
     if face_on:
+        def face_progress(step, look=None, looks=None):
+            tell(step, "face", look=look, looks=looks)
+
         try:
-            qc_note = check_reel(path) or ""
+            if progress:
+                qc_note = check_reel(path, progress=face_progress) or ""
+            else:
+                qc_note = check_reel(path) or ""
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
             qc_note = "Could not check the reel. The draft is still usable."
+            tell(qc_note, "face")
     note = qc_note
-    silence_note = trim_edge_silence(path) if quiet_on else ""
+    silence_note = ""
+    if quiet_on:
+        tell("Checking quiet edges.", "quiet")
+        silence_note = trim_edge_silence(path) or ""
+        tell(silence_note or "Quiet edges look fine.", "quiet")
     if silence_note:
         note = f"{note} {silence_note}".strip()
     hook = ""
@@ -3215,6 +3317,7 @@ def prepare_draft(db, post_id, asker=None):
     tags = ""
     cover_ms = None
     frame_ms = ""
+    tell("Grabbing cover frames.", "frames")
     try:
         frames = grab_frames(path)
     except (OSError, subprocess.SubprocessError) as error:
@@ -3224,6 +3327,7 @@ def prepare_draft(db, post_id, asker=None):
         video_still(path, "media:" + path.name, MEDIA_DIR)
         extra = "Could not grab cover frames. The draft is still usable."
         note = f"{note} {extra}".strip() if note else extra
+        tell("Could not grab cover frames.", "frames")
         store_prepare_fields(
             db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], row["frame_ms"], note,
         )
@@ -3234,6 +3338,7 @@ def prepare_draft(db, post_id, asker=None):
     if not store_prepare_fields(db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], frame_ms, note):
         return "That draft is no longer editable."
     chosen = 0
+    tell("Choosing a cover.", "cover")
     try:
         chosen = pick_cover_index(frames, asker)
     except Exception as error:
@@ -3241,6 +3346,7 @@ def prepare_draft(db, post_id, asker=None):
         chosen = 0
         extra = "Could not choose a cover. The first frame is used."
         note = f"{note} {extra}".strip() if note else extra
+        tell("Could not choose a cover.", "cover")
     cover_ms = frames[chosen][0]
     cover_bytes = frames[chosen][1]
     fresh = db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()
@@ -3255,8 +3361,9 @@ def prepare_draft(db, post_id, asker=None):
     if speech:
         images.append(speech)
         spoken = transcribe_speech(speech)
+    tell("Writing the caption.", "caption")
     try:
-        text = asker(caption_prompt(voice, liked, spoken), images)
+        text = asker(caption_prompt(instruction, liked, spoken), images)
         hook = " ".join(str(text.get("hook") or "").split())[:180]
         caption = str(text.get("caption") or "").strip()
         tags = ",".join(merge_tags(text.get("tags"), liked))
@@ -3267,12 +3374,17 @@ def prepare_draft(db, post_id, asker=None):
         hook = ""
         caption = ""
         tags = ""
+        tell("Could not write a caption.", "caption")
     if caption_on and (hook or caption):
+        tell("Checking the caption.", "match")
         try:
             verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
             if not caption_matches(verdict):
                 extra = "The caption may not match this reel."
                 note = f"{note} {extra}".strip() if note else extra
+                tell("The caption may not match this reel.", "match")
+            else:
+                tell("The caption matches.", "match")
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
     digest = image_dhash(cover_bytes)
@@ -3464,6 +3576,121 @@ def load_prepare_status(db, account_id=None):
     return payload if isinstance(payload, dict) else None
 
 
+PROGRESS_LOG_LIMIT = 8
+RUNNING_STAGES = frozenset({"fill", "prepare", "recheck"})
+
+
+def job_phases(stage, checks=None):
+    """Phases that take a slice of the current file. A check that is off is left out."""
+    chosen = checks or {}
+
+    def on(key):
+        return bool(chosen.get(key, True))
+
+    if stage == "prepare":
+        phases = []
+        if on("qc_face"):
+            phases.append("face")
+        if on("qc_quiet"):
+            phases.append("quiet")
+        phases.extend(["frames", "cover", "caption"])
+        if on("qc_caption"):
+            phases.append("match")
+        return phases
+    if stage == "recheck":
+        phases = []
+        for key, name in (
+            ("qc_duplicate", "duplicate"),
+            ("qc_face", "face"),
+            ("qc_quiet", "quiet"),
+            ("qc_caption", "match"),
+        ):
+            if on(key):
+                phases.append(name)
+        return phases
+    return []
+
+
+def progress_fields(step="", phases=0):
+    text = " ".join(str(step or "").split())[:180]
+    return {
+        "step": text,
+        "log": [],
+        "phase": 0,
+        "phases": int(phases or 0),
+        "look": 0,
+        "looks": 0,
+        "phase_name": "",
+    }
+
+
+def progress_ratio(status):
+    """Files finished, plus the current file's phase, over the batch. Fill does not split a file."""
+    try:
+        total = int(status.get("total") or 0)
+        done = int(status.get("done") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if total <= 0:
+        return 0.0
+    done = max(0, min(done, total))
+    stage = str(status.get("stage") or "")
+    fraction = 0.0
+    if stage not in {"fill", "done"}:
+        try:
+            phases = int(status.get("phases") or 0)
+            phase = int(status.get("phase") or 0)
+        except (TypeError, ValueError):
+            phases = 0
+            phase = 0
+        if phases > 0:
+            phase = max(0, min(phase, phases))
+            fraction = phase / phases
+            if str(status.get("phase_name") or "") == "face":
+                try:
+                    looks = int(status.get("looks") or 0)
+                    look = int(status.get("look") or 0)
+                except (TypeError, ValueError):
+                    looks = 0
+                    look = 0
+                if looks > 0:
+                    look = max(0, min(look, looks))
+                    fraction = (phase + look / looks) / phases
+    if done >= total:
+        return 1.0
+    return (done + min(fraction, 1.0)) / total
+
+
+def note_progress(db, account_id, step, phase=None, phase_name=None, look=None, looks=None, phases=None):
+    """Append one short step onto the running job. No-op when nothing is running."""
+    if account_id is None:
+        account_id = selected_account_id(db)
+    current = load_prepare_status(db, account_id) or {}
+    if str(current.get("stage") or "") not in RUNNING_STAGES:
+        return
+    text = " ".join(str(step or "").split())[:180]
+    if text:
+        current["step"] = text
+        log = [line for line in (current.get("log") or []) if isinstance(line, str) and line.strip()]
+        if not log or log[-1] != text:
+            log.append(text)
+        current["log"] = log[-PROGRESS_LOG_LIMIT:]
+    if phase is not None:
+        current["phase"] = int(phase)
+    if phases is not None:
+        current["phases"] = int(phases)
+    if phase_name is not None:
+        current["phase_name"] = str(phase_name)
+        if phase_name != "face" and look is None and looks is None:
+            current["look"] = 0
+            current["looks"] = 0
+    if look is not None:
+        current["look"] = int(look)
+    if looks is not None:
+        current["looks"] = int(looks)
+    set_prepare_status(db, current, account_id)
+
+
 def start_prepare(count):
     if not PREPARE_LOCK.acquire(blocking=False):
         return False
@@ -3483,6 +3710,7 @@ def start_prepare(count):
                 "when": "",
                 "created": [],
                 "skipped": [],
+                **progress_fields("Starting the drafts."),
             }, account_id)
         thread = threading.Thread(
             target=run_prepare_job,
@@ -3521,8 +3749,18 @@ def run_prepare_job(count, account_id=None):
             def progress(payload):
                 set_prepare_status(db, payload, account_id)
 
+            def tell(step, phase=None, phase_name="", look=None, looks=None, phases=None):
+                try:
+                    note_progress(
+                        db, account_id, step,
+                        phase=phase, phase_name=phase_name, look=look, looks=looks, phases=phases,
+                    )
+                except Exception as error:
+                    print("prepare:", scrub(error), file=sys.stderr)
+
             created, skipped = fill_reels(db, count, labels, slots, progress=progress, account_id=account_id)
             ids = [item["post_id"] for item in created]
+            phases = job_phases("prepare", qc_choices(db, account_id))
             for index, post_id in enumerate(ids):
                 row = db.execute("SELECT source_name FROM post WHERE id = ?", (post_id,)).fetchone()
                 name = (row["source_name"] if row else "") or ""
@@ -3534,9 +3772,10 @@ def run_prepare_job(count, account_id=None):
                     "when": "",
                     "created": created,
                     "skipped": list(skipped),
+                    **progress_fields("Checking this reel.", len(phases)),
                 }, account_id)
                 try:
-                    note = prepare_draft(db, post_id)
+                    note = prepare_draft(db, post_id, progress=tell)
                 except Exception as error:
                     print("prepare:", scrub(error), file=sys.stderr)
                     note = "Could not prepare that draft. The draft is still usable."
@@ -3572,6 +3811,268 @@ def run_prepare_job(count, account_id=None):
         PREPARE_LOCK.release()
 
 
+def queued_video_open(row, margin=None):
+    """A queued video whose time is still far enough away to check safely."""
+    if row is None or row["status"] != "queued" or row["media_kind"] != "video":
+        return False
+    when = parse_iso(row["publish_at"])
+    if when is None:
+        return False
+    window = margin if margin is not None else timedelta(minutes=2)
+    return when > datetime.now(timezone.utc) + window
+
+
+def recheck_queued_post(db, post_id, asker=None, progress=None):
+    """Run the Page's quality checks on one queued video. Caption, cover, time, and status stay."""
+    asker = asker or ollama_chat
+    row = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    owner = row["account_id"] if row and row["account_id"] else 1
+    phases = job_phases("recheck", qc_choices(db, owner) if row else {})
+    hook = (row["hook"] or "") if row else ""
+    caption = (row["caption"] or "") if row else ""
+    if "match" in phases and not (hook.strip() or caption.strip()):
+        phases = [name for name in phases if name != "match"]
+
+    def tell(step, name="", look=None, looks=None):
+        if not progress or not step:
+            return
+        phase = phases.index(name) if name and name in phases else None
+        progress(
+            step,
+            phase=phase,
+            phase_name=name if phase is not None else "",
+            look=look,
+            looks=looks,
+            phases=len(phases),
+        )
+
+    if not queued_video_open(row):
+        tell("That reel is already due.")
+        return "skipped", "That reel is already due."
+    if not safe_media_name(row["media_path"]):
+        tell("No video to check.")
+        return "skipped", "No video to check."
+    path = MEDIA_DIR / row["media_path"]
+    if not path.is_file():
+        note = "The video file is missing."
+        tell(note)
+        db.execute(
+            "UPDATE post SET prepare_note = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+            (note, now_iso(), int(post_id)),
+        )
+        db.commit()
+        return "checked", note
+    notes = []
+    if qc_enabled(db, "qc_duplicate", owner):
+        tell("Checking for a duplicate reel.", "duplicate")
+        digest = reel_frame_hash(path)
+        if digest and reel_hash_taken(db, owner, digest, except_id=row["id"]):
+            notes.append("Duplicate reel.")
+            tell("Duplicate reel.", "duplicate")
+        else:
+            tell("Not a duplicate.", "duplicate")
+    fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if not queued_video_open(fresh):
+        tell("That reel is already due.")
+        return "skipped", "That reel is already due."
+    if qc_enabled(db, "qc_face", owner):
+        def face_progress(step, look=None, looks=None):
+            tell(step, "face", look=look, looks=looks)
+
+        try:
+            if progress:
+                face_note = check_reel(path, progress=face_progress) or ""
+            else:
+                face_note = check_reel(path) or ""
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            face_note = "Could not check the reel. The draft is still usable."
+            tell(face_note, "face")
+        if face_note:
+            notes.append(face_note)
+    fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if not queued_video_open(fresh):
+        tell("That reel is already due.")
+        return "skipped", "That reel is already due."
+    if qc_enabled(db, "qc_quiet", owner):
+        tell("Checking quiet edges.", "quiet")
+        try:
+            quiet_note = trim_edge_silence(path) or ""
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            quiet_note = ""
+        tell(quiet_note or "Quiet edges look fine.", "quiet")
+        if quiet_note:
+            notes.append(quiet_note)
+    fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if not queued_video_open(fresh):
+        tell("That reel is already due.")
+        return "skipped", "That reel is already due."
+    hook = fresh["hook"] or ""
+    caption = fresh["caption"] or ""
+    if "match" in phases and (hook.strip() or caption.strip()):
+        tell("Checking the caption.", "match")
+        try:
+            frames = grab_frames(path)
+        except (OSError, subprocess.SubprocessError) as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            frames = []
+        if frames:
+            try:
+                verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
+                if not caption_matches(verdict):
+                    notes.append("The caption may not match this reel.")
+                    tell("The caption may not match this reel.", "match")
+                else:
+                    tell("The caption matches.", "match")
+            except Exception as error:
+                print("prepare:", scrub(error), file=sys.stderr)
+        else:
+            tell("Could not check the caption.", "match")
+    note = " ".join(bit for bit in notes if bit).strip()
+    digest = reel_frame_hash(path)
+    cursor = db.execute(
+        """
+        UPDATE post SET prepare_note = ?, frame_hash = COALESCE(NULLIF(?, ''), frame_hash), updated_at = ?
+        WHERE id = ? AND status = 'queued'
+        """,
+        (note, digest or "", now_iso(), int(post_id)),
+    )
+    db.commit()
+    if cursor.rowcount != 1:
+        return "skipped", "That reel is already due."
+    return "checked", note
+
+
+def scheduled_video_ids(db, account_id):
+    rows = db.execute(
+        """
+        SELECT id, source_name FROM post
+        WHERE account_id = ? AND status = 'queued' AND media_kind = 'video'
+        ORDER BY publish_at, id
+        """,
+        (int(account_id or 1),),
+    ).fetchall()
+    return rows
+
+
+def start_recheck():
+    if not PREPARE_LOCK.acquire(blocking=False):
+        return False
+    account_id = None
+    try:
+        with db_session() as db:
+            account_id = selected_account_id(db)
+            total = len(scheduled_video_ids(db, account_id))
+            set_prepare_status(db, {
+                "stage": "recheck",
+                "kind": "recheck",
+                "file": "",
+                "done": 0,
+                "total": total,
+                "when": "",
+                "created": [],
+                "skipped": [],
+                **progress_fields("Starting the scheduled reels.", len(job_phases("recheck", qc_choices(db, account_id)))),
+            }, account_id)
+        thread = threading.Thread(
+            target=run_recheck_job,
+            args=(account_id,),
+            name="personal-poster-recheck",
+            daemon=True,
+        )
+        thread.start()
+    except Exception:
+        try:
+            with db_session() as db:
+                set_prepare_status(db, {
+                    "stage": "done",
+                    "kind": "recheck",
+                    "file": "",
+                    "done": 0,
+                    "total": 0,
+                    "when": "",
+                    "created": [],
+                    "skipped": [{"file": "", "error": "The prepare stopped. Run it again."}],
+                }, account_id)
+        except Exception:
+            pass
+        PREPARE_LOCK.release()
+        raise
+    return True
+
+
+def run_recheck_job(account_id=None):
+    try:
+        with db_session() as db:
+            if account_id is None:
+                account_id = selected_account_id(db)
+            rows = scheduled_video_ids(db, account_id)
+            checked = []
+            skipped = []
+            phases = job_phases("recheck", qc_choices(db, account_id))
+
+            def tell(step, phase=None, phase_name="", look=None, looks=None, phases=None):
+                try:
+                    note_progress(
+                        db, account_id, step,
+                        phase=phase, phase_name=phase_name, look=look, looks=looks, phases=phases,
+                    )
+                except Exception as error:
+                    print("prepare:", scrub(error), file=sys.stderr)
+
+            for index, row in enumerate(rows):
+                name = (row["source_name"] or "") or "Scheduled reel"
+                set_prepare_status(db, {
+                    "stage": "recheck",
+                    "kind": "recheck",
+                    "file": name,
+                    "done": index,
+                    "total": len(rows),
+                    "when": "",
+                    "created": checked,
+                    "skipped": list(skipped),
+                    **progress_fields("Starting this reel.", len(phases)),
+                }, account_id)
+                try:
+                    outcome, note = recheck_queued_post(db, row["id"], progress=tell)
+                except Exception as error:
+                    print("prepare:", scrub(error), file=sys.stderr)
+                    outcome, note = "skipped", "Could not check the reel. The draft is still usable."
+                if outcome == "checked":
+                    checked.append({"file": name})
+                    if note:
+                        skipped.append({"file": name, "error": note})
+                else:
+                    skipped.append({"file": name, "error": note or "That reel is already due."})
+            set_prepare_status(db, {
+                "stage": "done",
+                "kind": "recheck",
+                "file": "",
+                "done": len(checked),
+                "total": len(rows),
+                "when": "",
+                "created": checked,
+                "skipped": skipped,
+            }, account_id)
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        try:
+            with db_session() as db:
+                current = load_prepare_status(db, account_id) or {}
+                skipped = list(current.get("skipped") or [])
+                skipped.append({"file": "", "error": "The prepare stopped. Run it again."})
+                current["stage"] = "done"
+                current["kind"] = "recheck"
+                current["file"] = ""
+                current["skipped"] = skipped
+                set_prepare_status(db, current, account_id)
+        except Exception:
+            pass
+    finally:
+        PREPARE_LOCK.release()
+
+
 def clear_stale_prepare():
     if PREPARE_LOCK.locked():
         return
@@ -3581,7 +4082,7 @@ def clear_stale_prepare():
             targets.append(row["id"])
         for account_id in targets:
             status = load_prepare_status(db, account_id)
-            if not status or status.get("stage") not in {"fill", "prepare"}:
+            if not status or status.get("stage") not in {"fill", "prepare", "recheck"}:
                 continue
             skipped = list(status.get("skipped") or [])
             skipped.append({"file": "", "error": "The prepare stopped. Run it again."})
@@ -4228,6 +4729,44 @@ def start_comment_thanks():
     return True
 
 
+UPDATES_POLL_SECONDS = 45
+UPDATES_SCRIPT = """<script data-poll="updates">
+(function () {
+  var known = null, dirty = false;
+  document.addEventListener("input", function () { dirty = true; }, true);
+  document.addEventListener("change", function () { dirty = true; }, true);
+  function busy() {
+    var el = document.activeElement;
+    if (document.getElementById("prepare-progress")) return true;
+    return document.hidden || dirty || (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  }
+  function check() {
+    fetch("/updates", {cache: "no-store"}).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
+      if (!data || typeof data.version !== "string") return;
+      if (known === null) { known = data.version; return; }
+      if (data.version !== known && !busy()) location.reload();
+    }).catch(function () {});
+  }
+  check();
+  setInterval(check, %d);
+})();
+</script>""" % (UPDATES_POLL_SECONDS * 1000)
+
+
+def updates_version(db):
+    row = db.execute(
+        """
+        SELECT
+            (SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) FROM post),
+            (SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) FROM delivery),
+            (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_point),
+            (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_snapshot),
+            (SELECT COUNT(*) FROM comment_reply)
+        """
+    ).fetchone()
+    return hashlib.sha256("|".join(str(value) for value in row).encode()).hexdigest()[:16]
+
+
 def page_shell(title, body):
     if title in {"Home", "Analytics", "Connect", "Connected"}:
         active = "analytics"
@@ -4350,6 +4889,28 @@ def page_shell(title, body):
   .error, .warn {{ border-radius: 12px; padding: 0.8rem 1rem; margin: 0 0 1rem; overflow-wrap: anywhere; }}
   .error {{ background: #fff1f0; border: 1px solid #ffccc7; }}
   .warn {{ background: #fff8df; border: 1px solid #ffe58f; }}
+  .progress-line, .progress-step {{ margin: 0; }}
+  .progress-step {{ margin-top: 0.35rem; }}
+  .progress-bar {{
+    height: 8px;
+    margin-top: 0.7rem;
+    background: #fff;
+    border-radius: 999px;
+    overflow: hidden;
+  }}
+  .progress-bar span {{
+    display: block;
+    height: 100%;
+    background: var(--ink);
+    border-radius: 999px;
+  }}
+  .progress-log {{
+    margin: 0.55rem 0 0;
+    padding-left: 1.1rem;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }}
+  .progress-log li {{ margin: 0.1rem 0; }}
   button, .create {{
     background: var(--ink);
     color: #fff;
@@ -4657,6 +5218,7 @@ def page_shell(title, body):
   .tool-grid .panel.accent {{ background: #fff; box-shadow: inset 3px 0 0 var(--lime); }}
   .tool-grid h2 {{ font-size: 0.98rem; }}
   .tool-grid textarea {{ min-height: 4.6rem; }}
+  .tool-grid textarea.caption-prompt {{ min-height: 9rem; }}
   .planner > *, .tool-grid > * {{ min-width: 0; }}
   .reel-row {{ display: flex; justify-content: space-between; gap: 0.6rem; align-items: center; padding: 0.35rem 0; }}
   .composer {{ display: grid; grid-template-columns: 1.3fr 0.7fr; gap: 1rem; align-items: start; }}
@@ -4795,6 +5357,7 @@ def page_shell(title, body):
 <main>
 {body}
 </main>
+{UPDATES_SCRIPT}
 </body>
 </html>
 """
@@ -5535,11 +6098,28 @@ def display_when(row):
     return format_ist(row["publish_at"])
 
 
-def prepare_banner(status):
+PROGRESS_POLL_SECONDS = 1
+PROGRESS_SCRIPT = """<script data-poll="progress">
+(function () {
+  function tick() {
+    fetch("/planner/progress", {cache: "no-store"}).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (data) {
+      if (!data) return;
+      if (!data.running) { location.reload(); return; }
+      var box = document.getElementById("prepare-progress");
+      if (box && typeof data.html === "string") box.innerHTML = data.html;
+    }).catch(function () {});
+  }
+  setInterval(tick, %d);
+})();
+</script>""" % (PROGRESS_POLL_SECONDS * 1000)
+
+
+def banner_line(status):
     if not status:
         return ""
     stage = str(status.get("stage") or "")
-    meta = '<meta http-equiv="refresh" content="3">' if stage in {"fill", "prepare"} else ""
     try:
         total = int(status.get("total") or 0)
         done = int(status.get("done") or 0)
@@ -5559,6 +6139,19 @@ def prepare_banner(status):
         line = f"Checking the reel, then the cover and caption {done + 1} of {max(total, 1)}"
         if name:
             line += f": {name}"
+    elif stage == "recheck":
+        line = f"Checking scheduled reels {done + 1} of {max(total, 1)}"
+        if name:
+            line += f": {name}"
+    elif stage == "done" and status.get("kind") == "recheck":
+        noun = "reel" if done == 1 else "reels"
+        parts = [f"Checked {done} scheduled {noun}."]
+        for item in status.get("skipped") or []:
+            if not isinstance(item, dict):
+                continue
+            label = item.get("file") or "Scheduled reel"
+            parts.append(f"{label}: {item.get('error') or 'could not use it'}")
+        line = " ".join(parts)
     elif stage == "done":
         created = status.get("created") or []
         skipped = status.get("skipped") or []
@@ -5572,9 +6165,53 @@ def prepare_banner(status):
         line = " ".join(parts)
     else:
         line = ""
-    if not line and not meta:
+    return line
+
+
+def progress_inner(status, line):
+    ratio = progress_ratio(status)
+    percent = int(round(max(0.0, min(1.0, ratio)) * 100))
+    step = " ".join(str(status.get("step") or "").split())
+    trail = []
+    for item in status.get("log") or []:
+        if isinstance(item, str) and item.strip():
+            trail.append(" ".join(item.split()))
+    if trail and step and trail[-1] == step:
+        trail = trail[:-1]
+    items = "".join(f"<li>{html.escape(item)}</li>" for item in trail[-PROGRESS_LOG_LIMIT:])
+    log_html = f'<ol class="progress-log">{items}</ol>' if items else ""
+    step_html = f'<p class="progress-step">{html.escape(step)}</p>' if step else ""
+    text = html.escape(line)
+    return (
+        '<div class="warn">'
+        f'<p class="progress-line">{text}</p>'
+        f"{step_html}"
+        f'<div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" '
+        f'aria-valuenow="{percent}" aria-valuetext="{text}">'
+        f'<span style="width:{percent}%"></span></div>'
+        f"{log_html}</div>"
+    )
+
+
+def prepare_banner(status):
+    line = banner_line(status)
+    if not line:
         return ""
-    return meta + f'<p class="warn">{html.escape(line)}</p>'
+    stage = str((status or {}).get("stage") or "")
+    if stage in RUNNING_STAGES:
+        return f'<div id="prepare-progress">{progress_inner(status, line)}</div>{PROGRESS_SCRIPT}'
+    return f'<p class="warn">{html.escape(line)}</p>'
+
+
+def planner_progress_payload(db):
+    status = load_prepare_status(db)
+    stage = str((status or {}).get("stage") or "")
+    if stage not in RUNNING_STAGES:
+        return {"running": False}
+    line = banner_line(status)
+    if not line:
+        return {"running": True, "html": ""}
+    return {"running": True, "html": progress_inner(status, line)}
 
 
 def frame_forms(row):
@@ -5675,26 +6312,29 @@ def qc_boxes(checks, disabled=False):
     return '<div class="qc-list">' + "".join(parts) + "</div>"
 
 
-def render_prepare_tools(voice_note, status, mode="order", voice_notice="", music_mix=False, checks=None):
-    running = bool(status) and status.get("stage") in {"fill", "prepare"}
+def render_prepare_tools(caption_prompt, status, mode="order", caption_notice="", music_mix=False, checks=None):
+    stage = str((status or {}).get("stage") or "")
+    running = stage in {"fill", "prepare", "recheck"}
     boxes = qc_boxes(checks, disabled=running)
-    if running:
-        action = '<p class="hint">Preparing the next drafts. This page refreshes until it finishes.</p>' + boxes
+    if stage == "recheck":
+        action = '<p class="hint">Checking the scheduled reels. The progress stays on this page until it finishes.</p>' + boxes
+    elif running:
+        action = '<p class="hint">Preparing the next drafts. The progress stays on this page until it finishes.</p>' + boxes
     else:
         action = f"""
         <form method="post" action="/planner/settings">
-          <input type="hidden" name="action" value="prepare">
           <p class="hint">Checked checks run for this Page. Unchecked checks are skipped.</p>
           {boxes}
           <div class="segment">
             <label><input type="radio" name="count" value="7" checked> 7 reels</label>
             <label><input type="radio" name="count" value="14"> 14 reels</label>
           </div>
-          <button type="submit">Prepare drafts</button>
+          <button type="submit" name="action" value="prepare">Prepare drafts</button>
+          <button class="pill" type="submit" name="action" value="recheck">Check scheduled reels</button>
         </form>
         """
-    voice = html.escape(voice_note or "")
-    voice_warn = f'<p class="warn">{html.escape(voice_notice)}</p>' if voice_notice else ""
+    prompt = html.escape(caption_prompt or "")
+    notice = f'<p class="hint">{html.escape(caption_notice)}</p>' if caption_notice else ""
     return f"""
     <section class="panel accent">
       <h2>Prepare drafts</h2>
@@ -5702,24 +6342,20 @@ def render_prepare_tools(voice_note, status, mode="order", voice_notice="", musi
       {action}
     </section>
     <section class="panel">
-      <h2>Voice note</h2>
-      <p class="hint">Saved here and included each time a caption is written. It is not posted by itself.</p>
-      {voice_warn}
+      <h2>Caption prompt</h2>
+      <p class="hint">This prompt tells Prepare what kind of caption to write. Leave it empty for a short Reel caption. The cover, spoken words, and liked hashtags are still included. It is saved for this Page and is not posted.</p>
+      {notice}
       <form method="post" action="/planner/settings">
-        <input type="hidden" name="action" value="voice_from_posts">
-        <button class="pill" type="submit">Write voice note from posts that did well</button>
-      </form>
-      <form method="post" action="/planner/settings">
-        <input type="hidden" name="action" value="voice">
-        <label class="field">Note
-          <textarea name="voice_note" maxlength="800">{voice}</textarea>
+        <input type="hidden" name="action" value="caption_prompt">
+        <label class="field">Prompt
+          <textarea class="caption-prompt" name="caption_prompt" maxlength="800" placeholder="One short line, then a sentence about what is on screen. Sound like a text to a friend.">{prompt}</textarea>
         </label>
-        <button class="pill" type="submit">Save voice note</button>
+        <button class="pill" type="submit">Save prompt</button>
       </form>
       <form method="post" action="/planner/settings">
-        <input type="hidden" name="action" value="voice">
+        <input type="hidden" name="action" value="caption_prompt">
         <input type="hidden" name="clear" value="1">
-        <button class="quiet" type="submit">Clear voice note</button>
+        <button class="quiet" type="submit">Clear prompt</button>
       </form>
     </section>
     """
@@ -6046,7 +6682,7 @@ def render_side_panel(posts, selected_id, month=False):
     """
 
 
-def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, voice_note="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", voice_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None):
+def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, caption_prompt="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", caption_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None):
     posts = unique_posts(rows)
     drafts = [post for post in posts if post["row"]["status"] == "draft"]
     running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare"}
@@ -6056,7 +6692,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         banner += f'<p class="warn">{html.escape(queue_notice)}</p>'
     if browse_notice:
         banner += f'<p class="error">{html.escape(browse_notice)}</p>'
-    prepare_tools = render_prepare_tools(voice_note, prepare_status, music_mode, voice_notice, music_mix, checks)
+    prepare_tools = render_prepare_tools(caption_prompt, prepare_status, music_mode, caption_notice, music_mix, checks)
     mix = week_mix(posts, 4 if month else 1)
     mix_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in sorted(mix.items()))
     empty_mix = "Tag a post to see the mix for this month." if month else "Tag a post to see the mix for this week."
@@ -6160,7 +6796,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     </div>
     <section class="library">
       <h2>Library</h2>
-      <p class="hint">Slots, hashtags, the reel folder, and music. Preparing still only makes drafts.</p>
+      <p class="hint">Slots, hashtags, the reel folder, music, and the caption prompt. Preparing still only makes drafts.</p>
       {browse_forms}
       <div class="tool-grid">
       {prepare_tools}
@@ -7358,6 +7994,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def send_json(self, status, payload):
+        encoded = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(encoded)
+
     def send_file(self, path, content_type):
         data = path.read_bytes()
         self.send_response(200)
@@ -7394,6 +8039,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_compose_form(parse_qs(parsed.query))
             elif parsed.path == "/schedule":
                 self.handle_schedule(parse_qs(parsed.query))
+            elif parsed.path == "/updates":
+                self.handle_updates()
+            elif parsed.path == "/planner/progress":
+                self.handle_planner_progress()
             elif parsed.path.startswith("/media/"):
                 self.handle_media(parsed.path[len("/media/"):])
             elif parsed.path.startswith("/thumbs/"):
@@ -7634,6 +8283,33 @@ class Handler(BaseHTTPRequestHandler):
         form.update(picked)
         self.send_html(200, render_compose(row, messages or None, form, post["id"], sets, library))
 
+    def handle_updates(self):
+        if not Path(DB_PATH).exists():
+            self.send_json(200, {"version": "empty"})
+            return
+        connection = sqlite3.connect(f"file:{Path(DB_PATH)}?mode=ro", uri=True, timeout=5)
+        try:
+            version = updates_version(connection)
+        except sqlite3.OperationalError:
+            version = "empty"
+        finally:
+            connection.close()
+        self.send_json(200, {"version": version})
+
+    def handle_planner_progress(self):
+        if not Path(DB_PATH).exists():
+            self.send_json(200, {"running": False})
+            return
+        connection = sqlite3.connect(f"file:{Path(DB_PATH)}?mode=ro", uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+        try:
+            payload = planner_progress_payload(connection)
+        except sqlite3.OperationalError:
+            payload = {"running": True}
+        finally:
+            connection.close()
+        self.send_json(200, payload)
+
     def handle_schedule(self, query=None):
         query = query or {}
         with db_session() as db:
@@ -7663,10 +8339,8 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT payload_json FROM metric_snapshot WHERE id = ?",
                 (snapshot_id,),
             ).fetchone()
-            voice_note = read_setting(db, "voice_note", account_id) or ""
-            voice_notice = read_setting(db, "voice_notice", account_id) or ""
-            if voice_notice:
-                write_setting(db, "voice_notice", "", account_id)
+            caption_prompt = stored_caption_prompt(db, account_id)
+            caption_notice = caption_prompt_notice(db, account_id)
             prepare_status = load_prepare_status(db, account_id)
             queue_notice = read_setting(db, "planner_notice", account_id) or ""
             if queue_notice:
@@ -7739,8 +8413,8 @@ class Handler(BaseHTTPRequestHandler):
                 music_mode=chosen_music_mode,
                 music_mix=chosen_music_mix,
                 checks=chosen_checks,
-                voice_note=voice_note,
-                voice_notice=voice_notice,
+                caption_prompt=caption_prompt,
+                caption_notice=caption_notice,
                 prepare_status=prepare_status,
                 queue_notice=queue_notice,
                 browse_notice=browse_notice,
@@ -8039,38 +8713,20 @@ class Handler(BaseHTTPRequestHandler):
                     write_setting(db, "planner_notice", "A prepare is already running.", account_id)
                 self.redirect("/schedule")
                 return
-            elif action == "voice":
-                if (fields.get("clear") or [""])[0] == "1":
-                    write_setting(db, "voice_note", "", account_id)
-                else:
-                    note = (fields.get("voice_note") or [""])[0].strip()[:800]
-                    write_setting(db, "voice_note", note, account_id)
-                write_setting(db, "voice_notice", "", account_id)
+            elif action == "recheck":
+                save_qc_choices(db, fields, account_id)
+                if not start_recheck():
+                    write_setting(db, "planner_notice", "A prepare is already running.", account_id)
                 self.redirect("/schedule")
                 return
-            elif action == "voice_from_posts":
-                lines = strong_captions(db, account_id)
-                if not lines:
-                    write_setting(
-                        db, "voice_notice",
-                        "Publish a few posts first. The note is written from captions that earned likes.",
-                        account_id,
-                    )
+            elif action == "caption_prompt":
+                if (fields.get("clear") or [""])[0] == "1":
+                    text = ""
                 else:
-                    try:
-                        note = voice_from_captions(lines)
-                    except Exception as error:
-                        print("voice:", scrub(error), file=sys.stderr)
-                        note = ""
-                    if note:
-                        write_setting(db, "voice_note", note, account_id)
-                        write_setting(db, "voice_notice", "", account_id)
-                    else:
-                        write_setting(
-                            db, "voice_notice",
-                            "The voice note could not be written. The saved note is unchanged.",
-                            account_id,
-                        )
+                    text = (fields.get("caption_prompt") or [""])[0].strip()[:800]
+                write_setting(db, "caption_prompt", text, account_id)
+                write_setting(db, "voice_note", "", account_id)
+                write_setting(db, "voice_notice", "", account_id)
                 self.redirect("/schedule")
                 return
             elif action == "cover":
@@ -8306,7 +8962,7 @@ def main():
     clear_stale_prepare()
     thread = threading.Thread(target=worker, name="personal-poster-queue", daemon=True)
     thread.start()
-    server = ThreadingHTTPServer(("127.0.0.1", 8000), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(CERT_PATH, KEY_PATH)
     server.socket = context.wrap_socket(server.socket, server_side=True)

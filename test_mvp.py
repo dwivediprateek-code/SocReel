@@ -1619,7 +1619,7 @@ class WeekFillTests(unittest.TestCase):
         self.assertIn('value="7" checked', html)
         self.assertNotIn("<script>", html)
 
-    def test_a_running_prepare_refreshes_without_a_script(self):
+    def test_a_running_prepare_shows_the_progress_bar(self):
         html = server.render_schedule(
             [],
             prepare_status={
@@ -1633,10 +1633,12 @@ class WeekFillTests(unittest.TestCase):
             },
         )
         self.assertIn("Mixing 1 of 7: clip.mp4 for 04 Jan 2027, 18:00 IST", html)
-        self.assertIn('http-equiv="refresh"', html)
+        self.assertIn('id="prepare-progress"', html)
+        self.assertIn('role="progressbar"', html)
+        self.assertIn('fetch("/planner/progress"', html)
+        self.assertNotIn('http-equiv="refresh"', html)
         self.assertIn("Queue stays off", html)
         self.assertNotIn("Queue checked drafts", html)
-        self.assertNotIn("<script>", html)
         done = server.render_schedule(
             [],
             prepare_status={
@@ -1644,7 +1646,7 @@ class WeekFillTests(unittest.TestCase):
                 "created": [{"file": "a.mp4"}],
                 "skipped": [{"file": "bad.mp4", "error": "Could not mix the song into that video."}],
             },
-            voice_note="<script>",
+            caption_prompt="<script>",
             queue_notice="<script>",
         )
         self.assertIn("Created 1 draft.", done)
@@ -1780,7 +1782,8 @@ class PrepareTests(unittest.TestCase):
             self.assertEqual(row["frame_ms"], "1000,2500")
             self.assertEqual(row["prepare_note"], "")
             self.assertEqual(row["status"], "draft")
-            self.assertIn("warm and short", seen[1][0])
+            self.assertIn("Write in this voice: warm and short", seen[1][0])
+            self.assertIn("Write a short Instagram Reel.", seen[1][0])
             self.assertIn("#loved", seen[1][0])
             self.assertTrue(seen[1][1][1].startswith(b"RIFF"))
             self.assertEqual(
@@ -1867,16 +1870,16 @@ class PrepareTests(unittest.TestCase):
             finally:
                 db.close()
             fake = Recorder()
-            server.Handler.handle_planner_settings(fake, {"action": ["voice"], "voice_note": [" warm \n short "]})
+            server.Handler.handle_planner_settings(fake, {"action": ["caption_prompt"], "caption_prompt": [" warm \n short "]})
             db = server.connect_db()
             try:
-                self.assertEqual(server.state_get(db, "voice_note"), "warm \n short")
+                self.assertEqual(server.state_get(db, "caption_prompt"), "warm \n short")
             finally:
                 db.close()
-            server.Handler.handle_planner_settings(fake, {"action": ["voice"], "clear": ["1"]})
+            server.Handler.handle_planner_settings(fake, {"action": ["caption_prompt"], "clear": ["1"]})
             db = server.connect_db()
             try:
-                self.assertEqual(server.state_get(db, "voice_note"), "")
+                self.assertEqual(server.state_get(db, "caption_prompt"), "")
             finally:
                 db.close()
 
@@ -2190,6 +2193,16 @@ class PrepareTests(unittest.TestCase):
         flags, unchecked = server.judge_samples(["odd", "odd"], [b"a", b"b"], lambda jpeg: False, 0)
         self.assertEqual(flags, [False, False])
         self.assertEqual(unchecked, 2)
+        lines = []
+
+        def report(step, look=None, looks=None):
+            lines.append((step, look, looks))
+
+        server.judge_samples(["odd", "odd"], [b"a", b"b"], lambda jpeg: False, 12, progress=report)
+        self.assertEqual(lines, [
+            ("Looking at frame 1 of 2.", 1, 2),
+            ("Looking at frame 2 of 2.", 2, 2),
+        ])
 
     def test_the_reel_check_refuses_a_file_outside_media(self):
         root = Path(tempfile.mkdtemp())
@@ -2335,7 +2348,219 @@ class PrepareTests(unittest.TestCase):
         })
         self.assertIn("Checking the reel, then the cover and caption 1 of 1", html)
         self.assertIn("clip.mp4", html)
-        self.assertNotIn("<script>", html)
+        self.assertIn('id="prepare-progress"', html)
+        self.assertIn('role="progressbar"', html)
+        self.assertNotIn('http-equiv="refresh"', html)
+
+    def test_a_scheduled_reel_keeps_its_caption_and_time(self):
+        idle = server.render_prepare_tools("", None)
+        self.assertIn("Check scheduled reels", idle)
+        self.assertIn('name="action" value="recheck"', idle)
+        self.assertIn('name="action" value="prepare"', idle)
+        self.assertIn('name="qc_face" value="1" checked>', idle)
+        self.assertNotIn("<script>", idle)
+        running = server.render_prepare_tools("", {"stage": "recheck", "done": 0, "total": 3, "file": "clip.mp4"})
+        self.assertIn("Checking the scheduled reels.", running)
+        self.assertIn("disabled", running)
+        self.assertNotIn('value="recheck"', running)
+        banner = server.prepare_banner({
+            "stage": "recheck",
+            "kind": "recheck",
+            "file": "clip.mp4",
+            "done": 0,
+            "total": 3,
+        })
+        self.assertIn("Checking scheduled reels 1 of 3", banner)
+        self.assertIn('id="prepare-progress"', banner)
+        self.assertIn('role="progressbar"', banner)
+        self.assertIn("The progress stays on this page", running)
+        self.assertNotIn('http-equiv="refresh"', banner)
+        done = server.prepare_banner({
+            "stage": "done",
+            "kind": "recheck",
+            "done": 2,
+            "total": 3,
+            "skipped": [{"file": "late.mp4", "error": "That reel is already due."}],
+        })
+        self.assertIn("Checked 2 scheduled reels.", done)
+        self.assertIn("That reel is already due.", done)
+        self.assertNotIn("Created", done)
+        self.assertNotIn('http-equiv="refresh"', done)
+        self.assertNotIn('id="prepare-progress"', done)
+        later = (datetime.now(timezone.utc) + timedelta(minutes=3)).replace(microsecond=0).isoformat()
+        edge = (datetime.now(timezone.utc) + timedelta(minutes=2)).replace(microsecond=0).isoformat()
+        self.assertTrue(server.queued_video_open({"status": "queued", "media_kind": "video", "publish_at": later}))
+        self.assertFalse(server.queued_video_open({"status": "queued", "media_kind": "video", "publish_at": edge}))
+        self.assertFalse(server.queued_video_open({"status": "draft", "media_kind": "video", "publish_at": later}))
+
+        with isolated_app():
+            fake = Recorder()
+            with patch("server.start_recheck", return_value=True) as mocked:
+                server.Handler.handle_planner_settings(fake, {
+                    "action": ["recheck"],
+                    "qc_duplicate": ["1"],
+                    "qc_face": ["1"],
+                    "qc_quiet": ["1"],
+                    "qc_caption": ["1"],
+                })
+            self.assertTrue(mocked.called)
+            self.assertEqual(fake.location, "/schedule")
+            db = server.connect_db()
+            try:
+                for key in ("qc_duplicate", "qc_face", "qc_quiet", "qc_caption"):
+                    self.assertTrue(server.qc_enabled(db, key, 1))
+                server.set_prepare_status(db, {"stage": "recheck", "kind": "recheck", "skipped": []})
+            finally:
+                db.close()
+            server.clear_stale_prepare()
+            db = server.connect_db()
+            try:
+                stopped = server.load_prepare_status(db)
+            finally:
+                db.close()
+            self.assertEqual(stopped["stage"], "done")
+            self.assertEqual(stopped["skipped"][-1]["error"], "The prepare stopped. Run it again.")
+            fake = Recorder()
+            with patch("server.start_recheck", return_value=False):
+                server.Handler.handle_planner_settings(fake, {"action": ["recheck"]})
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.state_get(db, "planner_notice"), "A prepare is already running.")
+                self.assertFalse(server.qc_enabled(db, "qc_face", 1))
+            finally:
+                db.close()
+
+        db = memory_db()
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=30)).replace(microsecond=0).isoformat()
+        own_name = "aaaaaaaaaaaaaaaa.mp4"
+        other_name = "bbbbbbbbbbbbbbbb.mp4"
+        with temp_media() as media:
+            (media / own_name).write_bytes(b"scheduled-video")
+            (media / other_name).write_bytes(b"other-video")
+            own = server.insert_post(
+                db, "Keep this caption", own_name, "video", None, ["instagram"], future,
+                status="queued", tags="stay", hook="Keep this hook", cover_ms=1500,
+                account_id=1, source_name="own.mp4",
+            )
+            twin = server.insert_post(
+                db, "Other caption", other_name, "video", None, ["instagram"], future,
+                status="queued", hook="Other hook", account_id=1, source_name="twin.mp4",
+            )
+            draft = server.insert_post(
+                db, "Draft caption", own_name, "video", None, ["instagram"], future,
+                status="draft", account_id=1, source_name="draft.mp4",
+            )
+            due = server.insert_post(
+                db, "Due caption", own_name, "video", None, ["instagram"], soon,
+                status="queued", account_id=1, source_name="due.mp4", prepare_note="leave me",
+            )
+            elsewhere = server.insert_post(
+                db, "Elsewhere", other_name, "video", None, ["instagram"], future,
+                status="queued", account_id=2, source_name="else.mp4",
+            )
+            db.execute("UPDATE post SET frame_hash = ? WHERE id = ?", ("bbbbbbbbbbbbbbbb", own))
+            db.execute("UPDATE post SET frame_hash = ? WHERE id = ?", ("aaaaaaaaaaaaaaaa", twin))
+            db.commit()
+            picked = [row["id"] for row in server.scheduled_video_ids(db, 1)]
+            self.assertEqual(picked, [due, own, twin])
+            self.assertNotIn(draft, picked)
+            self.assertNotIn(elsewhere, picked)
+            self.assertFalse(server.reel_hash_taken(db, 1, "bbbbbbbbbbbbbbbb", except_id=own))
+            self.assertTrue(server.reel_hash_taken(db, 1, "aaaaaaaaaaaaaaaa", except_id=own))
+
+            def asker(prompt, _images):
+                self.assertIn("checking an Instagram caption", prompt)
+                return {"matches": False}
+
+            with patch("server.reel_frame_hash", return_value="bbbbbbbbbbbbbbbb"), patch(
+                "server.check_reel", return_value="Cut 2 seconds that showed two people or a broken face."
+            ) as face, patch(
+                "server.trim_edge_silence", return_value="Trimmed quiet at the start."
+            ) as quiet, patch(
+                "server.grab_frames", return_value=[(1000, b"\xff\xd8" + b"a" * 20)]
+            ):
+                outcome, note = server.recheck_queued_post(db, own, asker=asker)
+            self.assertEqual(outcome, "checked")
+            self.assertNotIn("Duplicate reel.", note)
+            self.assertIn("Cut 2 seconds", note)
+            self.assertIn("Trimmed quiet at the start.", note)
+            self.assertIn("The caption may not match this reel.", note)
+            self.assertTrue(face.called)
+            self.assertTrue(quiet.called)
+            row = db.execute("SELECT * FROM post WHERE id = ?", (own,)).fetchone()
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["caption"], "Keep this caption")
+            self.assertEqual(row["hook"], "Keep this hook")
+            self.assertEqual(row["tags"], "stay")
+            self.assertEqual(row["publish_at"], future)
+            self.assertEqual(row["cover_ms"], 1500)
+            self.assertEqual(row["networks"], "instagram")
+            self.assertEqual(row["frame_hash"], "bbbbbbbbbbbbbbbb")
+            self.assertEqual((media / own_name).read_bytes(), b"scheduled-video")
+
+            for key in ("qc_face", "qc_quiet", "qc_caption"):
+                server.write_setting(db, key, "0", 1)
+            with patch("server.reel_frame_hash", return_value="bbbbbbbbbbbbbbbb"), patch(
+                "server.check_reel", side_effect=AssertionError("face")
+            ), patch("server.trim_edge_silence", side_effect=AssertionError("quiet")), patch(
+                "server.grab_frames", side_effect=AssertionError("frames")
+            ):
+                outcome, note = server.recheck_queued_post(db, twin, asker=asker)
+            self.assertEqual(outcome, "checked")
+            self.assertEqual(note, "Duplicate reel.")
+            twin_row = db.execute(
+                "SELECT status, caption, hook, publish_at FROM post WHERE id = ?",
+                (twin,),
+            ).fetchone()
+            self.assertEqual(twin_row["status"], "queued")
+            self.assertEqual(twin_row["caption"], "Other caption")
+            self.assertEqual(twin_row["hook"], "Other hook")
+            self.assertEqual(twin_row["publish_at"], future)
+
+            def boom(*_args, **_kwargs):
+                raise AssertionError("due reel was opened")
+
+            with patch("server.reel_frame_hash", side_effect=boom), patch(
+                "server.check_reel", side_effect=boom
+            ), patch("server.trim_edge_silence", side_effect=boom):
+                outcome, note = server.recheck_queued_post(db, due)
+            self.assertEqual(outcome, "skipped")
+            self.assertEqual(note, "That reel is already due.")
+            due_row = db.execute(
+                "SELECT status, caption, prepare_note FROM post WHERE id = ?",
+                (due,),
+            ).fetchone()
+            self.assertEqual(due_row["status"], "queued")
+            self.assertEqual(due_row["caption"], "Due caption")
+            self.assertEqual(due_row["prepare_note"], "leave me")
+            self.assertEqual((media / own_name).read_bytes(), b"scheduled-video")
+
+            missing = server.insert_post(
+                db, "Gone", "cccccccccccccccc.mp4", "video", None, ["instagram"], future,
+                status="queued", account_id=1,
+            )
+            outcome, note = server.recheck_queued_post(db, missing)
+            self.assertEqual(outcome, "checked")
+            self.assertEqual(note, "The video file is missing.")
+            self.assertEqual(
+                db.execute("SELECT status FROM post WHERE id = ?", (missing,)).fetchone()["status"],
+                "queued",
+            )
+            outcome, note = server.recheck_queued_post(db, draft)
+            self.assertEqual(outcome, "skipped")
+            self.assertEqual(
+                db.execute("SELECT status, caption FROM post WHERE id = ?", (draft,)).fetchone()["caption"],
+                "Draft caption",
+            )
+
+        self.assertFalse(server.PREPARE_LOCK.locked())
+        server.PREPARE_LOCK.acquire()
+        try:
+            self.assertFalse(server.start_recheck())
+        finally:
+            if server.PREPARE_LOCK.locked():
+                server.PREPARE_LOCK.release()
 
 
 class QueueBatchTests(unittest.TestCase):
@@ -2358,7 +2583,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(f'href="/schedule?post={first}&select=all"', plain.html)
             self.assertIn(">Select all</a>", plain.html)
             self.assertIn(">Clear selection</a>", plain.html)
-            self.assertNotIn("<script", plain.html)
+            self.assertNotIn("<script", plain.html.replace(server.UPDATES_SCRIPT, ""))
             marked = Recorder()
             server.Handler.handle_schedule(marked, {"post": [str(first)], "select": ["all"]})
             self.assertIn(f'<input type="checkbox" name="post_id" value="{first}" checked>', marked.html)
@@ -2367,7 +2592,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(f'href="/schedule?post={second}&select=all"', marked.html)
             self.assertIn(f'href="/schedule?post={first}"', marked.html)
             self.assertIn('class="pill on"', marked.html)
-            self.assertNotIn("<script", marked.html)
+            self.assertNotIn("<script", marked.html.replace(server.UPDATES_SCRIPT, ""))
             self.assertIn("Queue checked drafts", marked.html)
             self.assertIn("Delete checked drafts", marked.html)
             self.assertIn(f'form="delete-draft-{first}"', marked.html)
@@ -2394,7 +2619,8 @@ class QueueBatchTests(unittest.TestCase):
             self.assertNotIn("Delete checked drafts", running)
             self.assertNotIn('form="delete-draft-', running)
             self.assertIn("Queue stays off", running)
-            self.assertNotIn("<script", running)
+            self.assertIn('data-poll="progress"', running)
+            self.assertNotIn("<script", running.replace(server.UPDATES_SCRIPT, "").replace(server.PROGRESS_SCRIPT, ""))
             db = server.connect_db()
             try:
                 statuses = {
@@ -2438,14 +2664,14 @@ class QueueBatchTests(unittest.TestCase):
         self.assertIn(f'href="/schedule?post={last}&select=all&view=month"', month)
         self.assertIn(f'href="/schedule?post={second}&select=all">Week</a>', month)
         self.assertIn('name="view" value="month"', month)
-        self.assertNotIn("<script", month)
-        self.assertNotIn("<script", week)
+        self.assertNotIn("<script", month.replace(server.UPDATES_SCRIPT, ""))
+        self.assertNotIn("<script", week.replace(server.UPDATES_SCRIPT, ""))
         with isolated_app():
             fake = Recorder()
             server.Handler.handle_schedule(fake, {"view": ["month"], "post": ["4"]})
             self.assertEqual(fake.html.count('<div class="week">'), 4)
             self.assertIn('href="/schedule?post=4&view=month"', fake.html)
-            self.assertNotIn("<script", fake.html)
+            self.assertNotIn("<script", fake.html.replace(server.UPDATES_SCRIPT, ""))
             other = Recorder()
             server.Handler.handle_schedule(other, {"view": ["week"]})
             self.assertEqual(other.html.count('<div class="week">'), 1)
@@ -2490,7 +2716,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn('class="reel-frame"', html)
             self.assertIn("aspect-ratio: 9 / 16", html)
             self.assertNotIn('<video class="thumb"', html)
-            self.assertNotIn("<script", html)
+            self.assertNotIn("<script", html.replace(server.UPDATES_SCRIPT, ""))
             fake = Recorder()
             server.Handler.handle_planner_settings(
                 fake, {"action": ["delete"], "post_id": [str(gone), str(queued), "nope"]}
@@ -4533,10 +4759,13 @@ class AccountTests(unittest.TestCase):
                 server.write_setting(db, "slots", "09:00", 2)
                 server.write_setting(db, "slots", "11:00", 1)
                 server.write_setting(db, "voice_note", "south voice", 2)
+                server.write_setting(db, "caption_prompt", "south caption", 2)
                 self.assertEqual(server.read_setting(db, "slots", 1), "11:00")
                 self.assertEqual(server.read_setting(db, "slots", 2), "09:00")
                 self.assertEqual(server.read_setting(db, "voice_note", 2), "south voice")
                 self.assertNotEqual(server.read_setting(db, "voice_note", 1), "south voice")
+                self.assertEqual(server.read_setting(db, "caption_prompt", 2), "south caption")
+                self.assertNotEqual(server.read_setting(db, "caption_prompt", 1), "south caption")
                 server.state_set(db, "account_id", "1")
                 north_post = server.insert_post(db, "Only north", None, None, None, ["facebook"], "2099-01-01T00:00:00+00:00", account_id=1)
                 south_post = server.insert_post(db, "Only south", None, None, None, ["facebook"], "2099-01-02T00:00:00+00:00", account_id=2)
@@ -4975,65 +5204,112 @@ class LocalModelTests(unittest.TestCase):
             self.assertEqual(only_likes, 3)
             self.assertEqual(liked, ["skip2", "nice2", "down2"])
 
-    def test_voice_note_can_be_written_from_posts_that_did_well(self):
+    def test_caption_prompt_sets_what_prepare_writes_and_stays_on_one_page(self):
+        empty = server.caption_prompt("", ["loved"], "namaste yaar")
+        self.assertIn("Write a short Instagram Reel.", empty)
+        self.assertIn("#loved", empty)
+        self.assertIn("Words spoken in the reel: namaste yaar", empty)
+        self.assertIn('{"hook": "", "caption": "", "tags": ["tag"]}', empty)
+        custom = server.caption_prompt("  A flirty one-liner.\nNo hashtags in the caption.  ", ["loved"])
+        self.assertIn("A flirty one-liner. No hashtags in the caption.", custom)
+        self.assertIn("#loved", custom)
+        self.assertNotIn("Write a short Instagram Reel.", custom)
+        self.assertNotIn("Write in this voice", custom)
+        shown = server.render_schedule([], caption_prompt="<script>")
+        self.assertIn("Caption prompt", shown)
+        self.assertIn('name="caption_prompt"', shown)
+        self.assertIn("Save prompt", shown)
+        self.assertIn("Clear prompt", shown)
+        self.assertIn("&lt;script&gt;", shown)
+        self.assertNotIn(">Voice note<", shown)
+        self.assertNotIn("Write voice note", shown)
+        self.assertNotIn("<script>", shown)
+
         with isolated_app():
             db = server.connect_db()
             try:
                 save_sample_connection(db)
-                server.state_set(db, "voice_note", "keep me")
+                server.state_set(db, "voice_note", "keep the voice")
+                server.write_setting(db, "caption_prompt", "Page two stays playful.", 2)
             finally:
                 db.close()
-            empty = Recorder()
-            with patch("server.ollama_chat", side_effect=AssertionError("ollama")):
-                server.Handler.handle_planner_settings(empty, {"action": ["voice_from_posts"]})
-            self.assertEqual(empty.location, "/schedule")
             db = server.connect_db()
             try:
-                self.assertEqual(server.state_get(db, "voice_note"), "keep me")
-                self.assertIn("Publish a few posts first", server.state_get(db, "voice_notice"))
+                self.assertEqual(
+                    server.stored_caption_prompt(db, 1),
+                    "Write a short Instagram Reel. Write in this voice: keep the voice",
+                )
+            finally:
+                db.close()
+            legacy = FakeHandler()
+            server.Handler.handle_schedule(legacy, {})
+            self.assertIn("Write in this voice: keep the voice", legacy.html)
+            self.assertIn("old voice note", legacy.html)
+            self.assertIn("Caption prompt", legacy.html)
+            self.assertNotIn(">Voice note<", legacy.html)
+            self.assertNotIn("Page two stays playful.", legacy.html)
+            self.assertNotIn("<script>", legacy.html)
+
+            saved = Recorder()
+            server.Handler.handle_planner_settings(saved, {
+                "action": ["caption_prompt"],
+                "caption_prompt": ["  Sound like a friend. <b>  " + ("x" * 900)],
+            })
+            self.assertEqual(saved.location, "/schedule")
+            db = server.connect_db()
+            try:
+                stored = server.read_setting(db, "caption_prompt", 1)
+                self.assertTrue(stored.startswith("Sound like a friend. <b>"))
+                self.assertEqual(len(stored), 800)
+                self.assertEqual(server.read_setting(db, "voice_note", 1), "")
+                self.assertEqual(server.read_setting(db, "caption_prompt", 2), "Page two stays playful.")
             finally:
                 db.close()
             page = FakeHandler()
             server.Handler.handle_schedule(page, {})
-            self.assertIn("Write voice note from posts that did well", page.html)
-            self.assertIn("Publish a few posts first", page.html)
+            self.assertIn("Sound like a friend. &lt;b&gt;", page.html)
+            self.assertNotIn("old voice note", page.html)
+            self.assertNotIn("Page two stays playful.", page.html)
             self.assertNotIn("<script>", page.html)
+
+            cleared = Recorder()
+            server.Handler.handle_planner_settings(cleared, {"action": ["caption_prompt"], "clear": ["1"]})
             db = server.connect_db()
             try:
+                self.assertEqual(server.read_setting(db, "caption_prompt", 1), "")
+                self.assertEqual(server.read_setting(db, "voice_note", 1), "")
+                self.assertEqual(server.read_setting(db, "caption_prompt", 2), "Page two stays playful.")
+                server.write_setting(db, "caption_prompt", "A flirty one-liner about the outfit.", 1)
+                future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
                 post_id = server.insert_post(
-                    db, "Sunny days ahead", None, None, None, ["instagram"], "2099-01-01T00:00:00+00:00",
-                    hook="Watch", account_id=1,
+                    db, "", "dddddddddddddddd.mp4", "video", None, ["instagram"], future, status="draft",
                 )
-                db.execute("UPDATE delivery SET likes = 4, status = 'published' WHERE post_id = ?", (post_id,))
-                db.execute("UPDATE post SET status = 'published' WHERE id = ?", (post_id,))
-                db.commit()
             finally:
                 db.close()
+            seen = []
 
-            def written(prompt, images):
-                self.assertIn("earned likes", prompt)
-                self.assertIn("Sunny days ahead", prompt)
-                self.assertFalse(images)
-                return {"voice": "Keep it short and warm."}
+            def asker(prompt, images):
+                seen.append(prompt)
+                if "checking an Instagram caption" in prompt:
+                    return {"matches": True}
+                return {"hook": "Hi", "caption": "There", "tags": []}
 
-            saved = Recorder()
-            with patch("server.ollama_chat", side_effect=written):
-                server.Handler.handle_planner_settings(saved, {"action": ["voice_from_posts"]})
+            frames = [(1000, b"\xff\xd8" + b"a" * 40)]
+            (server.MEDIA_DIR / "dddddddddddddddd.mp4").write_bytes(b"video")
             db = server.connect_db()
             try:
-                self.assertEqual(server.state_get(db, "voice_note"), "Keep it short and warm.")
-                self.assertEqual(server.state_get(db, "voice_notice"), "")
+                with patch("server.check_reel", return_value=""), patch(
+                    "server.trim_edge_silence", return_value=""
+                ), patch("server.grab_frames", return_value=frames), patch(
+                    "server.speech_excerpt", return_value=None
+                ):
+                    server.prepare_draft(db, post_id, asker=asker)
             finally:
                 db.close()
-            failed = Recorder()
-            with patch("server.ollama_chat", side_effect=RuntimeError("down")):
-                server.Handler.handle_planner_settings(failed, {"action": ["voice_from_posts"]})
-            db = server.connect_db()
-            try:
-                self.assertEqual(server.state_get(db, "voice_note"), "Keep it short and warm.")
-                self.assertIn("unchanged", server.state_get(db, "voice_notice"))
-            finally:
-                db.close()
+            caption_calls = [prompt for prompt in seen if '"tags"' in prompt]
+            self.assertTrue(caption_calls)
+            self.assertIn("A flirty one-liner about the outfit.", caption_calls[0])
+            self.assertNotIn("Write a short Instagram Reel.", caption_calls[0])
 
     def test_a_weekly_note_is_stored_and_shown(self):
         payload = {
@@ -5398,6 +5674,251 @@ class LocalModelTests(unittest.TestCase):
                     self.assertIn("notice=window", failed.location)
                 finally:
                     server.open_picker = original
+
+
+class UpdatesTests(unittest.TestCase):
+    """GET /updates and the page poll. Read-only; no Meta calls."""
+
+    def add_post(self, db, status="queued"):
+        now = server.now_iso()
+        cursor = db.execute(
+            "INSERT INTO post (caption, networks, publish_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("hi", "facebook", now, status, now, now),
+        )
+        db.commit()
+        return cursor.lastrowid
+
+    def test_version_is_stable_and_changes_after_a_row_changes(self):
+        db = memory_db()
+        first = server.updates_version(db)
+        self.assertIsInstance(first, str)
+        self.assertEqual(first, server.updates_version(db))
+        post_id = self.add_post(db)
+        second = server.updates_version(db)
+        self.assertNotEqual(first, second)
+        db.execute("INSERT INTO delivery (post_id, network, status, updated_at) VALUES (?, ?, ?, ?)", (post_id, "facebook", "queued", "2099-01-01T00:00:00+00:00"))
+        db.commit()
+        third = server.updates_version(db)
+        self.assertNotEqual(second, third)
+        db.execute("INSERT INTO metric_point (fetched_at, network) VALUES (?, ?)", ("2099-01-02T00:00:00+00:00", "facebook"))
+        db.commit()
+        self.assertNotEqual(third, server.updates_version(db))
+
+    def test_version_runs_only_selects(self):
+        db = memory_db()
+        self.add_post(db)
+        statements = []
+        db.set_trace_callback(statements.append)
+        server.updates_version(db)
+        db.set_trace_callback(None)
+        self.assertTrue(statements)
+        for sql in statements:
+            self.assertTrue(sql.lstrip().upper().startswith("SELECT"), sql)
+
+    def test_updates_endpoint_returns_json_version(self):
+        with isolated_app():
+            with server.db_session() as db:
+                self.add_post(db)
+            handler = FakeHandler("/updates")
+            sent = {}
+            handler.send_json = lambda status, payload: sent.update(status=status, payload=payload)
+            with patch.object(server, "graph", side_effect=AssertionError("no Meta calls")), patch.object(server, "graph_post", side_effect=AssertionError("no Meta calls")):
+                handler.handle_updates()
+            self.assertEqual(sent["status"], 200)
+            self.assertIn("version", sent["payload"])
+            self.assertIsInstance(sent["payload"]["version"], str)
+
+    def test_updates_without_a_database_does_not_create_one(self):
+        with isolated_app():
+            handler = FakeHandler("/updates")
+            sent = {}
+            handler.send_json = lambda status, payload: sent.update(status=status, payload=payload)
+            handler.handle_updates()
+            self.assertEqual(sent["status"], 200)
+            self.assertFalse(server.DB_PATH.exists())
+
+    def test_every_page_has_the_poll_script_once(self):
+        for title in ("Home", "Compose", "Schedule", "Not found"):
+            page = server.page_shell(title, "<p>x</p>")
+            self.assertEqual(page.count('fetch("/updates"'), 1, title)
+            self.assertEqual(page.count("</body>"), 1)
+            self.assertLess(page.index('fetch("/updates"'), page.index("</body>"))
+
+    def test_poll_interval_and_guards(self):
+        script = server.UPDATES_SCRIPT
+        self.assertTrue(30 <= server.UPDATES_POLL_SECONDS <= 60)
+        self.assertIn(str(server.UPDATES_POLL_SECONDS * 1000), script)
+        self.assertIn("document.hidden", script)
+        self.assertIn("document.activeElement", script)
+        self.assertIn("prepare-progress", script)
+        self.assertIn("dirty", script)
+        for tag in ("INPUT", "TEXTAREA", "SELECT"):
+            self.assertIn(tag, script)
+
+
+class ProgressTests(unittest.TestCase):
+    """The prepare and scheduled-reel banner. Read-only progress; no Meta calls."""
+
+    def test_the_progress_bar_moves_through_the_current_reel(self):
+        self.assertEqual(server.job_phases("fill", {}), [])
+        self.assertEqual(
+            server.job_phases("prepare", {"qc_face": False, "qc_quiet": False, "qc_caption": False}),
+            ["frames", "cover", "caption"],
+        )
+        self.assertEqual(
+            server.job_phases("recheck", {"qc_duplicate": False, "qc_face": True, "qc_quiet": False, "qc_caption": True}),
+            ["face", "match"],
+        )
+        self.assertEqual(server.face_sample_step(["clear", "odd", "odd", "clear"]), "One face, 1 odd stretch.")
+        self.assertEqual(server.face_sample_step(["odd", "odd"]), "1 odd stretch to check.")
+        self.assertEqual(server.face_sample_step(["bad", "bad"]), "Another face is in this reel.")
+        self.assertEqual(
+            server.progress_ratio({"stage": "fill", "done": 3, "total": 7, "phase": 2, "phases": 4}),
+            3 / 7,
+        )
+        face = {
+            "stage": "recheck",
+            "done": 1,
+            "total": 4,
+            "phases": 4,
+            "phase": 1,
+            "phase_name": "face",
+            "look": 3,
+            "looks": 8,
+        }
+        self.assertAlmostEqual(server.progress_ratio(face), (1 + (1 + 3 / 8) / 4) / 4)
+        quiet = dict(face, phase=2, phase_name="quiet", look=3, looks=8)
+        self.assertAlmostEqual(server.progress_ratio(quiet), (1 + 2 / 4) / 4)
+        html = server.prepare_banner({
+            "stage": "recheck",
+            "kind": "recheck",
+            "file": "clip.mp4",
+            "done": 1,
+            "total": 4,
+            "step": "Looking at frame 3 of 8.",
+            "log": ["Checking for a duplicate reel.", "Looking at frame 3 of 8."],
+            **{key: face[key] for key in ("phases", "phase", "phase_name", "look", "looks")},
+        })
+        self.assertIn("Checking scheduled reels 2 of 4", html)
+        self.assertIn("Looking at frame 3 of 8.", html)
+        self.assertIn("Checking for a duplicate reel.", html)
+        self.assertEqual(html.count("Looking at frame 3 of 8."), 1)
+        self.assertIn('style="width:34%"', html)
+        self.assertIn('aria-valuenow="34"', html)
+        self.assertIn('fetch("/planner/progress"', html)
+        self.assertIn(str(server.PROGRESS_POLL_SECONDS * 1000), html)
+
+    def test_note_progress_keeps_a_short_trail(self):
+        db = memory_db()
+        server.set_prepare_status(db, {
+            "stage": "recheck",
+            "file": "a.mp4",
+            "done": 0,
+            "total": 1,
+            "log": [],
+        })
+        for index in range(12):
+            server.note_progress(db, None, f"Step {index}")
+        status = server.load_prepare_status(db)
+        self.assertEqual(status["step"], "Step 11")
+        self.assertEqual(status["file"], "a.mp4")
+        self.assertEqual(status["log"], [f"Step {index}" for index in range(4, 12)])
+        server.note_progress(db, None, "Step 11")
+        self.assertEqual(server.load_prepare_status(db)["log"].count("Step 11"), 1)
+        server.set_prepare_status(db, {"stage": "done", "log": []})
+        server.note_progress(db, None, "Too late")
+        self.assertEqual(server.load_prepare_status(db)["stage"], "done")
+        self.assertNotIn("step", server.load_prepare_status(db))
+
+    def test_prepare_and_recheck_name_each_phase(self):
+        db = memory_db()
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        frames = [(1000, b"\xff\xd8" + b"a" * 40)]
+        steps = []
+
+        def remember(step, phase=None, phase_name="", look=None, looks=None, phases=None):
+            steps.append(phase_name)
+
+        def check(path, ask=None, progress=None):
+            if progress:
+                progress("Sampling frames.")
+                progress("Looking at frame 1 of 1.", look=1, looks=1)
+            return ""
+
+        def asker(prompt, _images):
+            if "checking an Instagram caption" in prompt:
+                return {"matches": True}
+            return {"hook": "Hi", "caption": "There", "tags": []}
+
+        with temp_media() as media:
+            (media / "eeeeeeeeeeeeeeee.mp4").write_bytes(b"video")
+            post_id = server.insert_post(
+                db, "", "eeeeeeeeeeeeeeee.mp4", "video", None, ["instagram"], future,
+                status="draft", hook="Hi",
+            )
+            with patch("server.check_reel", side_effect=check), patch(
+                "server.trim_edge_silence", return_value=""
+            ), patch("server.grab_frames", return_value=frames), patch("server.speech_excerpt", return_value=None):
+                server.prepare_draft(db, post_id, asker=asker, progress=remember)
+        self.assertEqual(steps, ["face", "face", "quiet", "quiet", "frames", "cover", "caption", "match", "match"])
+
+        steps.clear()
+        with temp_media() as media:
+            name = "ffffffffffffffff.mp4"
+            (media / name).write_bytes(b"video")
+            queued = server.insert_post(
+                db, "Keep", name, "video", None, ["instagram"], future,
+                status="queued", hook="Keep this hook", account_id=1, source_name="clip.mp4",
+            )
+            with patch("server.reel_frame_hash", return_value="1234567890abcdef"), patch(
+                "server.check_reel", side_effect=check
+            ), patch("server.trim_edge_silence", return_value=""), patch(
+                "server.grab_frames", return_value=frames
+            ):
+                outcome, note = server.recheck_queued_post(db, queued, asker=asker, progress=remember)
+        self.assertEqual(outcome, "checked")
+        self.assertEqual(note, "")
+        self.assertEqual(steps, [
+            "duplicate", "duplicate",
+            "face", "face",
+            "quiet", "quiet",
+            "match", "match",
+        ])
+
+    def test_planner_progress_is_read_only(self):
+        db = memory_db()
+        statements = []
+        db.set_trace_callback(statements.append)
+        self.assertEqual(server.planner_progress_payload(db), {"running": False})
+        server.set_prepare_status(db, {
+            "stage": "prepare",
+            "file": "clip.mp4",
+            "done": 0,
+            "total": 1,
+            "step": "Sampling frames.",
+            "log": ["Sampling frames."],
+        })
+        statements.clear()
+        payload = server.planner_progress_payload(db)
+        db.set_trace_callback(None)
+        self.assertTrue(payload["running"])
+        self.assertIn("Sampling frames.", payload["html"])
+        self.assertNotIn("<script>", payload["html"])
+        self.assertTrue(statements)
+        for sql in statements:
+            self.assertTrue(sql.lstrip().upper().startswith("SELECT"), sql)
+
+        with isolated_app():
+            handler = FakeHandler("/planner/progress")
+            sent = {}
+            handler.send_json = lambda status, payload: sent.update(status=status, payload=payload)
+            with patch.object(server, "graph", side_effect=AssertionError("no Meta calls")), patch.object(
+                server, "graph_post", side_effect=AssertionError("no Meta calls")
+            ):
+                handler.handle_planner_progress()
+            self.assertEqual(sent["status"], 200)
+            self.assertFalse(sent["payload"]["running"])
+            self.assertFalse(server.DB_PATH.exists())
 
 
 if __name__ == "__main__":
