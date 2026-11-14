@@ -4,26 +4,27 @@ This document describes the app as it behaves in `server.py`. It is the feature 
 
 ## 1. Product
 
-Personal Poster is a one-person social planner. It serves the Facebook Pages from one Meta login, and the Instagram professional account linked to each Page. The browser talks only to this computer. The screen shows one Page at a time. The queue publishes every Page that is still turned on.
+Personal Poster is a one-person social planner. It serves the Facebook Pages saved on this computer. More than one Facebook login can be connected, and each login keeps its own token. Each Page keeps the Instagram professional account linked to it. YouTube, LinkedIn, and X can be connected too. The browser talks only to this computer. The screen shows one Facebook Page at a time. Analytics and Planning for that Page also cover its linked Instagram, a matching YouTube channel, and a Threads chip. The queue publishes every Facebook Page that is still turned on. A video whose networks include YouTube is uploaded to the matching channel when its time arrives. LinkedIn, X, and Threads are not published.
 
 The product covers five jobs:
 
 1. Connect that Meta login, keep every chosen Page, and keep the token fresh.
-2. Compose a Facebook post, an Instagram post, or both, and put it on a queue.
-3. Publish the queue on a timer, including Facebook and Instagram video.
+2. Compose a Facebook post, an Instagram post, a YouTube video, or a combination, and put it on a queue.
+3. Publish the queue on a timer, including Facebook, Instagram, and YouTube video.
 4. Turn videos in a local folder into dated drafts, with optional music, covers, hooks, and captions.
 5. Show recent performance, comments, and a casual automatic reply.
 
 The clock is Asia/Kolkata. Stored timestamps are UTC. Datetime fields on the forms are India time with no timezone suffix.
 
-The shell is a compact planner: a dark top bar, an account menu, three pages, white cards, and a lime accent. The layout collapses at 860px. Analytics keeps its summary tiles in one column below that width. Post stat tiles use three columns below that width. Every page asks `/updates` every 45 seconds. The reply is a short version of posts, deliveries, metrics, and stored replies. The page reloads when that version changes, unless the tab is hidden, a field is focused, or the user has typed or changed a control. The check only reads.
+The shell is a compact planner: a dark top bar, an account menu, four pages, white cards, and a lime accent. The layout collapses at 860px. Analytics keeps its summary tiles in one column below that width. Post stat tiles use three columns below that width. Every page asks `/updates` every 45 seconds. The reply is a short version of posts, deliveries, metrics, stored post stats, and stored replies. The page reloads when that version changes, unless the tab is hidden, a field is focused, or the user has typed or changed a control. The check only reads.
 
 ## 2. Outside this app
 
 These are boundaries of the current product:
 
-- One Facebook login. Every Page that login manages can be saved, with the Instagram account linked to that Page. A second Facebook user, an Instagram account that is not linked to a Page, and one-click cross-posting are outside this app.
-- A Page can be hidden. Hiding it keeps its posts and settings and removes it from the menu until it is chosen again.
+- More than one Facebook login. Each login keeps its own token, expiry, and renewal. Every Page that login manages can be saved, with the Instagram account linked to that Page. An Instagram account that is not linked to a Page, and one-click cross-posting, are outside this app.
+- A Page can be turned off from Connections. Turning it off keeps its posts and settings and removes it from the menu until it is turned on again.
+- Publishing to LinkedIn, X, and Threads. A YouTube channel whose handle matches a Page's Instagram username shares that Page's Analytics and Planning screens. Refresh loads subscribers, lifetime views, the video count, pictures, and up to six recent videos. When the saved login includes YouTube Analytics, it also loads views for the last 30 days, average watch time, watch time, shares, and subscribers gained. It does not invent saves or a skip rate. A checked video is uploaded when its time arrives. The current login has to be connected again and allowed to upload before the first video can go out. Threads is a chip on those screens and says it is not connected. TikTok stays out. LinkedIn and X stay on Connections.
 - No local password. Anything that can open `https://localhost:8000` on this machine can use the app.
 - No separate comment inbox, no ads manager, no competitor tracking, and no PDF report.
 - No flirty, romantic, or pet-name replies. The model is told not to flirt, and those lines are replaced before send.
@@ -37,10 +38,10 @@ These are boundaries of the current product:
 | Piece | Behavior |
 | --- | --- |
 | Process | One Python 3 process. Standard library only. |
-| Bind | `127.0.0.1:8000` with TLS. |
+| Bind | `0.0.0.0:8000` with TLS. The browser opens `https://localhost:8000`. |
 | Certificate | `certs/cert.pem` and `certs/key.pem`. Missing files stop startup. |
 | Database | `data.sqlite`, WAL, busy timeout 5 seconds, file mode 600. |
-| Queue thread | Daemon thread `personal-poster-queue`. Each cycle publishes due posts, may renew the token, may refresh analytics, and may start replies. Then it waits 30 seconds, or wakes sooner after a queue or a retry. |
+| Queue thread | Daemon thread `personal-poster-queue`. Each cycle publishes due posts, may renew each saved login, may refresh analytics, and may start replies. Then it waits 30 seconds, or wakes sooner after a queue or a retry. |
 | Prepare thread | Daemon thread `personal-poster-prepare`. One prepare at a time. |
 | Reply thread | Daemon thread `personal-poster-thanks`. One pass at a time. It does not block the queue. |
 | Model | Ollama `POST http://127.0.0.1:11434/api/chat`, model `gemma4:12b`, JSON format, thinking off, timeout 90 seconds. |
@@ -60,6 +61,15 @@ Graph calls go to `https://graph.facebook.com/{META_GRAPH_VERSION}/`. Reel bytes
 | `META_REDIRECT_URI` | Yes | Must be the callback on this server |
 | `META_GRAPH_VERSION` | Yes | Graph and Facebook dialog version |
 | `META_PUBLIC_BASE_URL` | No | Public `https` origin for a local photo that Instagram must fetch |
+| `GOOGLE_CLIENT_ID` | No | YouTube login. Missing keys name themselves instead of opening Google |
+| `GOOGLE_CLIENT_SECRET` | No | YouTube code exchange and token renewal |
+| `GOOGLE_REDIRECT_URI` | No | Overrides `https://localhost:8000/auth/youtube/callback` |
+| `LINKEDIN_CLIENT_ID` | No | LinkedIn login. Missing keys name themselves instead of opening LinkedIn |
+| `LINKEDIN_CLIENT_SECRET` | No | LinkedIn code exchange and token renewal |
+| `LINKEDIN_REDIRECT_URI` | No | Overrides `https://localhost:8000/auth/linkedin/callback` |
+| `X_CLIENT_ID` | No | X login. Missing keys name themselves instead of opening X |
+| `X_CLIENT_SECRET` | No | X code exchange and token renewal |
+| `X_REDIRECT_URI` | No | Overrides `https://localhost:8000/auth/x/callback` |
 
 The login asks for these scopes, in this order:
 
@@ -102,10 +112,10 @@ Planner settings live in the `app_state` table:
 | `comment_likes` | `1` likes comments, `0` does not |
 | `comment_like_notice` | Last like-pass message |
 | `comment_scan` | Cursor for the older-post reply and like scan |
-| `token_checked_on` | IST date of the last renewal attempt |
-| `token_notice` | Last renewal failure |
+| `token_checked_on:<group>` | IST date of that Facebook login's last renewal attempt. The group is the Facebook user id, or `original` for rows saved before an id existed |
+| `token_notice:<group>` | Last renewal failure for that Facebook login |
 
-The planner keys and `comment_scan` are stored per Page. The first saved Page also keeps the original unscoped keys, so an older database still applies to that Page. A later Page does not read those unscoped keys. `token_checked_on` and `token_notice` stay global. `account_id` is the Page currently open. `legacy_account` records the first saved Page and is written once.
+The planner keys and `comment_scan` are stored per Page. The first saved Page also keeps the original unscoped keys, so an older database still applies to that Page. A later Page does not read those unscoped keys. Renewal is stored once per Facebook login, not per Page. `account_id` is the Page currently open. `legacy_account` records the first saved Page and is written once.
 
 ## 5. Pages and routes
 
@@ -115,29 +125,38 @@ Unknown paths return 404. Successful HTML is `no-store`.
 
 | Path | Page |
 | --- | --- |
-| `/` | Analytics, or the connect panel when no Page is saved |
+| `/` | Analytics, or a link to Connections when no Page is turned on. `?network=` is `all`, `instagram`, `facebook`, `youtube`, or `threads`. A missing value is All. |
 | `/compose` | Create post. `?id=` edits a draft or a queued post. `?day=YYYY-MM-DD` prefills that day at the first slot, or 18:00. `?slot=next` prefills the next open slot. `?media=` reuses a saved file. |
-| `/schedule` | Planning. `?post=` opens a post. `?select=all` checks every draft. `?view=month` shows four weeks. After Browse, `?use=reel` or `?use=music` with `?path=` fills that box and does not save it. |
+| `/schedule` | Planning. `?post=` opens a post. `?select=all` checks every draft. `?view=month` shows four weeks. `?network=` uses the same five values as Analytics. After Browse, `?use=reel` or `?use=music` with `?path=` fills that box and does not save it. |
+| `/connections` | A grid of Facebook, Instagram, YouTube, LinkedIn, and X. Saved accounts are chips with On, Off, and Open. |
 | `/media/{name}` | A stored upload. The name must be 16 hex characters, a dot, and an extension. |
 | `/thumbs/{name}` | A cached picture. The name must be 20 hex characters and end in `.jpg`, `.png`, or `.webp`. |
 | `/auth/meta/start` | Starts Facebook Login. |
 | `/auth/meta/callback` | Finishes Facebook Login. |
+| `/auth/youtube/start` | Starts the YouTube login, or names the missing Google keys. |
+| `/auth/youtube/callback` | Finishes the YouTube login. |
+| `/auth/linkedin/start` | Starts the LinkedIn login, or names the missing LinkedIn keys. |
+| `/auth/linkedin/callback` | Finishes the LinkedIn login. |
+| `/auth/x/start` | Starts the X login, or names the missing X keys. |
+| `/auth/x/callback` | Finishes the X login. |
 
 ### POST
 
 | Path | Action |
 | --- | --- |
-| `/auth/meta/choose` | Saves the ticked Pages after a multi-Page login. |
-| `/account` | Opens the Page chosen in the top-bar menu. |
+| `/auth/meta/choose` | Saves the ticked Pages after a multi-Page login, then opens Connections. |
+| `/auth/youtube/choose` | Saves the ticked YouTube channels, then opens Connections. |
+| `/connections` | Turns one saved Page on or off. Posts and the login stay. |
+| `/account` | Opens the Page chosen in the menu. |
 
-The account menu is a POST form. It lists each turned-on Page as the Page name and `@instagram` username, with an Open button. It is not a script. Create post and Planning send the browser to `/schedule` for the newly opened Page. Every other page sends it to `/`. The choice is the `account_id` setting and survives a refresh. If that Page is hidden or missing, the first turned-on Page is used. With one Page the menu is still shown. The menu is filled on a real request. Rendering a page by itself does not open the database.
+The account menu is a POST form. It lists each turned-on Page as the Page name and `@instagram` username. Choosing a Page submits that form and opens it. The menu has no Open button. The select uses an `onchange` attribute, not a script tag. Connections keeps its own Open button. When two Facebook logins are in the menu, the person's name is added at the end. Create post and Planning send the browser to `/schedule` for the newly opened Page. Connections sends it to `/connections`. Every other page sends it to `/`. The choice is the `account_id` setting and survives a refresh. If that Page is turned off or missing, the first turned-on Page is used. With one Page the menu is still shown. The menu is filled on a real request. Rendering a page by itself does not open the database. YouTube, LinkedIn, and X are not rows in that menu. `?network=` on Analytics and Planning filters the open Page. It does not change which Page is open.
 | `/compose` | Saves a draft or queues a post. |
 | `/posts/action` | `cancel`, `retry`, or `duplicate`. |
 | `/analytics/refresh` | Pulls analytics, then redirects home. |
 | `/analytics/thanks` | Saves the reply switch. |
 | `/analytics/tone` | Saves the reply-tone prompt for the open Page. |
 | `/analytics/likes` | Saves the like switch. |
-| `/planner/settings` | Slots, folders, music, one reel draft, prepare, the caption prompt, cover, queue, or delete. |
+| `/planner/settings` | Slots, folders, music, one reel draft, prepare, the caption prompt, cover, queue, delete, a trial mark, or a comment prompt. |
 | `/planner/browse` | Opens the computer's folder window for the reel folder or the music folder. A choice redirects back with the path filled in and does not save it. Cancel leaves the box as it was. |
 | `/compose/browse` | Opens the computer's file window for a photo or video. A choice returns to Create post with that file selected. |
 | `/hashtags` | Saves or deletes a hashtag set. |
@@ -148,19 +167,20 @@ Request bodies larger than 100 MB plus 2 MB are rejected. Uploaded files themsel
 
 `/auth/meta/start` sends the browser to the Facebook dialog. A random `state` is stored in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie named `meta_state` for 10 minutes. The callback rejects a missing or mismatched state, a missing code, and an error from Meta.
 
-The code is exchanged for a short-lived user token and then for a long-lived user token. Pages come from `me/accounts` with the Page token and `instagram_business_account{id,username}`, up to 100 Pages.
+The code is exchanged for a short-lived user token and then for a long-lived user token. The Facebook person's id and name are read from `me`. The id is stored and is not shown. The name is a label. Pages come from `me/accounts` with the Page token and `instagram_business_account{id,username}`, up to 100 Pages.
 
 - No Pages: the connect-failed page says the account needs a Page you manage.
-- One Page: it is saved and the browser returns to Analytics. Other saved Pages are left as they are.
-- Several Pages: the list is held in `pending_login` until the user ticks the Pages to keep. The page says "Choose the Pages to connect" and each row is a checkbox. A Page already turned on is pre-checked. If none of the listed Pages are already saved, every box starts checked. Each label includes the linked Instagram username when Meta sent one, or says there is no linked Instagram.
+- One Page: it is saved and the browser opens Connections. The new token is written on that Page only. If another login had saved that same Page, this save owns the row and turns it on. If this login already saved that Page, it stays on or off as it was.
+- Several Pages this login already saved: each token is refreshed, a Page that is off stays off, and the browser opens Connections. No checkbox list is shown.
+- Several Pages, when one of them is new or was saved before a Facebook id existed: the list is held in `pending_login` until the user ticks the Pages to keep. The page says "Choose the Pages to connect" and each Page is a chip. The chip still posts a checkbox named `page_id`. A checked chip reads On and an unticked chip reads Off. A Page already turned on for this Facebook login starts checked. If this login has no saved Pages yet, every box starts checked. A Page already saved for a different Facebook login is left out of the list and stays in the menu. A Page saved before a Facebook id existed is still offered to the login that manages it, and saving stores that person's id. Each chip includes `Instagram @username` when Meta sent one, or says "No linked Instagram". After Save, the browser opens Connections.
 
-Saving writes one `connection` row per ticked Page. The id follows the Page, so ticking a Page again updates that same row and turns it on. A listed Page left unticked is hidden (`active` 0) and stays in the database, so its posts are not orphaned. A Page that was not in this login's list is left alone. The pending login is deleted when the first ticked Page is saved. Zero boxes says "Choose at least one Page." An unknown Page says it was not in the list. Choosing after the pending login is gone says the list expired.
+Saving writes one `connection` row per ticked Page. The id follows the Page, so ticking a Page this login already owns updates that same row and turns it on. A listed Page left unticked is turned off (`active` 0) only when this login owns it, or when it was saved before a Facebook id existed, and it stays in the database, so its posts are not orphaned. A Page that was not in this login's list is left alone. The pending login is deleted when the first ticked Page is saved. Zero boxes says "Choose at least one Page." A Page that was not offered says it was not in the list. Choosing after the pending login is gone says the list expired.
 
-Reconnect is the same button and the same start URL. It refreshes tokens for the saved Pages that this login still returns.
+Add a Facebook login on Connections opens `/auth/meta/start`. The person logged into Facebook in the browser is the person who gets connected. The same person refreshes that person's token and Pages only. A different person is added beside the first, and that token is not copied onto the first person's Pages. The menu label is the Page name and the Instagram username. When two Facebook logins have a Page in the menu, the person's name is added at the end.
 
-A Page with no linked Instagram still appears. Instagram controls stay empty and disabled.
+Connections is a grid of five cards: Facebook, Instagram, YouTube, LinkedIn, and X. Facebook lists every saved Page under the person's name. A login saved before a name existed is headed "Facebook login". Each Page is a chip with the Page name and `Instagram @username`, or "No linked Instagram". On puts that Page in the menu. Off takes it out and leaves its posts and login on this computer. Open makes it the Page on screen and stays on Connections. The open Page is marked Open. Add a Facebook login is the blue button on that card. Instagram lists the professional account linked to each Page and says it comes with the Facebook Page. It has no login of its own. The Facebook id is stored and is not shown. YouTube, LinkedIn, and X are colored buttons that start that network's login. With no saved account, the card says "Not connected yet." A saved YouTube channel, LinkedIn account, or X account is a chip with On, Off, and Open. The top menu lists Facebook Pages only. A YouTube channel is not a menu row. The numeric id is stored and is not shown. One channel, or channels this Google login already saved, is saved immediately and a hidden channel stays hidden. Several channels, when one is new, open a chip list that posts `channel_id`. On keeps the channel available. Off hides it and leaves its posts on this computer. LinkedIn saves the person. X saves the account. A second login is added beside the first. Its token is not copied onto a Facebook Page. Opening LinkedIn, X, or a YouTube channel whose handle does not match a Page's Instagram username shows that analytics, planning, and publishing for it are not built yet. Opening a channel whose handle matches that username, ignoring case and a leading `@`, switches the open account to that Page and opens Analytics or Planning on YouTube. Connections does not switch away from the channel. While that channel is still the open row, the menu highlights the matching Page. Refresh, Prepare, Queue, replies, likes, and the publisher do not send that token to Meta. The clock still publishes Facebook and Instagram for Pages that are on. When the access token is inside 10 minutes of expiry, the background cycle renews that login from its refresh token, at most once an hour. A name-lookup failure, a timeout, or a dropped connection is tried again on the next pass instead of waiting for the hour. The notice puts a period after the error, then says when the saved login expires. A refusal from the login service still waits until the next hour. A failure is stored on that login and does not take a Facebook Page offline. Without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, or the LinkedIn or X pair, the button opens a page that names the missing key and the redirect to register. It does not redirect and it does not show a secret. The default redirects are `https://localhost:8000/auth/youtube/callback`, `https://localhost:8000/auth/linkedin/callback`, and `https://localhost:8000/auth/x/callback`. YouTube asks for the Google profile, `youtube.readonly`, `youtube.upload`, and `yt-analytics.readonly`. It does not ask for the full YouTube manage scope. A login saved before upload and watch time were requested has to be connected again before those work. LinkedIn asks for `openid profile email`. X asks for `tweet.read users.read offline.access`. LinkedIn and X are not published from here. Analytics keeps Refresh on a Facebook Page. With no Page turned on, Analytics and Create post link to Connections. A Page with no linked Instagram still appears. Instagram controls stay empty and disabled.
 
-When the user token expires inside 10 days, opening the app or the background cycle tries to renew it once per IST day. Renewal exchanges the user token from the first saved row, reloads Pages, and updates every saved Page that is still in that list. A refresh does not turn a hidden Page back on. A Page missing from the list keeps its existing token. If the first saved Page is missing, the notice is "Could not renew the Meta login: The saved Page was not in the renewed login." A failure is stored as a warning. The warning names the expiry in India time when the login is inside that 10-day window and has not failed renewal.
+When a login's user token expires inside 10 days, opening the app or the background cycle tries to renew that login once per IST day. Rows saved before a Facebook id existed are one original group. Each group uses its own token. Renewal updates only Pages in that group that the renewed login still returns. A missing Page keeps its token. A hidden Page stays hidden. If the Page that started the check is missing, the notice is "Could not renew the Meta login: The saved Page was not in the renewed login." The stored notice also names the expiry in India time. It is shown on that login's Pages only. If the older `token_checked_on` value is already today, that date is copied onto the original group so the upgrade does not renew twice that day.
 
 ## 7. Create post
 
@@ -226,13 +246,13 @@ The post error is the joined delivery errors, cut to 500 characters.
 | Delete | Hard-deletes `draft` rows only, plus their deliveries. Unused media and thumbs are removed. Media still used by another post is kept. |
 | Edit | Draft or queued only. |
 
-Published deliveries are left alone on a later retry. A delivery that is already `published` is skipped when the post is claimed again.
+Published deliveries are left alone on a later retry. A delivery that is already `published` is skipped when the post is claimed again. A YouTube delivery that already has a video id is marked published and is not uploaded again. Facebook, Instagram, and YouTube decide the post status. A Story still does not.
 
 ## 9. Queue and publish
 
 The worker claims due rows with `status = queued` and `publish_at` at or before the current UTC minute, oldest first. The claim is not limited to the Page on screen. The claim sets the post to `publishing` only if it is still `queued`. Publish then loads that post's Page. If the Page is missing or hidden, the post goes back to `queued` and is not marked failed. The clock does not follow the menu.
 
-A row left in `publishing` by a crash is put back to `queued` at the start of the next cycle, then claimed again. Instagram keeps a saved container id so a retry can finish the same container when Meta still has it.
+A row left in `publishing` by a crash is put back to `queued` at the start of the next cycle, then claimed again. Instagram keeps a saved container id. Retry publishes that container when it is finished or still processing, including a trial or a comment prompt. A real rejection or an expired container is uploaded again. A Story uses its own container, and that id is not stored on the Reel.
 
 ### Facebook
 
@@ -249,24 +269,34 @@ The published text is the hook, the caption, and any tags that are not already i
 
 | Media | Call |
 | --- | --- |
-| Video | A `REELS` container with resumable upload. When a cover offset is stored, `thumb_offset` is that many milliseconds. The file is uploaded, the container is polled until `FINISHED` or `PUBLISHED` (40 tries, 3 seconds apart), then `media_publish`. A container in `ERROR` or `EXPIRED` is created again. |
-| Photo | `image_url` must be a public `https` URL, either the pasted URL or `{META_PUBLIC_BASE_URL}/media/{file}`. Same container wait, then `media_publish`. |
+| Video | A `REELS` container with resumable upload. When a cover offset is stored, `thumb_offset` is that many milliseconds. A trial adds `trial_params` with `graduation_strategy` `MANUAL` or `SS_PERFORMANCE`. A comment prompt sets `is_comment_prompt_used` and sends the caption plus the stored question. The file is uploaded, the container is polled until `FINISHED` or `PUBLISHED` (40 tries, 3 seconds apart), then `media_publish`. Instagram can answer `ERROR` with "Request processing failed" while that same upload is still processing. That answer is polled again. A saved container that is `FINISHED`, `PUBLISHED`, or still processing is published, including a trial or a comment prompt. A new file is uploaded only when the container is `EXPIRED` or the error is a real rejection. A trial whose source file this Page already published on Instagram fails before the request. |
+| Photo | `image_url` must be a public `https` URL, either the pasted URL or `{META_PUBLIC_BASE_URL}/media/{file}`. Same container wait, then `media_publish`. A comment prompt sets `is_comment_prompt_used` on that container. A photo is never sent as a trial or as a Story. |
 
-Instagram's caption is the hook and the caption only. Tags that are not already written as hashtags in that text are posted as the first comment after `media_publish`. A post with no extra tags does not make that call. If the comment fails, the publish still counts as published and the error is printed. Facebook still sends the full text, including those tags.
+### YouTube
 
-One network failing still attempts the other. The failed delivery stores the scrubbed error. The Schedule side panel shows the network, the delivery status, the error, and any like and comment counts stored on that delivery.
+A YouTube delivery uploads the video file already stored for that post. It does not read the reel folder again. The upload starts when the queue reaches the post, as a public video in category People & Blogs. It is not held as a private video with a publish time. The title is the hook, or the first caption line, or "Video", cut at 100 characters. The description is the caption, cut at 5,000 characters. Tags on the post are split on commas and `#`, at most 15, each at most 30 characters. The file has to be a video, at least 32 bytes, and at most 100 MB. A missing file says "YouTube needs the video file." An empty or larger file says "That video is empty or larger than 100 MB." No matching channel says "YouTube is not connected yet." A login that cannot upload says "Reconnect YouTube and allow uploading videos." The returned video id is stored on that delivery. A later retry that already has the id does not upload the file again. YouTube's own frame is the thumbnail. This app does not send a separate thumbnail. A trial Reel can still go to YouTube as a normal video. YouTube does not create an Instagram Story. An Instagram Story still runs only after a successful Instagram Reel.
+
+Instagram's caption is the hook and the caption only. When the post asks for a comment, the question is added on its own line if it is not already in that text. An empty caption with the prompt on fails before the request. Tags that are not already written as hashtags in the hook and caption are posted as the first comment after `media_publish`. A post with no extra tags does not make that call. If the comment fails, the publish still counts as published and the error is printed. Facebook still sends the full text, including those tags, and a trial does not change the Facebook Reel.
+
+After that Reel is published, the same file is sent as an Instagram Story. The Story container is `media_type=STORIES` with resumable upload, the same wait, and `media_publish`. It sends no caption, no `trial_params`, and no comment prompt. The video has to be from 3 to 60 seconds and at most 100 MB. A missing file, an unreadable length, a shorter video, a longer video, or a larger file is stored as `skipped` and no Story request is made. The stored reasons are "The video file is missing.", "The video length could not be read, so no Story was posted.", "A story has to be at least 3 seconds.", "A story has to be 60 seconds or less.", and "A story has to be 100 MB or smaller." A trial Reel is skipped with "A trial Reel is not posted as a Story." A Story that already published is left as it is. Facebook is unchanged.
+
+One network failing still attempts the other. The failed delivery stores the scrubbed error. A failed Story stores its own error and leaves the Reel published. The Schedule side panel shows the network, the delivery status, the error, and any like and comment counts stored on that delivery. A Story row is labeled "Instagram story".
 
 ## 10. Planning
 
-Planning leads with the calendar. Under it are drafts, the all-posts list with a side panel, and the library.
+Planning leads with the calendar, and the week or month uses the full width of the board. Under the calendar, All posts is on the left. The open post starts on the right, and the drafts and six closed sections follow under that preview: Prepare drafts, Caption prompt, Posting slots, Hashtag sets, Reel folder, and Music. A section opens when its folder is being browsed, that folder has an error, or Prepare or a scheduled check is running. The caption section also opens when it has a notice. At 860px the board is one column: calendar, open post, drafts and tools, then all posts.
+
+The same network strip sits under the Planning title: All, Instagram, Facebook, YouTube, and Threads. All is the default when `network` is missing. All, Instagram, and Facebook keep the calendar and the side tools. Instagram keeps posts whose networks include Instagram. Facebook keeps posts whose networks include Facebook. YouTube keeps posts whose networks include YouTube. A post on more than one network stays on each of those chips. A Facebook draft and an Instagram draft stay two cards. When a turned-on channel matches this Page, YouTube shows the same Prepare, slots, reel folder, music, caption prompt, hashtag sets, and drafts. It does not say scheduling is unavailable. Day names on YouTube still do not open Create post. Prepare is the way a video is aimed at YouTube. Threads, and a YouTube chip with no matching channel, keep the calendar and say scheduling is not available yet. Those screens hide Prepare, slots, the reel folder, music, the caption prompt, hashtag sets, and drafts. Their day names do not open Create post. A planner save posted with `network` set to `threads`, or to `youtube` when no channel matches, changes nothing and does not wake the queue. A save on a matching YouTube chip does change that Page's slots, folder, and checks. Week, month, and post links keep an explicit `network`, including `all`. A missing `network` does not add one, so the usual calendar links stay the same. Dragging still moves one draft or queued card, keeps the clock time, and does not publish.
 
 ### Calendar
 
 The week starts on Monday in India time. Week is one row. Month is `?view=month`: four Monday weeks, 28 days, headed "This month" with the date range. The first day of each month row shows the month name.
 
-Today is marked. Earlier days are marked past. A weekday that appears in the better Instagram hours is marked good. Cancelled posts are hidden. A draft appears on the calendar only when its time is more than about one minute ahead. Each card shows the time, the song name when one was mixed, and the hook, caption, song, or media kind.
+Today is marked. Earlier days are marked past. A weekday that appears in the better Instagram hours is marked good. Cancelled posts are hidden. A draft appears on the calendar only when its time is more than about one minute ahead. Each card shows the time, the song name when one was mixed, the status, and the hook, caption, song, or media kind. Draft, queued, publishing, published, and failed cards are tinted. A failed card has Retry, which posts the same retry action as the side panel. The side panel keeps Retry too. A trial shows Trial, or Trial · shares if it does well. A comment prompt shows Asks for a comment.
 
 Clicking a day name opens Create post on that date. Clicking a card opens the side panel and keeps the week or month and the select-all state.
+
+A draft or a queued post can be dragged onto a day. The card keeps its India clock time and only the date changes. A published, failed, or publishing post has no drag handle. A drop onto a time that is not more than about one minute ahead is refused with "Pick a time that is still ahead." A drop onto a minute already used by another non-cancelled post on this Page is refused with "That minute is already used." The same minute on another Page is free. The post stays where it was, and Planning shows the notice. A move does not publish, does not wake the queue, and does not change the caption, the networks, or the status. Month view sends the month flag so the calendar stays on the month.
 
 ### Tag mix
 
@@ -274,26 +304,32 @@ Tags on non-cancelled posts inside the visible week, or the 28 month days, are c
 
 ### All posts
 
-The list shows every non-draft, non-cancelled post, including posts outside the calendar window. The side panel shows the open post, its time, tags, music label, delivery results, and actions. A draft that is ready also shows a Ready mark next to its status. A local video plays there in a 9:16 frame, the shape of an Instagram Reel. The frame is no wider than the panel and no wider than `68vh` times 9/16, so the height follows that ratio and stays on screen. The video uses `object-fit: contain`, so the whole picture stays visible, and the cover still is the poster. Calendar cards and draft cards keep a still image. With nothing selected the panel tells the user to pick a post or a day.
+The list shows every non-draft, non-cancelled post, including posts outside the calendar window. Each card shows the same Trial and Asks for a comment marks. The side panel shows the open post, its time, tags, music label, delivery results, and actions. A draft that is ready also shows a Ready mark next to its status. The side panel also shows those marks, the trial note, and the stored question. A local video plays there in a 9:16 frame, the shape of an Instagram Reel. The frame is no wider than the panel and no wider than `68vh` times 9/16, so the height follows that ratio and stays on screen. The video uses `object-fit: contain`, so the whole picture stays visible, and the cover still is the poster. Calendar cards and draft cards keep a still image. With nothing selected the panel tells the user to pick a post or a day.
 
 ### Draft strip
 
-Every current draft is listed, with its cover, hook or caption, song, and time when the time is in the future. A draft is marked Ready when it has a hook or a caption and its prepare note does not say the check failed, the video was left as it is, the caption may not match, the file is missing, or frames were not checked. "Cover frame updated." still counts as ready. An empty note with a caption is ready. Ready is a mark only. It does not change the status and it does not queue the draft. Select all is the GET link `/schedule?select=all`. While a prepare is in `fill` or `prepare`, the queue and delete controls are replaced by a note that the queue stays off until prepare finishes. Per-card Delete posts its own form so it does not submit the checkboxes.
+Every current draft is listed, with its cover, hook or caption, song, and time when the time is in the future. Each draft card, and the open post when that post is still a draft, has Facebook and Instagram checks. When a matching YouTube channel is turned on, YouTube is a third check. Save posts its own form and rewrites that draft. A queued, publishing, published, or failed post has no checks. Saving one of those says "Only a draft can change where it posts." Unticking Instagram clears a trial and a comment prompt on that draft. The stored question stays, and it is hidden until Instagram is checked again. Unticking Facebook drops the Facebook Reel. Unticking YouTube drops the YouTube upload. All of them can be unticked. Queue then keeps the draft. With no matching channel the notice is "Choose Facebook, Instagram, or both." With a channel it is "Choose Facebook, Instagram, or YouTube." Saving these checks does not wake the queue and does not move the time. Instagram is disabled when this Page has no linked Instagram. Threads is not a check. A draft is marked Ready when it has a hook or a caption and its prepare note does not say the check failed, the video was left as it is, the caption may not match, the file is missing, or frames were not checked. "Cover frame updated." still counts as ready. An empty note with a caption is ready. Ready is a mark only. It does not change the status and it does not queue the draft. A trial and a comment prompt are separate marks on the card, next to Ready, and the stored question is shown under the caption. Select all is the GET link `/schedule?select=all`. While a prepare is in `fill` or `prepare`, the queue, delete, trial, and comment-prompt controls are replaced by a note that the queue stays off until prepare finishes. Per-card Delete posts its own form so it does not submit the checkboxes.
 
 Queue checked drafts:
 
 - Only a `draft` can be queued.
 - The time must be more than about one minute ahead.
-- The networks must be Facebook, Instagram, or both.
+- The networks must include Facebook, Instagram, or YouTube. YouTube is kept only when a matching channel is turned on.
 - A new delivery row is inserted, or an unpublished delivery is set back to `queued`.
 - A successful queue wakes the worker.
 - The notice reports how many were queued and the first reasons any were skipped.
 
 Delete checked drafts uses the hard-delete rule above.
 
+Trial, keep it and Trial, share if it does well mark the checked drafts before they are queued. Not a trial clears that mark. Ask for a comment and Don't ask set or clear the comment prompt. Nothing checked says "Choose a draft first." Only a draft on this Page can be marked. The publisher is not woken.
+
+A trial is refused unless Instagram is one of the networks, the media is a video, and this Page has not already published that source file on Instagram. A blank source name cannot be detected, so it is allowed. The skip reasons are "Choose Instagram before marking a trial.", "A trial has to be a video.", and "A trial has to be a new video. This one was already posted." Ask for a comment is refused unless Instagram is one of the networks, with "A comment prompt goes to Instagram." An empty question is allowed. The caption already stored is then the prompt. Clearing a trial or a comment prompt does not require Instagram.
+
+The notice uses the same shape as the queue: how many drafts changed, the first skip reason when none changed, and the skip reasons joined on when some changed. A kept trial stays a trial until it is shared in the Instagram app. A shared trial can be shared by Instagram if it does well. Facebook still publishes a normal Reel. The hint under those buttons says an Instagram Reel also goes out as a Story when the video is 3 to 60 seconds and 100 MB or smaller, and that a trial Reel does not.
+
 ### Posting slots
 
-The slots field accepts clock times. Up to 8 unique `HH:MM` values are stored. Create post's "Next slot" looks ahead 8 days for the next saved time that is more than one minute away. If no slots are saved, that prefill uses 18:00.
+The slots field accepts clock times. Up to 8 unique `HH:MM` values are stored. Prepare places new drafts on those saved times. Create post's "Next slot" looks ahead 8 days for the next saved time that is more than one minute away. If no slots are saved, that prefill uses 18:00. When the analytics snapshot has better Instagram hours, the card shows the same line as the calendar: "Recent Instagram posts did better around …". That line is a recommendation. It does not change the saved times Prepare uses.
 
 ### Hashtag sets
 
@@ -310,7 +346,7 @@ The list under the form shows the newest 24 video files once the browser is clos
 Make draft:
 
 - Copies that one video into `media/`. When mixing is on for that Page, a song is mixed in first.
-- Creates a draft for both Facebook and Instagram.
+- Creates a draft for the Facebook and Instagram choices saved on Prepare for this Page. A missing choice is both, or Facebook alone when this Page has no Instagram. An empty choice is refused with "Choose Facebook, Instagram, or both." and no draft is created.
 - Leaves the caption empty.
 - Stores the source file name so the same file is not drafted again while a non-cancelled post still points at it.
 - Does not publish.
@@ -341,9 +377,11 @@ Prepare is a background job for the Page that was open when it was clicked. The 
 
 The same card has one checkbox for each quality check: Duplicate reel, One face, Quiet edges, and Caption match. Each is on until this Page saves it off. Clicking Prepare drafts or Check scheduled reels saves the four choices for the open Page, including when a prepare is already running. A missing value stays on. An unchecked box skips only that check. Duplicate reel also applies when Make draft copies one file. One face off skips the reel check. Quiet edges off skips the silence trim. Caption match off skips the caption check. Cover frames, spoken words, and the hook, caption, and tags are still written.
 
+The same form has Facebook and Instagram checks. When a matching YouTube channel is turned on, YouTube is a third check and the hint says the video uploads when its time arrives. Prepare and Check scheduled reels save them for this Page. New drafts, including Make draft, use that saved choice. A missing choice is Facebook and Instagram, or Facebook alone when this Page's row has no Instagram. YouTube is not added to a missing choice. A Page row that does not exist still defaults to both. The stored order is Facebook, then Instagram, then YouTube. Instagram is disabled when this Page has no linked Instagram. The YouTube box is absent when no channel matches, and a saved YouTube choice is ignored until a channel matches again. An empty choice does not start Prepare. With no channel the notice is "Choose Facebook, Instagram, or both." With a channel it is "Choose Facebook, Instagram, or YouTube." Check scheduled reels still runs after saving an empty choice. Threads stays on the strip and is not a choice. An Instagram Reel still goes out as a Story only when Instagram is one of the networks that actually publish, the Reel is not a trial, and the video is 3 to 60 seconds and 100 MB or smaller. A YouTube video is not sent as a Story.
+
 The job:
 
-1. Reads better Instagram hours from that Page's analytics snapshot. Those hours become the placement times. If none parse, that Page's slots are used. If those are empty, the times are 10:00 and 18:00 IST.
+1. Reads this Page's saved posting slots. Those clocks, in sorted order, are the placement times. If none are saved, better Instagram hours from that Page's analytics snapshot are used. If none parse, the times are 10:00 and 18:00 IST.
 2. Walks reel files that are not already the source of a non-cancelled post. Random mode shuffles that list first only when mixing is on. Otherwise, and for the other modes, the order stays newest-first.
 3. Places each draft on the next free minute. A minute is taken when any non-cancelled post already uses it. The search looks 120 days ahead. If it runs out, the rest of the batch stops with "No open time in the next few months."
 4. Makes each draft. Music is mixed only when that Page's mix switch is on and a folder is set.
@@ -380,11 +418,11 @@ Frames: up to five JPEGs, scaled to 480 pixels wide. Offsets are about 1 second,
 
 YuNet looks at the frames first. One clear face becomes the cover, and Gemma is not called. Two or more clear faces: Gemma sees only those frames and breaks the tie. No clear face: Gemma sees every frame, as before. A bad answer uses the first frame of the set it was shown. A frame that is not a readable JPEG is not treated as a clear face. The user can later pick another saved frame. That writes the cover and the note "Cover frame updated." Only a draft can change its cover. Picking a frame needs at least two saved frames before the buttons appear.
 
-The caption call can include the cover JPEG and a 12-second mono 16 kHz speech excerpt starting one second in, when the file has audio. Whisper small reads that excerpt on the CPU and the prompt can include "Words spoken in the reel". The excerpt is still attached for Gemma. Spoken text is left blank when the Whisper program is missing, the model file is missing or not the full small model, the excerpt is too short, or the program fails. The prompt also includes up to 16 hashtags that already appear on posts with a like count above zero. An empty caption prompt starts with "Write a short Instagram Reel." A saved caption prompt replaces that sentence. Whitespace is collapsed and the text is cut at 800 characters. The model still has to answer with JSON: a hook, a caption, and up to 8 tags. Liked tags are merged in after the model's tags. The hook is cut at 180 characters. Hook plus caption stay within 2200.
+The caption call can include the cover JPEG and a 12-second mono 16 kHz speech excerpt starting one second in, when the file has audio. Whisper small reads that excerpt on the CPU and the prompt can include "Words spoken in the reel". The excerpt is still attached for Gemma. Spoken text is left blank when the Whisper program is missing, the model file is missing or not the full small model, the excerpt is too short, or the program fails. The prompt also includes up to 16 hashtags that already appear on posts with a like count above zero. An empty caption prompt starts with "Write a short Instagram Reel." A saved caption prompt replaces that sentence. Whitespace is collapsed and the text is cut at 800 characters. The model still has to answer with JSON: a hook, a caption, up to 8 tags, and one short question people can answer in a comment. The question is not a hashtag. It is stored only when the draft does not already have one, and it is cut at 120 characters. Liked tags are merged in after the model's tags. The hook is cut at 180 characters. Hook plus caption stay within 2200.
 
 After a hook or caption is written, and when this Page's Caption match box is checked, the same frames are checked once more. An unchecked box skips that call. The note "The caption may not match this reel." is added only when the model says the words describe a place, object, or action that is not in the frames. A missing answer, or a failed call, does not add that note and does not clear the caption. The draft stays a draft. Check scheduled reels uses the same note and does not clear a caption that is already saved.
 
-Text the user has already typed is kept. A hook, caption, tag list, or cover that is already stored is not replaced by the model. If the draft is deleted or queued before the model returns, the result is discarded.
+Text the user has already typed is kept. A hook, caption, tag list, cover, or comment question that is already stored is not replaced by the model. A failed caption call does not clear a question that is already stored. If the draft is deleted or queued before the model returns, the result is discarded.
 
 A failure to grab frames, choose a cover, or write a caption stores a short note and leaves the draft. Instagram publish sends `thumb_offset` only when a cover offset is stored.
 
@@ -396,13 +434,23 @@ After the reel check, and when this Page's Quiet edges box is checked, quiet at 
 
 ## 11. Analytics
 
-Analytics is the home page for the open Page. With no connection it offers Connect Meta. A Page with no linked Instagram still shows its Facebook panel, and the Instagram panel says it is not connected.
+Analytics is the home page for the open Page. With no Page turned on it links to Connections. A Page with no linked Instagram still shows its Facebook panel, and the Instagram panel says it is not connected.
+
+Under the title, the strip offers All, Instagram, Facebook, YouTube, and Threads. All is the default. All keeps the Instagram tiles, then the Facebook tiles, and adds a YouTube subscribers tile when a turned-on channel's handle matches this Page's Instagram username. Before a Refresh has stored YouTube numbers, that tile names the channel and says YouTube numbers are not loaded yet. After a Refresh, it shows the stored subscriber count. It does not invent a count, it does not add the other networks together, and it does not put the channel's lifetime views on that strip. Threads is not a tile. The week lines stay on All. When only one of Instagram or Facebook has a stored history, the chart stays followers and views for that network. When both have a history, the chart is one followers line each: Instagram `#6228d7` and Facebook `#1877f2`. YouTube is not a line on that chart. The YouTube chip shows a subscriber line after two saves and does not plot lifetime views as a 30-day series. Instagram or Facebook shows only that network's tiles, trend, and posts. Better hours stay on All and Instagram. Reply tone, thank-you replies, comment likes, and waiting questions stay on All, Instagram, and Facebook. Threads hides Refresh, those switches, and the waiting list. YouTube hides those switches and the waiting list, and it shows Refresh when a matching channel is connected. Before numbers are stored, YouTube names the matching channel and says numbers are not loaded yet, with empty Subscribers and Views. After Refresh it shows subscribers, the lifetime channel view total, the video count, and up to six recent videos. Each video uses the picture YouTube returned, saved on this computer. The strongest of those videos is Best recent when it has likes, comments, or shares. The others stay under Recent videos. A video can show views, likes, comments, average watch time, watch time, shares, and subscribers gained as Follows. Saves and skip rate are not shown. When the 30-day report is present, a Views, 30 days tile sits beside the lifetime total and does not replace it. That tile is not added to the All strip. If the login cannot read YouTube Analytics, the numbers and pictures stay and the panel says "Reconnect YouTube to load watch time." If Google says the YouTube Analytics API is not turned on, the panel says "Turn on the YouTube Analytics API, then refresh." and does not show the project number. A missing count stays a dash. With no matching channel it says YouTube is not connected yet. Threads says Threads is not connected yet. Refresh updates this Page, its Instagram, and the matching YouTube channel. A YouTube failure stays on the YouTube block and does not discard the Facebook and Instagram numbers.
 
 The background cycle refreshes each turned-on Page whose snapshot is missing, older than 12 hours, or unreadable. History is stored per Page. The snapshot id is that Page's connection id. A snapshot whose every error is a transient network failure is retried after 2 minutes. Those markers are name resolution, temporary failure, timed out, network unreachable, connection refused, and connection reset. Any other error is kept until the 12-hour age or a manual Refresh.
 
-Manual Refresh always fetches the open Page, stores that Page's snapshot, and updates like and comment counts on its latest published deliveries. The page shows the fetch time and says Facebook view counts often lag by a day or two.
+Manual Refresh always fetches the open Page, stores that Page's snapshot, and updates like and comment counts on its latest published deliveries. When a matching YouTube channel is turned on, the same Refresh also asks YouTube for the channel statistics, the latest videos, their pictures, and a 30-day watch report. The report needs the YouTube Analytics permission. Without it, the subscribers, lifetime views, and pictures stay, and the panel asks for a reconnect. Refresh does not upload a video. The page shows the fetch time and says Facebook view counts often lag by a day or two. The YouTube chip says channel views are the lifetime total.
 
-The account window is the last 29 days. Each network panel is labeled "Last 30 days." Instagram is the first network panel, directly under the reply switches. The better-times panel stays with Instagram. Facebook is the last panel.
+The account tiles use the last 29 days. Under the Updated line, a Last 30 days strip shows the open Page's Instagram numbers and then its Facebook numbers. Waiting questions and complaints come next. A This week panel lists every connected Page. A Last 90 days chart follows when the open Page has at least two stored points. Reply tone, the reply and like switches, and the better-times panel come after the chart. Instagram posts follow. Facebook is the last panel. Each network panel is still labeled "Last 30 days." With no snapshot yet, waiting items stay above the empty message, and the reply switches sit under it.
+
+### This week
+
+One line per connected Page. The open Page is marked open. A Page with a linked Instagram account uses its Instagram points. Otherwise the line uses Facebook. The latest stored point is compared with a point saved between 10 days and 6 days earlier. Followers are the change in the follower count. Views are the change in the stored 30-day view total. Either number is omitted when it is missing. When neither change can be made, the line says "No week yet".
+
+### Last 90 days
+
+The chart is the open Page. Instagram is used when that block is present. Otherwise Facebook is used. Followers are the count at each save. Views are the 30-day total saved at the same time. Each line has its own scale. The legend shows the earliest stored value and the latest one. Fewer than two points for a line hides that line. Both lines hidden hides the chart. `metric_point` rows older than 90 days are deleted on the next analytics save.
 
 ### Account tiles
 
@@ -424,19 +472,23 @@ When followers is an integer under 100 and both the view total and the interacti
 
 ### Recent posts
 
-Each network asks for 6 recent posts.
+Each network asks for posts from the last 30 days, newest first, up to 40. The walk uses pages of 25 and stops at the first post older than 30 days. That older post is not included. A repeated cursor, or a page that adds nothing, ends the walk. The screen lists the newest 6. The full window is kept for ranking and is stored.
 
-Facebook fields fall back in steps: full post with reactions, comments, and shares; then picture fields; then id, message, time, and link. Likes on that card are the reaction summary count.
+Facebook fields fall back in steps: full post with reactions, comments, and shares; then picture fields; then id, message, time, and link. A successful empty list does not try the next field list. Likes on that card are the reaction summary count.
 
-Instagram asks for caption, type, time, likes, comments, permalink, and a thumbnail. Video and reels prefer the thumbnail URL. Other media prefer the media URL.
+Instagram asks for caption, type, product type, time, likes, comments, permalink, and a thumbnail. Video and reels are stored as reels and prefer the thumbnail URL. Other media prefer the media URL. A failed first field list tries a shorter list. An empty success does not.
 
 Pictures are downloaded into `thumbs/` and the HTML points at `/thumbs/`. Meta picture URLs are not put in the page.
 
+Each stored post is one `post_stat` row for that Page, network, and remote id. The row keeps the posted time, a caption clipped to 180 characters, the link, the tile numbers, watch time, skip rate, follows, and whether it is a reel. A later save keeps a number the new fetch did not return. A blank posted time, caption, link, or media kind does not wipe the stored one. Rows whose posted time is older than 90 days are deleted. A blank posted time is kept. Posts with no id are not stored. A refresh that fails to return the window does not delete the rows still inside 90 days. When the snapshot has no window, the page ranks from the stored rows for that Page.
+
 ### Per-post tiles
 
-The tile order is Views, Reach, Likes, Comments, Saves, Shares. Views, likes, and comments show an integer even when it is 0. Reach, saves, and shares are hidden when they are 0. A missing number is omitted. Views uses a highlighted tile. The row sits under the caption, full width: up to six tiles on a wide screen, three columns below 860px.
+The tile order is Views, Reach, Likes, Comments, Saves, Shares, then Avg watch, Watch time, Skip, and Follows when a Reel returned them. Views, likes, and comments show an integer even when it is 0. Reach, saves, and shares are hidden when they are 0. A missing number is omitted. Views uses a highlighted tile. The row sits under the caption, full width, and uses three columns below 860px.
 
 Numbers come from a separate insights call so a views failure does not wipe reach. The call tries the metric plain, then with `period=lifetime` and `metric_type=total_value`. Posts with no id are skipped.
+
+An Instagram Reel also asks for `ig_reels_avg_watch_time`, `ig_reels_video_view_total_time`, and `follows`, then for `reels_skip_rate`. A miss on those calls does not clear views. Follows is shown when it is an integer, including 0. Average watch and total watch time are milliseconds. Under 10 seconds the label is `N.Ns`. Under a minute it is `Ns`. After that it is `Nm SS`. A skip rate of 1 or below is a fraction and is shown as a percent, so 1 is 100%. A number above 1 and at most 100 is already a percent. A skip above 100 is omitted.
 
 | Network | Views | Reach | Saves and shares |
 | --- | --- | --- | --- |
@@ -445,24 +497,28 @@ Numbers come from a separate insights call so a views failure does not wipe reac
 
 ### Best recent post
 
-Score is likes + comments + saves + shares. Reach and views are not in the score. The highest score wins. A tie keeps the earlier post in the list, which is the newer one from Graph. A best score of 0 or below leaves every post under Recent posts.
+Score is likes + comments + saves + shares. Reach and views are not in the score. The highest score in the 30-day window wins. A tie keeps the newer post. A best score of 0 or below leaves every shown post under Recent posts.
 
-The winner is rendered once, under "Best recent", including its comments. The other posts stay in their original order under "Recent posts". When the winner is the only post, the Recent posts heading is omitted.
+The winner is rendered once, under "Best recent", including its comments. When that post is one of the newest six, it is removed from Recent posts and the others stay in their original order. When the winner is older than those six, the six stay and Best recent shows the older post. When the winner is the only shown post, the Recent posts heading is omitted. Comment threads are loaded for the newest six and for that winner when it sits outside the six.
 
 ### Hashtags
 
-Instagram only. Tags are read from captions. The chips are the tags on posts whose score equals the best score, when that score is above 0, up to 6. The heading is "Hashtags on stronger posts". A weaker post's caption can still show its own tags. The chip text is the raw tag. The small-label style capitalizes it visually.
+Instagram only. When this Page has posts it published in the last 30 days, with saved tags and stored stats, the heading is "Your hashtags". Each chip is the tag and the average score of the posts that used it, up to 6. The same post on both networks counts the Instagram stats. The hint says the number is the average of likes, comments, saves, and shares.
+
+When that list is empty, tags are read from captions in the 30-day window, or from the newest posts when no window is stored. The chips are the tags on posts whose score equals the best score, when that score is above 0, up to 6. The heading is "Hashtags on stronger posts". A weaker post's caption can still show its own tags. The chip text is the raw tag. The small-label style capitalizes it visually.
 
 ### Better times
 
-From the recent Instagram posts, likes plus comments are averaged by weekday and hour. Up to three hours are shown as chips, such as a Monday 18:00. The matching weekdays are highlighted. The panel is "Better recent Instagram times".
+When saved Instagram reels from the last 30 days exist, weekday and hour are ranked by views. A reel with no view count uses likes plus comments. Up to three hours are shown as chips, such as a Monday 18:00. The matching weekdays are highlighted. The panel stays "Better recent Instagram times". The hint says the hours come from views on reels saved over the last 30 days.
+
+When no saved reels exist, likes plus comments on the recent Instagram posts are averaged the same way. The hint says the hours come from likes and comments on the recent posts.
 
 One sentence is added when there is a week delta or a label:
 
 - Interactions up, down, or level with last week.
 - The first label is called a strong hour.
 
-The hint says the hours come from likes and comments on the recent posts.
+Beside those chips, up to three more chips show lifetime `online_followers` hours, strongest first, labeled `Online HH:00` with the clock Meta returns and no weekday. A map whose largest count is 0 is omitted. A failure on that call is not a panel error. The hint then adds that followers online is the clock hours Meta reports, without a weekday. The panel is shown when there is an hour label or an online hour.
 
 ### Audience
 
@@ -470,7 +526,7 @@ Shown only when Meta returns data. Facebook reads lifetime `page_fans_gender_age
 
 ### Comments on the post
 
-After a successful post list, each post with an id loads up to 20 comments. The account's own comments stay in this view. They are labeled "You". Other people show the Instagram username or the Facebook name. Up to 8 comments are shown under that post, newest first, on the top post and on every post under Recent posts. The thank-you stays under its own comment, so it moves with that comment. A post with no comment text stays a single row. The caption is not repeated above the thread.
+After a successful post list, the newest six posts with an id, and the best post when it is older than those six, each load up to 20 comments. The account's own comments stay in this view. They are labeled "You". Other people show the Instagram username or the Facebook name. Up to 8 comments are shown under that post, newest first, on Best recent and on every post under Recent posts. The thank-you stays under its own comment, so it moves with that comment. A post with no comment text stays a single row. The caption is not repeated above the thread.
 
 If the thread key is missing, the panel says "Refresh to show who wrote on these posts." If a comment read fails, the panel says comments could not be read for that network. There is no separate comments page and no network filter. `/?comments=instagram` still renders both networks.
 
@@ -544,13 +600,14 @@ That failure notice does not ask the user to reconnect. A post Meta can no longe
 
 | Table | Contents |
 | --- | --- |
-| `connection` | One row per Facebook Page. The id stays with that Page. `active` is 1 while the Page is in the menu. Page id is unique. Page name, Page token, Instagram id and username, the shared user token, expiry, and updated time. |
-| `pending_login` | One row, id 1, while the user is choosing Pages. |
-| `post` | Caption, hook, tags, media path and kind, public image URL, networks, publish time, status, error, audio label, source file name, prepare note, frame times, cover offset, frame hash, the Page id, created and updated times. |
-| `delivery` | Network, status, remote id, Instagram container id, error, likes, comments, views, updated time. Unique per post and network. |
+| `connection` | One row per Facebook Page. The id stays with that Page. `active` is 1 while the Page is in the menu. Page id is unique. Page name, Page token, Instagram id and username, that Page's user token and expiry, the Facebook person's id and name, and updated time. The id is not shown. |
+| `pending_login` | One row, id 1, while the user is choosing Pages. It also holds that Facebook person's id and name. |
+| `post` | Caption, hook, tags, media path and kind, public image URL, networks, publish time, status, error, audio label, source file name, prepare note, frame times, cover offset, frame hash, trial (`manual`, `performance`, or blank), the comment question, the ask-for-a-comment flag, the Page id, created and updated times. |
+| `delivery` | Network, status, remote id, Instagram container id, error, likes, comments, views, updated time. Unique per post and network. An Instagram Story is a separate `instagram_story` row. That row does not change the post status, and its error is not copied onto the post. |
 | `media_file` | Stored file name and the Page that first saved it. |
 | `metric_snapshot` | One row per Page. The id is the connection id. Analytics JSON and the fetch time. |
 | `metric_point` | Follower, view, interaction, and reach samples for a Page, pruned after 90 days. |
+| `post_stat` | One row per Page, network, and remote post. Posted time, a short caption, link, tile numbers, watch time, skip rate, follows, media kind, and fetch time. A later save keeps a number the new fetch missed. Posted times older than 90 days are pruned. |
 | `app_state` | The settings in section 4, including the per-Page copies. |
 | `hashtag_set` | Name, body, the Page id, created time. |
 | `comment_reply` | Comment id (unique), network, remote post id, message, created time. |
@@ -579,7 +636,7 @@ Thumbnail bytes written by the app must be JPEG, between 32 bytes and 2 MB.
 
 `python3 test_mvp.py` from this folder runs the suite. It uses an in-memory database and fake HTTP handlers. Tokens in the tests are placeholders. The suite covers compose rules, OAuth state matching, publish branching, the queue and crash recovery, planner placement, music and reel path checks, prepare text retention, the reel check's cut rules, analytics math and tiles, comment threads, the casual reply rules including the replacement line and the permission notice, and separate Pages that do not share a screen, a folder, a queue, or a reply pass.
 
-A passing run prints `OK`. The current file contains 160 test methods. The tests do not call the live Page, do not send a reply, do not open the folder window, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a duplicate reel, one face per reel, optional quality checks, a scheduled reel that keeps its caption and time, the prepare progress bar, a read-only updates check, spoken words in the caption prompt, the caption prompt for Prepare, the reply-tone prompt, Instagram hashtags as the first comment, a waiting reply running before the next prepare call, a mounted drive as an allowed folder, and the folder window filling the box.
+A passing run prints `OK`. The current file contains 190 test methods. The tests do not call the live Page, do not send a reply, do not open the folder window, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a duplicate reel, one face per reel, optional quality checks, a scheduled reel that keeps its caption and time, the prepare progress bar, a read-only updates check, spoken words in the caption prompt, the caption prompt for Prepare, the reply-tone prompt, Instagram hashtags as the first comment, a waiting reply running before the next prepare call, a mounted drive as an allowed folder, the folder window filling the box, Reel watch time and skip rate, the 30-day ranking, the 90-day chart, hashtags from posts this app published, a week line for every Page, trial Reels, the comment prompt, an Instagram Story with each eligible Reel, dragging a draft or queued post onto another day, a second Facebook login whose token stays on its own Pages, the Connections page, and YouTube, LinkedIn, and X logins that do not call Meta, a creator's Analytics and Planning across All, Instagram, Facebook, YouTube, and Threads, and Facebook, Instagram, and YouTube checks on Prepare and on each draft, a YouTube Refresh that stores subscribers, lifetime views, pictures, watch time, and recent videos, and a YouTube upload of the stored video when its time arrives, an Instagram processing blip that keeps the same upload, and a YouTube renewal that tries a name-lookup failure again.
 
 ## 16. Operational notes
 

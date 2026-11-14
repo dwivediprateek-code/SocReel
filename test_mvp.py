@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Queue and compose checks. These do not call Meta."""
 
+import contextlib
 import io
 import json
 import os
@@ -277,7 +278,7 @@ class QueueTests(unittest.TestCase):
             calls.append("facebook")
             return "fb"
 
-        def instagram(_post, _token, _ig_id, container_id=None, on_container=None):
+        def instagram(_post, _token, _ig_id, container_id=None, on_container=None, db=None):
             calls.append("instagram")
             return "ig-remote", container_id
 
@@ -300,7 +301,7 @@ class QueueTests(unittest.TestCase):
             calls.append("facebook")
             raise RuntimeError("facebook down")
 
-        def instagram(_post, _token, _ig_id, container_id=None, on_container=None):
+        def instagram(_post, _token, _ig_id, container_id=None, on_container=None, db=None):
             calls.append("instagram")
             return "ig-remote", container_id
 
@@ -994,6 +995,9 @@ class PageTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html)
         self.assertNotIn("<script>", html)
         self.assertIn("2099", html)
+        self.assertLess(html.index('class="plan-calendar"'), html.index('class="plan-rail"'))
+        self.assertLess(html.index('class="plan-posts"'), html.index('class="panel side-panel"'))
+        self.assertLess(html.index('class="panel side-panel"'), html.index("<h2>Drafts</h2>"))
 
     def test_music_folder_is_escaped(self):
         html = server.render_schedule([], music_dir="<script>")
@@ -1166,8 +1170,60 @@ class PublishShapeTests(unittest.TestCase):
             remote, container = server.publish_instagram(post, "page-token", "ig1", container_id="cont9")
         self.assertEqual((remote, container), ("pub1", "cont9"))
         self.assertEqual(uploaded, [])
-        self.assertEqual(gets, [("cont9", "status_code")])
+        self.assertEqual(gets, [("cont9", "status_code,status")])
         self.assertEqual(posts, [("ig1/media_publish", {"creation_id": "cont9"})])
+
+    def test_a_processing_blip_is_not_the_end_of_the_reel(self):
+        answers = [
+            {"status_code": "ERROR", "status": "Request processing failed"},
+            {"status_code": "IN_PROGRESS", "status": "In Progress"},
+            {"status_code": "FINISHED", "status": "Finished"},
+        ]
+
+        def fake_graph(_path, _params):
+            return answers.pop(0)
+
+        with patch("server.graph", side_effect=fake_graph), patch("server.time.sleep"):
+            server.wait_ig_ready("cont", "token")
+        self.assertEqual(answers, [])
+
+    def test_a_real_instagram_error_stops_the_reel(self):
+        def fake_graph(_path, _params):
+            return {"status_code": "ERROR", "status": "Invalid aspect ratio"}
+
+        with patch("server.graph", side_effect=fake_graph), patch("server.time.sleep") as slept:
+            with self.assertRaisesRegex(RuntimeError, "Invalid aspect ratio"):
+                server.wait_ig_ready("cont", "token")
+        slept.assert_not_called()
+
+    def test_a_finished_comment_prompt_container_is_published(self):
+        calls = []
+
+        def fake_graph(_path, _params):
+            return {"status_code": "FINISHED", "status": "Finished"}
+
+        def fake_post(path, _token, fields):
+            calls.append((path, dict(fields)))
+            return {"id": "pub1"}
+
+        post = {
+            "caption": "Hello",
+            "hook": "",
+            "tags": "",
+            "media_kind": "video",
+            "media_path": "clip.mp4",
+            "public_image_url": None,
+            "trial": "performance",
+            "ask_comment": 1,
+            "comment_ask": "What would you do?",
+        }
+        with patch("server.graph", fake_graph), patch("server.graph_post", fake_post), patch(
+            "server.upload_bytes"
+        ) as uploaded, patch("server.wait_ig_ready", return_value="FINISHED"):
+            remote, container = server.publish_instagram(post, "page-token", "ig1", container_id="ready")
+        self.assertEqual((remote, container), ("pub1", "ready"))
+        uploaded.assert_not_called()
+        self.assertEqual(calls, [("ig1/media_publish", {"creation_id": "ready"})])
 
 
 class TokenTests(unittest.TestCase):
@@ -1423,18 +1479,27 @@ class SettingsTests(unittest.TestCase):
             fake = Recorder()
             server.Handler.handle_home(fake)
             self.assertEqual(fake.status, 200)
-            self.assertIn("Connect Meta", fake.html)
+            self.assertIn('href="/connections"', fake.html)
+            self.assertNotIn("/auth/meta/start", fake.html)
             self.assertNotIn("<script>", fake.html)
 
 
 class WeekFillTests(unittest.TestCase):
-    def test_hours_come_from_instagram_when_those_exist(self):
+    def test_saved_slots_win_over_better_hours(self):
         self.assertEqual(
-            server.placement_hours(["Wed 18:00", "Mon 23:00", "Wed 18:00"], ["10:00"]),
+            server.placement_hours(["Wed 18:00", "Mon 23:00", "Wed 18:00"], ["08:00", "13:00"]),
+            ["08:00", "13:00"],
+        )
+        self.assertEqual(
+            server.placement_hours(["Wed 18:00", "Mon 23:00", "Wed 18:00"], []),
             ["18:00", "23:00"],
         )
         self.assertEqual(server.placement_hours([], ["18:00", "10:00"]), ["10:00", "18:00"])
         self.assertEqual(server.placement_hours([], []), ["10:00", "18:00"])
+        page = server.render_schedule([], slots=["08:00", "13:00"], good_labels=["Thu 18:00", "Fri 18:00"])
+        self.assertEqual(page.count("Recent Instagram posts did better around Thu 18:00, Fri 18:00"), 2)
+        self.assertIn("Prepare uses these saved times.", page)
+        self.assertIn('value="08:00, 13:00"', page)
         taken = {server.minute_key(datetime(2027, 1, 4, 10, 0, tzinfo=server.IST))}
         before = set(taken)
         found = server.next_open_times(["10:00"], taken, 1, now=datetime(2027, 1, 4, 9, 0, tzinfo=server.IST))
@@ -1471,8 +1536,8 @@ class WeekFillTests(unittest.TestCase):
             )
         self.assertEqual(reused_skipped, [])
         self.assertEqual(reused[0]["file"], "old.mp4")
-        self.assertIn("18:00", reused[0]["when"])
-        self.assertNotIn("10:00", reused[0]["when"])
+        self.assertIn("10:00", reused[0]["when"])
+        self.assertNotIn("18:00", reused[0]["when"])
 
     def test_fill_reads_past_the_newest_twenty_four(self):
         db = memory_db()
@@ -1858,12 +1923,21 @@ class PrepareTests(unittest.TestCase):
         with isolated_app():
             fake = Recorder()
             with patch("server.start_prepare", return_value=True) as mocked:
-                server.Handler.handle_planner_settings(fake, {"action": ["prepare"], "count": ["14"]})
+                server.Handler.handle_planner_settings(fake, {
+                    "action": ["prepare"],
+                    "count": ["14"],
+                    "prepare_facebook": ["1"],
+                    "prepare_instagram": ["1"],
+                })
             self.assertEqual(mocked.call_args.args[0], 14)
             self.assertEqual(fake.location, "/schedule")
             fake = Recorder()
             with patch("server.start_prepare", return_value=False):
-                server.Handler.handle_planner_settings(fake, {"action": ["prepare"]})
+                server.Handler.handle_planner_settings(fake, {
+                    "action": ["prepare"],
+                    "prepare_facebook": ["1"],
+                    "prepare_instagram": ["1"],
+                })
             db = server.connect_db()
             try:
                 self.assertEqual(server.state_get(db, "planner_notice"), "A prepare is already running.")
@@ -1895,6 +1969,8 @@ class PrepareTests(unittest.TestCase):
                     "action": ["prepare"],
                     "count": ["7"],
                     "qc_face": ["1"],
+                    "prepare_facebook": ["1"],
+                    "prepare_instagram": ["1"],
                 })
             self.assertEqual(fake.location, "/schedule")
             fake = Recorder()
@@ -2562,6 +2638,200 @@ class PrepareTests(unittest.TestCase):
             if server.PREPARE_LOCK.locked():
                 server.PREPARE_LOCK.release()
 
+    def test_prepare_networks_choose_where_a_reel_goes(self):
+        db = memory_db()
+        self.assertEqual(
+            server.stored_prepare_networks(db, 1, None),
+            ["facebook", "instagram"],
+        )
+        with tempfile.TemporaryDirectory(dir="/home/prateekdwivedi") as tmp, temp_media():
+            reels = Path(tmp) / "reels"
+            reels.mkdir()
+            (reels / "clip.mp4").write_bytes(b"copied-video")
+            server.state_set(db, "reel_inbox", str(reels))
+            server.write_setting(db, "prepare_networks", "instagram", 1)
+            with patch("server.reel_frame_hash", return_value=""):
+                post_id, error = server.make_reel_draft(db, "clip.mp4")
+            self.assertIsNone(error)
+            row = db.execute("SELECT networks FROM post WHERE id = ?", (post_id,)).fetchone()
+            self.assertEqual(row["networks"], "instagram")
+            server.write_setting(db, "prepare_networks", "", 1)
+            before = db.execute("SELECT COUNT(*) AS n FROM post").fetchone()["n"]
+            with patch("server.reel_frame_hash", return_value=""):
+                refused_id, refused = server.make_reel_draft(db, "clip.mp4")
+            self.assertIsNone(refused_id)
+            self.assertEqual(refused, "Choose Facebook, Instagram, or both.")
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM post").fetchone()["n"], before)
+
+        db.execute(
+            "DELETE FROM app_state WHERE key = 'prepare_networks' OR key LIKE 'acct:%:prepare_networks'"
+        )
+        db.commit()
+        plain = {"id": "plain-page", "name": "Plain", "access_token": "token-plain"}
+        plain_id = server.save_connection(db, plain, "user-plain", None)
+        self.assertIs(server.account_has_instagram(db, plain_id), False)
+        self.assertEqual(server.stored_prepare_networks(db, plain_id, False), ["facebook"])
+        server.write_setting(db, "prepare_networks", "instagram", plain_id)
+        self.assertEqual(server.stored_prepare_networks(db, plain_id, False), [])
+        bare = server.render_prepare_tools("", None, prepare_networks=None, has_instagram=False)
+        self.assertIn('name="prepare_facebook" value="1" checked>', bare)
+        self.assertIn('name="prepare_instagram" value="1" disabled>', bare)
+        self.assertNotIn("<script>", bare)
+
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        instagram_only = server.insert_post(
+            db, "Gram", None, "video", None, ["instagram"], future, status="draft", account_id=1,
+        )
+        empty = server.insert_post(
+            db, "None", None, "video", None, [], future, status="draft", account_id=1,
+        )
+        queued_ids, skipped = server.queue_drafts(db, [instagram_only, empty], account_id=1)
+        self.assertEqual(queued_ids, [instagram_only])
+        self.assertEqual(skipped[0]["error"], "Choose Facebook, Instagram, or both.")
+        deliveries = db.execute(
+            "SELECT network FROM delivery WHERE post_id = ? ORDER BY network",
+            (instagram_only,),
+        ).fetchall()
+        self.assertEqual([item["network"] for item in deliveries], ["instagram"])
+        self.assertEqual(
+            db.execute("SELECT status FROM post WHERE id = ?", (empty,)).fetchone()["status"],
+            "draft",
+        )
+        queued_only = server.insert_post(
+            db, "Queued reel", None, "video", None, ["facebook", "instagram"], future,
+            status="queued", account_id=1,
+        )
+        queued_rows = [row for row in server.list_posts(db) if row["id"] == queued_only]
+        queued_page = server.render_schedule(queued_rows, selected_id=queued_only)
+        self.assertNotIn('value="networks"', queued_page)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                page = {
+                    "id": "page-both",
+                    "name": "Both",
+                    "access_token": "token-both",
+                    "instagram_business_account": {"id": "ig-both", "username": "both"},
+                }
+                account_id = server.save_connection(db, page, "user-both", None)
+                draft_id = server.insert_post(
+                    db, "Draft reel", None, "video", None, ["facebook", "instagram"], future,
+                    status="draft", account_id=account_id,
+                )
+                db.execute(
+                    "UPDATE post SET trial = 'manual', ask_comment = 1, comment_ask = ? WHERE id = ?",
+                    ("What song?", draft_id),
+                )
+                queued_id = server.insert_post(
+                    db, "Stay queued", None, "video", None, ["facebook", "instagram"], future,
+                    status="queued", account_id=account_id,
+                )
+                db.commit()
+            finally:
+                db.close()
+
+            shown = FakeHandler(path=f"/schedule?post={draft_id}")
+            server.Handler.do_GET(shown)
+            self.assertIn('name="prepare_facebook" value="1" checked>', shown.html)
+            self.assertIn('name="prepare_instagram" value="1" checked>', shown.html)
+            self.assertIn('name="action" value="networks"', shown.html)
+            self.assertIn(f'form="networks-{draft_id}"', shown.html)
+            self.assertIn(f'id="networks-side-{draft_id}"', shown.html)
+
+            started = FakeHandler()
+            with patch("server.start_prepare", return_value=True) as prepared:
+                server.Handler.handle_planner_settings(started, {
+                    "action": ["prepare"],
+                    "count": ["7"],
+                    "prepare_facebook": ["1"],
+                })
+            self.assertTrue(prepared.called)
+            self.assertEqual(started.location, "/schedule")
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.read_setting(db, "prepare_networks", account_id), "facebook")
+            finally:
+                db.close()
+
+            blocked = FakeHandler()
+            with patch("server.start_prepare", side_effect=AssertionError("prepare")):
+                server.Handler.handle_planner_settings(blocked, {"action": ["prepare"], "count": ["7"]})
+            self.assertEqual(blocked.location, "/schedule")
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.read_setting(db, "prepare_networks", account_id), "")
+                self.assertEqual(
+                    server.read_setting(db, "planner_notice", account_id),
+                    "Choose Facebook, Instagram, or both.",
+                )
+            finally:
+                db.close()
+
+            checked = FakeHandler()
+            with patch("server.start_recheck", return_value=True) as rechecked:
+                server.Handler.handle_planner_settings(checked, {"action": ["recheck"]})
+            self.assertTrue(rechecked.called)
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.read_setting(db, "prepare_networks", account_id), "")
+            finally:
+                db.close()
+
+            saved = FakeHandler()
+            with patch.object(server.WAKE, "set") as woken:
+                server.Handler.handle_planner_settings(saved, {
+                    "action": ["networks"],
+                    "post_id": [str(draft_id)],
+                    "facebook": ["1"],
+                    "view": ["month"],
+                    "network": ["instagram"],
+                })
+                woken.assert_not_called()
+            self.assertEqual(
+                saved.location,
+                f"/schedule?post={draft_id}&view=month&network=instagram",
+            )
+            db = server.connect_db()
+            try:
+                changed = db.execute(
+                    "SELECT networks, trial, ask_comment, comment_ask, publish_at FROM post WHERE id = ?",
+                    (draft_id,),
+                ).fetchone()
+            finally:
+                db.close()
+            self.assertEqual(changed["networks"], "facebook")
+            self.assertEqual(changed["trial"], "")
+            self.assertEqual(changed["ask_comment"], 0)
+            self.assertEqual(changed["comment_ask"], "What song?")
+            self.assertEqual(changed["publish_at"], future)
+            held = FakeHandler()
+            with patch.object(server.WAKE, "set") as still:
+                server.Handler.handle_planner_settings(held, {
+                    "action": ["networks"],
+                    "post_id": [str(queued_id)],
+                    "instagram": ["1"],
+                })
+                still.assert_not_called()
+            db = server.connect_db()
+            try:
+                kept = db.execute(
+                    "SELECT networks, status FROM post WHERE id = ?",
+                    (queued_id,),
+                ).fetchone()
+                notice = server.read_setting(db, "planner_notice", account_id)
+            finally:
+                db.close()
+            self.assertEqual(kept["networks"], "facebook,instagram")
+            self.assertEqual(kept["status"], "queued")
+            self.assertEqual(notice, "Only a draft can change where it posts.")
+
+        quiet = server.render_schedule([], prepare_networks=[], has_instagram=True)
+        self.assertIn('name="prepare_facebook" value="1">', quiet)
+        self.assertIn('name="prepare_instagram" value="1">', quiet)
+        self.assertNotIn('name="prepare_facebook" value="1" checked>', quiet)
+        self.assertNotIn('name="prepare_instagram" value="1" checked>', quiet)
+
 
 class QueueBatchTests(unittest.TestCase):
     def test_select_all_checks_every_draft_without_queueing(self):
@@ -2583,7 +2853,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(f'href="/schedule?post={first}&select=all"', plain.html)
             self.assertIn(">Select all</a>", plain.html)
             self.assertIn(">Clear selection</a>", plain.html)
-            self.assertNotIn("<script", plain.html.replace(server.UPDATES_SCRIPT, ""))
+            self.assertNotIn("<script", plain.html.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
             marked = Recorder()
             server.Handler.handle_schedule(marked, {"post": [str(first)], "select": ["all"]})
             self.assertIn(f'<input type="checkbox" name="post_id" value="{first}" checked>', marked.html)
@@ -2592,7 +2862,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn(f'href="/schedule?post={second}&select=all"', marked.html)
             self.assertIn(f'href="/schedule?post={first}"', marked.html)
             self.assertIn('class="pill on"', marked.html)
-            self.assertNotIn("<script", marked.html.replace(server.UPDATES_SCRIPT, ""))
+            self.assertNotIn("<script", marked.html.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
             self.assertIn("Queue checked drafts", marked.html)
             self.assertIn("Delete checked drafts", marked.html)
             self.assertIn(f'form="delete-draft-{first}"', marked.html)
@@ -2620,7 +2890,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertNotIn('form="delete-draft-', running)
             self.assertIn("Queue stays off", running)
             self.assertIn('data-poll="progress"', running)
-            self.assertNotIn("<script", running.replace(server.UPDATES_SCRIPT, "").replace(server.PROGRESS_SCRIPT, ""))
+            self.assertNotIn("<script", running.replace(server.UPDATES_SCRIPT, "").replace(server.PROGRESS_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
             db = server.connect_db()
             try:
                 statuses = {
@@ -2648,8 +2918,8 @@ class QueueBatchTests(unittest.TestCase):
         self.assertIn(">This week</h2>", week)
         self.assertIn('class="pill on" href="/schedule?post=%s"' % second, week)
         self.assertIn(f'href="/schedule?post={second}&view=month"', week)
-        week_calendar = week.split('<div class="week-scroll">', 1)[1].split('<div class="planner">', 1)[0]
-        month_calendar = month.split('<div class="week-scroll">', 1)[1].split('<div class="planner">', 1)[0]
+        week_calendar = week.split('<div class="calendar-block">', 1)[1].split("<!-- /calendar -->", 1)[0]
+        month_calendar = month.split('<div class="calendar-block">', 1)[1].split("<!-- /calendar -->", 1)[0]
         self.assertNotIn("Second week post", week_calendar)
         self.assertNotIn(">monthtag ", week)
         self.assertEqual(month.count('<div class="week">'), 4)
@@ -2664,14 +2934,14 @@ class QueueBatchTests(unittest.TestCase):
         self.assertIn(f'href="/schedule?post={last}&select=all&view=month"', month)
         self.assertIn(f'href="/schedule?post={second}&select=all">Week</a>', month)
         self.assertIn('name="view" value="month"', month)
-        self.assertNotIn("<script", month.replace(server.UPDATES_SCRIPT, ""))
-        self.assertNotIn("<script", week.replace(server.UPDATES_SCRIPT, ""))
+        self.assertNotIn("<script", month.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
+        self.assertNotIn("<script", week.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
         with isolated_app():
             fake = Recorder()
             server.Handler.handle_schedule(fake, {"view": ["month"], "post": ["4"]})
             self.assertEqual(fake.html.count('<div class="week">'), 4)
             self.assertIn('href="/schedule?post=4&view=month"', fake.html)
-            self.assertNotIn("<script", fake.html.replace(server.UPDATES_SCRIPT, ""))
+            self.assertNotIn("<script", fake.html.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
             other = Recorder()
             server.Handler.handle_schedule(other, {"view": ["week"]})
             self.assertEqual(other.html.count('<div class="week">'), 1)
@@ -2716,7 +2986,7 @@ class QueueBatchTests(unittest.TestCase):
             self.assertIn('class="reel-frame"', html)
             self.assertIn("aspect-ratio: 9 / 16", html)
             self.assertNotIn('<video class="thumb"', html)
-            self.assertNotIn("<script", html.replace(server.UPDATES_SCRIPT, ""))
+            self.assertNotIn("<script", html.replace(server.UPDATES_SCRIPT, "").replace(server.DRAG_SCRIPT, ""))
             fake = Recorder()
             server.Handler.handle_planner_settings(
                 fake, {"action": ["delete"], "post_id": [str(gone), str(queued), "nope"]}
@@ -3023,7 +3293,8 @@ class FeatureCoverageTests(unittest.TestCase):
         self.assertIn("@aanyashetty97", fake.html)
         self.assertIn("valid until", fake.html)
         self.assertIn('action="/analytics/refresh"', fake.html)
-        self.assertIn('href="/auth/meta/start"', fake.html)
+        self.assertIn('href="/connections"', fake.html)
+        self.assertNotIn('href="/auth/meta/start"', fake.html)
         self.assertIn("at least 100 likes", fake.html)
         self.assertIn("Hello &lt;b&gt;", fake.html)
         self.assertIn("https://example.com/a?q=&lt;x&gt;", fake.html)
@@ -3473,7 +3744,8 @@ class FeatureCoverageTests(unittest.TestCase):
             closed = FakeHandler(path="/compose")
             server.Handler.do_GET(closed)
             self.assertEqual(closed.status, 200)
-            self.assertIn("Connect Meta", closed.html)
+            self.assertIn('href="/connections"', closed.html)
+            self.assertNotIn("/auth/meta/start", closed.html)
             self.assertNotIn("<script>", closed.html)
 
             db = server.connect_db()
@@ -3625,7 +3897,7 @@ class FeatureCoverageTests(unittest.TestCase):
             closed = FakeHandler()
             server.Handler.handle_compose_post(closed, {"caption": ["Hello"], "intent": ["schedule"]}, None)
             self.assertEqual(closed.status, 400)
-            self.assertIn("Connect Meta first.", closed.html)
+            self.assertIn("Add a Facebook login on Connections first.", closed.html)
 
             db = server.connect_db()
             try:
@@ -3770,6 +4042,8 @@ class FeatureCoverageTests(unittest.TestCase):
             self.assertNotIn("client_secret", failed.html)
 
             def fake_graph(path, _params):
+                if path == "me":
+                    return {"id": "fb-owner", "name": "Owner"}
                 self.assertEqual(path, "oauth/access_token")
                 return {"access_token": "user-token", "expires_in": 5_184_000}
 
@@ -3783,7 +4057,7 @@ class FeatureCoverageTests(unittest.TestCase):
             one = FakeHandler(cookie="meta_state=same")
             with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[sample_page()]):
                 server.Handler.handle_callback(one, {"state": ["same"], "code": ["abc"]})
-            self.assertEqual(one.location, "/")
+            self.assertEqual(one.location, "/connections")
             db = server.connect_db()
             try:
                 saved = db.execute("SELECT page_name, ig_username, user_token FROM connection WHERE id = 1").fetchone()
@@ -3802,6 +4076,8 @@ class FeatureCoverageTests(unittest.TestCase):
         ]
 
         def fake_graph(path, _params):
+            if path == "me":
+                return {"id": "fb-owner", "name": "Owner"}
             self.assertEqual(path, "oauth/access_token")
             return {"access_token": "user-token", "expires_in": 5_184_000}
 
@@ -3825,7 +4101,7 @@ class FeatureCoverageTests(unittest.TestCase):
 
             chosen = FakeHandler()
             server.Handler.handle_choose(chosen, "page2")
-            self.assertEqual(chosen.location, "/")
+            self.assertEqual(chosen.location, "/connections")
             db = server.connect_db()
             try:
                 row = db.execute(
@@ -3946,6 +4222,206 @@ class FeatureCoverageTests(unittest.TestCase):
             finally:
                 db.close()
         self.assertEqual(stored["facebook"]["followers"], 4)
+
+
+    def test_the_month_reel_chart_tags_and_week_lines(self):
+        self.assertEqual(server.watch_label(3200), "3.2s")
+        self.assertEqual(server.watch_label(90000), "1m 30s")
+        self.assertEqual(server.skip_label(0.25), "25%")
+        self.assertEqual(server.skip_label(40), "40%")
+        self.assertEqual(server.skip_label(0), "0%")
+        stats = server.render_post_stats({
+            "views": 10,
+            "likes": 1,
+            "comments": 0,
+            "avg_watch_ms": 3200,
+            "watch_ms": 90000,
+            "skip_rate": 0.25,
+            "follows": 4,
+        })
+        self.assertIn(">Avg watch</span><strong>3.2s</strong>", stats)
+        self.assertIn(">Watch time</span><strong>1m 30s</strong>", stats)
+        self.assertIn(">Skip</span><strong>25%</strong>", stats)
+        self.assertIn(">Follows</span><strong>4</strong>", stats)
+
+        best, rest = server.display_split({
+            "posts": [
+                {"id": "new", "caption": "New", "likes": 1, "comments": 0},
+                {"id": "quiet", "caption": "Quiet", "likes": 0, "comments": 0},
+            ],
+            "month": [
+                {"id": "new", "caption": "New", "likes": 1},
+                {"id": "old", "caption": "Older winner", "likes": 9, "comments": 3, "views": 200},
+                {"id": "quiet", "caption": "Quiet", "likes": 0},
+            ],
+        })
+        self.assertEqual(best["caption"], "Older winner")
+        self.assertEqual([item["caption"] for item in rest], ["New", "Quiet"])
+
+        calls = []
+
+        def paged(path, params):
+            calls.append(params.get("after"))
+            if params.get("after"):
+                return {"data": [{
+                    "id": "old",
+                    "caption": "Old",
+                    "timestamp": "2020-01-01T00:00:00+00:00",
+                    "like_count": 1,
+                    "comments_count": 0,
+                }]}, None
+            return {
+                "data": [{
+                    "id": "new",
+                    "caption": "New reel",
+                    "media_type": "VIDEO",
+                    "media_product_type": "REELS",
+                    "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                    "like_count": 2,
+                    "comments_count": 1,
+                    "permalink": "https://example.com/reel",
+                }],
+                "paging": {"cursors": {"after": "next"}},
+            }, None
+
+        with patch("server.graph_optional", side_effect=paged), patch("server.cache_picture", return_value=None):
+            posts, error = server.recent_instagram_posts("ig1", "page-token")
+        self.assertIsNone(error)
+        self.assertEqual([item["id"] for item in posts], ["new"])
+        self.assertEqual(posts[0]["media_kind"], "reel")
+        self.assertEqual(calls, [None, "next"])
+
+        reel = {"id": "reel1", "media_kind": "reel", "likes": 1, "comments": 0}
+
+        def reel_insights(path, params):
+            metric = params.get("metric")
+            if metric == "views":
+                return {"data": [{"name": "views", "values": [{"value": 80}]}]}, None
+            if metric == "ig_reels_avg_watch_time,ig_reels_video_view_total_time,follows":
+                return {"data": [
+                    {"name": "ig_reels_avg_watch_time", "values": [{"value": 4200}]},
+                    {"name": "ig_reels_video_view_total_time", "values": [{"value": 50000}]},
+                    {"name": "follows", "values": [{"value": 3}]},
+                ]}, None
+            if metric == "reels_skip_rate":
+                return {"data": [{"name": "reels_skip_rate", "total_value": {"value": 0.2}}]}, None
+            return None, "missing"
+
+        with patch("server.graph_optional", side_effect=reel_insights):
+            server.attach_post_results([reel], "instagram", "page-token")
+        self.assertEqual(reel["views"], 80)
+        self.assertEqual(reel["avg_watch_ms"], 4200)
+        self.assertEqual(reel["watch_ms"], 50000)
+        self.assertEqual(reel["follows"], 3)
+        self.assertEqual(reel["skip_rate"], 0.2)
+
+        hours = {
+            "data": [{
+                "values": [{"value": {"18": 30, "9": 5, "21": 12, "3": 0}}],
+            }]
+        }
+        with patch("server.graph_optional", return_value=(hours, None)):
+            self.assertEqual(server.read_online_hours("ig/insights", "page-token"), ["18:00", "21:00", "09:00"])
+
+        db = memory_db()
+        save_sample_connection(db)
+        first = dict(server.load_connection(db))
+        other_id = server.save_connection(
+            db,
+            {"id": "page2", "name": "Other Page", "access_token": "other-token"},
+            "user-token",
+            None,
+        )
+        posted = datetime.now(timezone.utc).replace(hour=12, minute=30, second=0, microsecond=0)
+        while posted.weekday() != 2 or posted > datetime.now(timezone.utc):
+            posted -= timedelta(days=1)
+        posted_at = posted.isoformat()
+        post_id = server.insert_post(
+            db, "Hello", None, "video", None, ["instagram"], posted_at,
+            tags="fit daily", account_id=first["id"],
+        )
+        server.mark_delivery(db, post_id, "instagram", "published", remote_id="reel1")
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (post_id,))
+        db.commit()
+        reel_row = {
+            "id": "reel1",
+            "caption": "Hello",
+            "at": posted_at,
+            "likes": 6,
+            "comments": 4,
+            "saves": 2,
+            "shares": 1,
+            "views": 80,
+            "media_kind": "reel",
+            "avg_watch_ms": 4200,
+            "skip_rate": 0.2,
+            "follows": 3,
+        }
+        server.store_analytics(db, {
+            "facebook": {"followers": 10, "views": 4, "posts": []},
+            "instagram": {"followers": 20, "views": 8, "month": [reel_row], "posts": []},
+        }, first["id"])
+        kept = server.store_analytics
+        server.store_analytics(db, {
+            "instagram": {"month": [{"id": "reel1", "caption": "Hello", "at": posted_at, "views": 90}]},
+        }, first["id"])
+        row = db.execute("SELECT views, avg_watch_ms, follows, skip_rate FROM post_stat WHERE remote_id = 'reel1'").fetchone()
+        self.assertEqual(row["views"], 90)
+        self.assertEqual(row["avg_watch_ms"], 4200)
+        self.assertEqual(row["follows"], 3)
+        self.assertAlmostEqual(row["skip_rate"], 0.2)
+        self.assertEqual(server.own_hashtag_ranks(db, first["id"])[:2], [("fit", 13), ("daily", 13)])
+        labels, weekdays = server.stored_reel_hours(db, first["id"])
+        self.assertTrue(labels)
+        self.assertIn(2, weekdays)
+        db.execute("DELETE FROM metric_point")
+        early = "2026-10-14T00:00:00+00:00"
+        late = "2026-10-21T00:00:00+00:00"
+        db.execute(
+            "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, 'instagram', ?, ?, ?)",
+            (early, 10, 5, first["id"]),
+        )
+        db.execute(
+            "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, 'instagram', ?, ?, ?)",
+            (late, 18, 9, first["id"]),
+        )
+        db.execute(
+            "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, 'facebook', ?, ?, ?)",
+            (early, 3, 1, other_id),
+        )
+        db.execute(
+            "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, 'facebook', ?, ?, ?)",
+            (late, 4, 1, other_id),
+        )
+        db.commit()
+        lines = {item["label"]: item["text"] for item in server.account_week_lines(db)}
+        self.assertEqual(lines["Aanya Shetty · @aanyashetty97"], "+8 followers · +4 views")
+        self.assertEqual(lines["Other Page"], "+1 followers · +0 views")
+        page = server.render_home(
+            first,
+            {"payload_json": json.dumps({"instagram": {"posts": [], "online_hours": ["18:00"]}, "facebook": {"posts": []}}), "fetched_at": late},
+            None,
+            history=[
+                {"fetched_at": early, "network": "instagram", "followers": 10, "views": 5},
+                {"fetched_at": late, "network": "instagram", "followers": 18, "views": 9},
+            ],
+            weeks=server.account_week_lines(db),
+            reel_hours=server.stored_reel_hours(db, first["id"]),
+            own_tags=server.own_hashtag_ranks(db, first["id"]),
+        )
+        self.assertIn("Last 90 days", page)
+        self.assertIn("Followers 10 to 18", page)
+        self.assertIn("Views 5 to 9", page)
+        self.assertIn("This week", page)
+        self.assertIn("Other Page", page)
+        self.assertIn("+1 followers", page)
+        self.assertIn("Your hashtags", page)
+        self.assertIn("#fit · 13", page)
+        self.assertIn("Online 18:00", page)
+        self.assertIn("views on reels saved over the last 30 days", page)
+        self.assertNotIn("Hashtags on stronger posts", page)
+        db.close()
+        self.assertIs(kept, server.store_analytics)
 
 
 class CommentThanksTests(unittest.TestCase):
@@ -4699,6 +5175,8 @@ class AccountTests(unittest.TestCase):
         }
 
         def fake_graph(path, _params):
+            if path == "me":
+                return {"id": "fb-owner", "name": "Owner"}
             self.assertEqual(path, "oauth/access_token")
             return {"access_token": "user-token", "expires_in": 5_000_000}
 
@@ -4715,7 +5193,7 @@ class AccountTests(unittest.TestCase):
 
             chosen = FakeHandler()
             server.Handler.handle_choose(chosen, ["page-north", "page-south"])
-            self.assertEqual(chosen.location, "/")
+            self.assertEqual(chosen.location, "/connections")
             db = server.connect_db()
             try:
                 rows = db.execute("SELECT id, page_id, active FROM connection ORDER BY id").fetchall()
@@ -4803,7 +5281,8 @@ class AccountTests(unittest.TestCase):
             try:
                 menu = server.page_shell("Create post", "<p>Hi</p>")
                 self.assertIn('action="/account"', menu)
-                self.assertIn(">Open</button>", menu)
+                self.assertIn('onchange="this.form.submit()"', menu)
+                self.assertNotIn(">Open</button>", menu)
                 self.assertIn('name="next" value="/schedule"', menu)
                 self.assertIn("North", menu)
                 self.assertIn("@north", menu)
@@ -5209,7 +5688,8 @@ class LocalModelTests(unittest.TestCase):
         self.assertIn("Write a short Instagram Reel.", empty)
         self.assertIn("#loved", empty)
         self.assertIn("Words spoken in the reel: namaste yaar", empty)
-        self.assertIn('{"hook": "", "caption": "", "tags": ["tag"]}', empty)
+        self.assertIn('{"hook": "", "caption": "", "tags": ["tag"], "ask": ""}', empty)
+        self.assertIn("ask is one short question", empty)
         custom = server.caption_prompt("  A flirty one-liner.\nNo hashtags in the caption.  ", ["loved"])
         self.assertIn("A flirty one-liner. No hashtags in the caption.", custom)
         self.assertIn("#loved", custom)
@@ -5738,7 +6218,7 @@ class UpdatesTests(unittest.TestCase):
             self.assertFalse(server.DB_PATH.exists())
 
     def test_every_page_has_the_poll_script_once(self):
-        for title in ("Home", "Compose", "Schedule", "Not found"):
+        for title in ("Home", "Compose", "Schedule", "Connections", "Not found"):
             page = server.page_shell(title, "<p>x</p>")
             self.assertEqual(page.count('fetch("/updates"'), 1, title)
             self.assertEqual(page.count("</body>"), 1)
@@ -5919,6 +6399,2318 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(sent["status"], 200)
             self.assertFalse(sent["payload"]["running"])
             self.assertFalse(server.DB_PATH.exists())
+
+
+class TrialReelTests(unittest.TestCase):
+    def test_trial_and_comment_prompt(self):
+        prompt = server.caption_prompt("Write it short.", ["loved"])
+        self.assertIn('{"hook": "", "caption": "", "tags": ["tag"], "ask": ""}', prompt)
+        self.assertIn("ask is one short question people can answer in a comment", prompt)
+        self.assertIn("It is not a hashtag.", prompt)
+
+        db = memory_db()
+        for key in ("qc_face", "qc_quiet", "qc_caption", "qc_duplicate"):
+            server.write_setting(db, key, "0", 1)
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        post_id = server.insert_post(
+            db, "", "dddddddddddddddd.mp4", "video", None, ["instagram"], future,
+            status="draft", source_name="clip.mp4", account_id=1,
+        )
+        frames = [(1000, b"\xff\xd8" + b"a" * 40)]
+        seen = []
+
+        def asker(text, _images):
+            seen.append(text)
+            if "Keep mine" in text:
+                return {"hook": "Other", "caption": "Other caption", "tags": ["nope"], "ask": "Replace me?"}
+            return {"hook": "Watch", "caption": "A sunny reel", "tags": ["sunny"], "ask": "  What #song?  "}
+
+        root = Path(tempfile.mkdtemp())
+        media = root / "media"
+        thumbs = root / "thumbs"
+        media.mkdir()
+        thumbs.mkdir()
+        original = (server.MEDIA_DIR, server.THUMB_DIR)
+        server.MEDIA_DIR = media
+        server.THUMB_DIR = thumbs
+        try:
+            (media / "dddddddddddddddd.mp4").write_bytes(b"video")
+            with patch("server.grab_frames", return_value=frames), patch("server.speech_excerpt", return_value=None):
+                note = server.prepare_draft(db, post_id, asker=asker)
+            self.assertFalse(note)
+            self.assertIn('"ask": ""', seen[0])
+            row = db.execute("SELECT hook, caption, comment_ask FROM post WHERE id = ?", (post_id,)).fetchone()
+            self.assertEqual(row["hook"], "Watch")
+            self.assertEqual(row["caption"], "A sunny reel")
+            self.assertEqual(row["comment_ask"], "What song?")
+            db.execute(
+                "UPDATE post SET comment_ask = ?, caption = ? WHERE id = ?",
+                ("Keep mine?", "Leave this", post_id),
+            )
+            db.commit()
+
+            def typed(_text, _images):
+                return {"hook": "Other", "caption": "Other caption", "tags": ["nope"], "ask": "Replace me?"}
+
+            with patch("server.grab_frames", return_value=frames), patch("server.speech_excerpt", return_value=None):
+                server.prepare_draft(db, post_id, asker=typed)
+            kept = db.execute("SELECT caption, comment_ask FROM post WHERE id = ?", (post_id,)).fetchone()
+            self.assertEqual(kept["caption"], "Leave this")
+            self.assertEqual(kept["comment_ask"], "Keep mine?")
+
+            def down(_text, _images):
+                raise RuntimeError("down")
+
+            with patch("server.grab_frames", return_value=frames), patch("server.speech_excerpt", return_value=None):
+                failed = server.prepare_draft(db, post_id, asker=down)
+            self.assertIn("usable", failed)
+            still = db.execute("SELECT comment_ask, caption FROM post WHERE id = ?", (post_id,)).fetchone()
+            self.assertEqual(still["comment_ask"], "Keep mine?")
+            self.assertEqual(still["caption"], "Leave this")
+            self.assertTrue(server.store_prepare_fields(db, post_id, "", "", "", None, "", "recheck note"))
+            rechecked = db.execute(
+                "SELECT comment_ask, prepare_note FROM post WHERE id = ?",
+                (post_id,),
+            ).fetchone()
+            self.assertEqual(rechecked["comment_ask"], "Keep mine?")
+            self.assertEqual(rechecked["prepare_note"], "recheck note")
+        finally:
+            server.MEDIA_DIR, server.THUMB_DIR = original
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+
+        monday = server.planner_monday()
+        queued_at = (monday + timedelta(hours=12)).astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        now = datetime.now(server.IST)
+        week_end = server.planner_monday(now) + timedelta(days=7)
+        draft_moment = now + timedelta(hours=2)
+        if not now < draft_moment < week_end:
+            draft_moment = week_end - timedelta(minutes=20)
+        draft_at = draft_moment.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        manual = server.insert_post(
+            db, "Hello there", "eeeeeeeeeeeeeeee.mp4", "video", None, ["instagram", "facebook"], draft_at,
+            status="draft", hook="Watch", source_name="fresh.mp4", account_id=1,
+        )
+        shared = server.insert_post(
+            db, "Shared reel", "ffffffffffffffff.mp4", "video", None, ["instagram"], queued_at,
+            status="queued", source_name="shared.mp4", account_id=1,
+        )
+        db.execute(
+            "UPDATE post SET trial = 'manual', ask_comment = 1, comment_ask = ? WHERE id = ?",
+            ("What would you do?", manual),
+        )
+        db.execute("UPDATE post SET trial = 'performance' WHERE id = ?", (shared,))
+        db.commit()
+        page = server.render_schedule(server.list_posts(db), selected_id=manual)
+        self.assertIn('<span class="mini">Trial</span>', page)
+        self.assertIn('<span class="mini">Trial · shares if it does well</span>', page)
+        self.assertIn('<span class="mini">Asks for a comment</span>', page)
+        self.assertIn("What would you do?", page)
+        self.assertIn("Trial on Instagram, until you share it in the app.", page)
+        self.assertIn('value="trial_keep"', page)
+        self.assertIn(">Trial, keep it</button>", page)
+        self.assertIn('value="trial_share"', page)
+        self.assertIn(">Trial, share if it does well</button>", page)
+        self.assertIn('value="trial_clear"', page)
+        self.assertIn(">Not a trial</button>", page)
+        self.assertIn('value="ask_on"', page)
+        self.assertIn(">Ask for a comment</button>", page)
+        self.assertIn('value="ask_off"', page)
+        self.assertIn(">Don't ask</button>", page)
+        self.assertIn("Queue checked drafts", page)
+        self.assertNotIn("<script>", page)
+        running = server.render_schedule(
+            server.list_posts(db),
+            prepare_status={"stage": "prepare", "file": "a.mp4", "done": 0, "total": 1, "created": [], "skipped": []},
+        )
+        self.assertNotIn('value="trial_keep"', running)
+        self.assertNotIn('value="ask_on"', running)
+        self.assertNotIn(">Trial, keep it</button>", running)
+        self.assertNotIn(">Don't ask</button>", running)
+        self.assertIn("Queue stays off", running)
+
+        photo = server.insert_post(
+            db, "Pic", None, "image", "https://cdn.example/a.jpg", ["instagram"], future, status="draft", account_id=1,
+        )
+        facebook_only = server.insert_post(
+            db, "Page", "aaaaaaaaaaaaaaaa.mp4", "video", None, ["facebook"], future, status="draft", account_id=1,
+        )
+        posted = server.insert_post(
+            db, "Old", "bbbbbbbbbbbbbbbb.mp4", "video", None, ["instagram"], server.now_iso(),
+            status="queued", source_name="used.mp4", account_id=1,
+        )
+        server.mark_delivery(db, posted, "instagram", "published", remote_id="remote-used")
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (posted,))
+        db.commit()
+        repeat = server.insert_post(
+            db, "Again", "cccccccccccccccc.mp4", "video", None, ["instagram"], future,
+            status="draft", source_name="used.mp4", account_id=1,
+        )
+        other_page = server.insert_post(
+            db, "Other page", "9999999999999999.mp4", "video", None, ["instagram"], server.now_iso(),
+            status="queued", source_name="fresh.mp4", account_id=2,
+        )
+        server.mark_delivery(db, other_page, "instagram", "published", remote_id="remote-other")
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (other_page,))
+        blank = server.insert_post(
+            db, "Blank", "1212121212121212.mp4", "video", None, ["instagram"], server.now_iso(),
+            status="queued", source_name="", account_id=1,
+        )
+        server.mark_delivery(db, blank, "instagram", "published", remote_id="remote-blank")
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (blank,))
+        blank_draft = server.insert_post(
+            db, "Blank draft", "3434343434343434.mp4", "video", None, ["instagram"], future,
+            status="draft", source_name="", account_id=1,
+        )
+        db.commit()
+
+        marked, skipped = server.mark_drafts(db, [photo], "trial_keep", account_id=1)
+        self.assertEqual(marked, [])
+        self.assertEqual(skipped[0]["error"], "A trial has to be a video.")
+        marked, skipped = server.mark_drafts(db, [facebook_only], "trial_keep", account_id=1)
+        self.assertEqual(skipped[0]["error"], "Choose Instagram before marking a trial.")
+        marked, skipped = server.mark_drafts(db, [repeat], "trial_share", account_id=1)
+        self.assertEqual(skipped[0]["error"], "A trial has to be a new video. This one was already posted.")
+        marked, skipped = server.mark_drafts(db, [facebook_only], "ask_on", account_id=1)
+        self.assertEqual(skipped[0]["error"], "A comment prompt goes to Instagram.")
+        marked, skipped = server.mark_drafts(db, [shared], "trial_clear", account_id=1)
+        self.assertEqual(skipped[0]["error"], "Only a draft can be marked.")
+        self.assertEqual(db.execute("SELECT trial FROM post WHERE id = ?", (shared,)).fetchone()["trial"], "performance")
+        marked, skipped = server.mark_drafts(db, [manual], "trial_keep", account_id=2)
+        self.assertEqual(skipped[0]["error"], "Only a draft can be marked.")
+        marked, skipped = server.mark_drafts(db, [blank_draft, photo], "trial_keep", account_id=1)
+        self.assertEqual(marked, [blank_draft])
+        self.assertEqual(skipped[0]["error"], "A trial has to be a video.")
+        self.assertEqual(db.execute("SELECT trial FROM post WHERE id = ?", (blank_draft,)).fetchone()["trial"], "manual")
+        marked, skipped = server.mark_drafts(db, [manual], "trial_share", account_id=1)
+        self.assertEqual(marked, [manual])
+        self.assertEqual(db.execute("SELECT trial FROM post WHERE id = ?", (manual,)).fetchone()["trial"], "performance")
+        marked, skipped = server.mark_drafts(db, [manual], "trial_clear", account_id=1)
+        self.assertEqual(marked, [manual])
+        self.assertEqual(db.execute("SELECT trial FROM post WHERE id = ?", (manual,)).fetchone()["trial"], "")
+        marked, skipped = server.mark_drafts(db, [photo], "ask_on", account_id=1)
+        self.assertEqual(marked, [photo])
+        self.assertEqual(db.execute("SELECT ask_comment FROM post WHERE id = ?", (photo,)).fetchone()["ask_comment"], 1)
+        marked, skipped = server.mark_drafts(db, [photo], "ask_off", account_id=1)
+        self.assertEqual(db.execute("SELECT ask_comment FROM post WHERE id = ?", (photo,)).fetchone()["ask_comment"], 0)
+        self.assertEqual(server.mark_sentence(1, "trial_keep"), "Marked 1 draft as a trial. It stays a trial until you share it in the Instagram app.")
+        self.assertEqual(server.mark_sentence(2, "trial_share"), "Marked 2 drafts as a trial. Instagram can share them if they do well.")
+
+        calls = []
+        uploaded = []
+
+        def fake_post(path, _token, fields):
+            calls.append((path, dict(fields)))
+            if path.endswith("/comments"):
+                return {"id": "cmt"}
+            if path.endswith("/media_publish"):
+                return {"id": "pub1"}
+            return {"id": "cont-new", "uri": "https://rupload.example/ig"}
+
+        def fatal_container(*_args, **_kwargs):
+            return {"status_code": "ERROR", "status": "Invalid aspect ratio"}
+
+        trial_post = {
+            "id": manual,
+            "caption": "Hello",
+            "hook": "",
+            "tags": "sunny",
+            "media_kind": "video",
+            "media_path": "clip.mp4",
+            "public_image_url": None,
+            "trial": "manual",
+            "ask_comment": 1,
+            "comment_ask": "What would you do?",
+            "source_name": "fresh.mp4",
+            "account_id": 1,
+        }
+        with patch("server.graph", fatal_container), patch("server.graph_post", fake_post), patch(
+            "server.upload_bytes", lambda *_args: uploaded.append("upload")
+        ), patch("server.wait_ig_ready", return_value="FINISHED"):
+            remote, container = server.publish_instagram(trial_post, "page-token", "ig1", container_id="old", db=db)
+        self.assertEqual((remote, container), ("pub1", "cont-new"))
+        self.assertEqual(uploaded, ["upload"])
+        self.assertEqual(calls[0][1]["trial_params"], '{"graduation_strategy":"MANUAL"}')
+        self.assertEqual(calls[0][1]["is_comment_prompt_used"], "true")
+        self.assertEqual(calls[0][1]["caption"], "Hello\nWhat would you do?")
+        self.assertEqual(calls[2], ("pub1/comments", {"message": "#sunny"}))
+        self.assertNotIn("What would you do?", calls[2][1]["message"])
+
+        calls.clear()
+        uploaded.clear()
+        trial_post["trial"] = "performance"
+        trial_post["caption"] = "Hello\nWhat would you do?"
+        with patch("server.graph", fatal_container), patch("server.graph_post", fake_post), patch(
+            "server.upload_bytes", lambda *_args: uploaded.append("upload")
+        ), patch("server.wait_ig_ready", return_value="FINISHED"):
+            server.publish_instagram(trial_post, "page-token", "ig1", container_id="old", db=db)
+        self.assertEqual(calls[0][1]["trial_params"], '{"graduation_strategy":"SS_PERFORMANCE"}')
+        self.assertEqual(calls[0][1]["caption"], "Hello\nWhat would you do?")
+        self.assertEqual(calls[0][1]["caption"].lower().count("what would you do?"), 1)
+
+        calls.clear()
+        asking = {
+            "caption": "Hello",
+            "hook": "",
+            "tags": "",
+            "media_kind": "video",
+            "media_path": "clip.mp4",
+            "public_image_url": None,
+            "ask_comment": 1,
+            "comment_ask": "",
+        }
+        with patch("server.graph_post", fake_post), patch("server.upload_bytes", lambda *_args: None), patch(
+            "server.wait_ig_ready", return_value="FINISHED"
+        ):
+            server.publish_instagram(asking, "page-token", "ig1")
+        self.assertEqual(calls[0][1]["caption"], "Hello")
+        self.assertEqual(calls[0][1]["is_comment_prompt_used"], "true")
+        self.assertNotIn("trial_params", calls[0][1])
+
+        empty = {
+            "caption": "",
+            "hook": "",
+            "media_kind": "video",
+            "media_path": "clip.mp4",
+            "public_image_url": None,
+            "ask_comment": 1,
+            "comment_ask": "",
+        }
+        with patch("server.graph_post") as mocked:
+            with self.assertRaisesRegex(RuntimeError, "needs caption text"):
+                server.publish_instagram(empty, "page-token", "ig1")
+            mocked.assert_not_called()
+
+        photo_post = {
+            "caption": "Hello",
+            "hook": "",
+            "media_kind": "image",
+            "media_path": None,
+            "public_image_url": "https://cdn.example/a.jpg",
+            "trial": "manual",
+            "ask_comment": 1,
+            "comment_ask": "Really?",
+        }
+        with patch("server.graph_post") as mocked, patch("server.graph") as looked:
+            with self.assertRaisesRegex(RuntimeError, "has to be a video"):
+                server.publish_instagram(photo_post, "page-token", "ig1")
+            mocked.assert_not_called()
+            looked.assert_not_called()
+        photo_post["trial"] = ""
+        calls.clear()
+        with patch("server.graph", fatal_container), patch("server.graph_post", fake_post), patch(
+            "server.wait_ig_ready", return_value="FINISHED"
+        ):
+            server.publish_instagram(photo_post, "page-token", "ig1", container_id="old-photo")
+        self.assertEqual(calls[0][1]["image_url"], "https://cdn.example/a.jpg")
+        self.assertEqual(calls[0][1]["is_comment_prompt_used"], "true")
+        self.assertEqual(calls[0][1]["caption"], "Hello\nReally?")
+        self.assertNotIn("trial_params", calls[0][1])
+        self.assertNotEqual(calls[1][1].get("creation_id"), "old-photo")
+
+        repeat_post = {
+            "id": repeat,
+            "caption": "Again",
+            "hook": "",
+            "media_kind": "video",
+            "media_path": "clip.mp4",
+            "public_image_url": None,
+            "trial": "manual",
+            "source_name": "used.mp4",
+            "account_id": 1,
+        }
+        with patch("server.graph_post") as mocked, patch("server.graph") as looked:
+            with self.assertRaisesRegex(RuntimeError, "already posted"):
+                server.publish_instagram(repeat_post, "page-token", "ig1", db=db)
+            mocked.assert_not_called()
+            looked.assert_not_called()
+
+        facebook = []
+
+        def fake_facebook(path, _token, fields):
+            facebook.append(dict(fields))
+            if fields.get("upload_phase") == "start":
+                return {"video_id": "vid1", "upload_url": "https://rupload.example/vid1"}
+            return {"success": True}
+
+        trial_post["caption"] = "Hello"
+        trial_post["tags"] = ""
+        trial_post["hook"] = ""
+        with patch("server.graph_post", fake_facebook), patch("server.upload_bytes", lambda *_args: None), patch(
+            "server.wait_fb_reel_ready", return_value="ready"
+        ):
+            server.publish_facebook(trial_post, "page-token", "page1")
+        self.assertNotIn("trial_params", facebook[1])
+        self.assertNotIn("is_comment_prompt_used", facebook[1])
+        self.assertEqual(facebook[1]["description"], "Hello")
+
+        db.execute("UPDATE post SET trial = 'manual' WHERE id = ?", (manual,))
+        db.commit()
+        copied = server.duplicate_post(db, manual)
+        copy = db.execute("SELECT trial, comment_ask, ask_comment, status FROM post WHERE id = ?", (copied,)).fetchone()
+        self.assertEqual(copy["status"], "draft")
+        self.assertEqual(copy["trial"], "")
+        self.assertEqual(copy["comment_ask"], "What would you do?")
+        self.assertEqual(copy["ask_comment"], 1)
+        self.assertEqual(db.execute("SELECT trial FROM post WHERE id = ?", (manual,)).fetchone()["trial"], "manual")
+
+        with isolated_app():
+            app_db = server.connect_db()
+            try:
+                one = server.insert_post(
+                    app_db, "One", "aaaaaaaaaaaaaaaa.mp4", "video", None, ["instagram"], future,
+                    status="draft", source_name="one.mp4",
+                )
+                two = server.insert_post(
+                    app_db, "Two", None, "image", "https://cdn.example/b.jpg", ["instagram"], future, status="draft",
+                )
+            finally:
+                app_db.close()
+            fake = Recorder()
+            with patch.object(server.WAKE, "set") as woken:
+                server.Handler.handle_planner_settings(fake, {"action": ["trial_keep"], "post_id": [str(one), str(two)]})
+                woken.assert_not_called()
+            self.assertEqual(fake.location, "/schedule")
+            app_db = server.connect_db()
+            try:
+                notice = server.state_get(app_db, "planner_notice")
+                self.assertEqual(
+                    notice,
+                    "Marked 1 draft as a trial. It stays a trial until you share it in the Instagram app. A trial has to be a video.",
+                )
+                self.assertEqual(app_db.execute("SELECT status, trial FROM post WHERE id = ?", (one,)).fetchone()["status"], "draft")
+                self.assertEqual(app_db.execute("SELECT trial FROM post WHERE id = ?", (one,)).fetchone()["trial"], "manual")
+            finally:
+                app_db.close()
+            empty_choice = Recorder()
+            server.Handler.handle_planner_settings(empty_choice, {"action": ["ask_on"]})
+            app_db = server.connect_db()
+            try:
+                self.assertEqual(server.state_get(app_db, "planner_notice"), "Choose a draft first.")
+            finally:
+                app_db.close()
+
+
+class StoryTests(unittest.TestCase):
+    def test_instagram_story_goes_out_with_a_reel(self):
+        db = memory_db()
+        save_sample_connection(db)
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        media_name = "abcdabcdabcdabcd.mp4"
+        page = server.render_schedule(server.list_posts(db))
+        self.assertIn(
+            "An Instagram Reel also goes out as a Story when the video is 3 to 60 seconds and 100 MB or smaller. A trial Reel does not.",
+            page,
+        )
+
+        def add_video(**updates):
+            post_id = server.insert_post(
+                db, "Hello", media_name, "video", None, ["instagram"], future,
+                status="draft", hook="Watch", tags="sunny", account_id=1,
+            )
+            if updates:
+                columns = ", ".join(f"{key} = ?" for key in updates)
+                db.execute(
+                    f"UPDATE post SET {columns} WHERE id = ?",
+                    (*updates.values(), post_id),
+                )
+                db.commit()
+            return dict(db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone())
+
+        calls = []
+        uploaded = []
+
+        def fake_post(path, _token, fields):
+            calls.append((path, dict(fields)))
+            if fields.get("media_type") == "STORIES":
+                return {"id": "story-cont", "uri": "https://rupload.example/story"}
+            if path.endswith("/comments"):
+                return {"id": "cmt"}
+            if path.endswith("/media_publish"):
+                if fields.get("creation_id") == "story-cont":
+                    return {"id": "story-pub"}
+                return {"id": "pub1"}
+            return {"id": "cont1", "uri": "https://rupload.example/ig"}
+
+        def fake_upload(url, _token, _path):
+            uploaded.append(url)
+            return {"success": True}
+
+        def story_fields():
+            return [fields for _path, fields in calls if fields.get("media_type") == "STORIES"]
+
+        with temp_media() as media:
+            (media / media_name).write_bytes(b"video")
+            eligible = add_video(ask_comment=1, comment_ask="What song?")
+            with patch("server.graph_post", fake_post), patch("server.upload_bytes", fake_upload), patch(
+                "server.wait_ig_ready", return_value="FINISHED"
+            ), patch("server.media_seconds", return_value=15):
+                remote, container = server.publish_instagram(eligible, "page-token", "ig1", db=db)
+            self.assertEqual((remote, container), ("pub1", "cont1"))
+            self.assertEqual(uploaded, ["https://rupload.example/ig", "https://rupload.example/story"])
+            self.assertEqual(calls[0][1]["media_type"], "REELS")
+            self.assertEqual(calls[0][1]["is_comment_prompt_used"], "true")
+            self.assertEqual(calls[0][1]["caption"], "Watch\nHello\nWhat song?")
+            self.assertEqual(calls[2], ("pub1/comments", {"message": "#sunny"}))
+            self.assertEqual(story_fields(), [{"media_type": "STORIES", "upload_type": "resumable"}])
+            self.assertEqual(calls[-1], ("ig1/media_publish", {"creation_id": "story-cont"}))
+            story = db.execute(
+                "SELECT status, remote_id, error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                (eligible["id"],),
+            ).fetchone()
+            self.assertEqual(story["status"], "published")
+            self.assertEqual(story["remote_id"], "story-pub")
+            self.assertIsNone(story["error"])
+            calls.clear()
+            uploaded.clear()
+            with patch("server.graph_post", fake_post), patch("server.upload_bytes", fake_upload), patch(
+                "server.media_seconds", return_value=15
+            ):
+                server.publish_instagram_story(eligible, "page-token", "ig1", db)
+            self.assertEqual(calls, [])
+            self.assertEqual(uploaded, [])
+
+            calls.clear()
+            uploaded.clear()
+            trial = add_video(trial="manual")
+            with patch("server.graph_post", fake_post), patch("server.upload_bytes", fake_upload), patch(
+                "server.wait_ig_ready", return_value="FINISHED"
+            ), patch("server.media_seconds", return_value=15):
+                server.publish_instagram(trial, "page-token", "ig1", db=db)
+            self.assertEqual(uploaded, ["https://rupload.example/ig"])
+            self.assertEqual(story_fields(), [])
+            skipped = db.execute(
+                "SELECT status, error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                (trial["id"],),
+            ).fetchone()
+            self.assertEqual(skipped["status"], "skipped")
+            self.assertEqual(skipped["error"], "A trial Reel is not posted as a Story.")
+
+            def refuse_story(*_args, **_kwargs):
+                raise AssertionError("story request")
+
+            missing = add_video()
+            missing["media_path"] = "missing.mp4"
+            with patch("server.graph_post", refuse_story), patch("server.upload_bytes", refuse_story):
+                server.publish_instagram_story(missing, "page-token", "ig1", db)
+            self.assertEqual(
+                db.execute(
+                    "SELECT error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (missing["id"],),
+                ).fetchone()["error"],
+                "The video file is missing.",
+            )
+
+            limits = [
+                (61, 1000, "A story has to be 60 seconds or less."),
+                (2.5, 1000, "A story has to be at least 3 seconds."),
+                (10, server.STORY_MAX_BYTES + 1, "A story has to be 100 MB or smaller."),
+                (None, 1000, "The video length could not be read, so no Story was posted."),
+            ]
+            limited_ids = []
+            for seconds, size, reason in limits:
+                post = add_video()
+                limited_ids.append(post["id"])
+                with patch("server.graph_post", refuse_story), patch("server.upload_bytes", refuse_story), patch(
+                    "server.media_seconds", return_value=seconds
+                ), patch("server.story_file_size", return_value=size):
+                    server.publish_instagram_story(post, "page-token", "ig1", db)
+                row = db.execute(
+                    "SELECT status, error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (post["id"],),
+                ).fetchone()
+                self.assertEqual(row["status"], "skipped")
+                self.assertEqual(row["error"], reason)
+
+            for seconds, size in ((3, 1000), (60, server.STORY_MAX_BYTES), (10, server.STORY_MAX_BYTES)):
+                post = add_video()
+                with patch("server.media_seconds", return_value=seconds), patch("server.story_file_size", return_value=size):
+                    self.assertIsNone(server.story_skip_reason(post))
+
+            calls.clear()
+            uploaded.clear()
+            boundary = add_video()
+            with patch("server.graph_post", fake_post), patch("server.upload_bytes", fake_upload), patch(
+                "server.wait_ig_ready", return_value="FINISHED"
+            ), patch("server.media_seconds", return_value=60), patch(
+                "server.story_file_size", return_value=server.STORY_MAX_BYTES
+            ):
+                server.publish_instagram_story(boundary, "page-token", "ig1", db)
+            self.assertEqual(story_fields(), [{"media_type": "STORIES", "upload_type": "resumable"}])
+            self.assertEqual(uploaded, ["https://rupload.example/story"])
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (boundary["id"],),
+                ).fetchone()["status"],
+                "published",
+            )
+
+            offline = add_video()
+            with patch("server.graph_post", refuse_story), patch("server.media_seconds", return_value=15):
+                server.publish_instagram_story(offline, "page-token", "", db)
+            offline_row = db.execute(
+                "SELECT status, error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                (offline["id"],),
+            ).fetchone()
+            self.assertEqual(offline_row["status"], "failed")
+            self.assertEqual(offline_row["error"], "Instagram is not connected.")
+
+            photo_id = server.insert_post(
+                db, "Hello", None, "image", "https://cdn.example/a.jpg", ["instagram"], future, status="draft", account_id=1,
+            )
+            photo = dict(db.execute("SELECT * FROM post WHERE id = ?", (photo_id,)).fetchone())
+            calls.clear()
+            with patch("server.graph_post", fake_post), patch("server.wait_ig_ready", return_value="FINISHED"):
+                server.publish_instagram(photo, "page-token", "ig1", db=db)
+            self.assertEqual(story_fields(), [])
+            self.assertIsNone(
+                db.execute(
+                    "SELECT id FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (photo_id,),
+                ).fetchone()
+            )
+
+            facebook_calls = []
+
+            def fake_facebook(path, _token, fields):
+                facebook_calls.append((path, dict(fields)))
+                if fields.get("upload_phase") == "start":
+                    return {"video_id": "vid1", "upload_url": "https://rupload.example/vid1"}
+                return {"success": True}
+
+            with patch("server.graph_post", fake_facebook), patch("server.upload_bytes", return_value={"success": True}), patch(
+                "server.wait_fb_reel_ready", return_value="ready"
+            ):
+                self.assertEqual(server.publish_facebook(eligible, "page-token", "page1"), "vid1")
+            self.assertTrue(facebook_calls)
+            self.assertFalse(any(fields.get("media_type") == "STORIES" for _path, fields in facebook_calls))
+
+            broken_id = server.insert_post(
+                db, "Hello", media_name, "video", None, ["instagram"], future,
+                status="queued", hook="Watch", account_id=1,
+            )
+            errors = io.StringIO()
+
+            def broken_post(path, _token, fields):
+                if fields.get("media_type") == "STORIES":
+                    raise RuntimeError("story broke")
+                return fake_post(path, _token, fields)
+
+            with patch("server.graph_post", broken_post), patch("server.upload_bytes", fake_upload), patch(
+                "server.wait_ig_ready", return_value="FINISHED"
+            ), patch("server.media_seconds", return_value=15), contextlib.redirect_stderr(errors):
+                server.publish_claimed(db, broken_id)
+            self.assertIn("instagram:", errors.getvalue())
+            self.assertIn("story broke", errors.getvalue())
+            broken = db.execute("SELECT status, error FROM post WHERE id = ?", (broken_id,)).fetchone()
+            self.assertEqual(broken["status"], "published")
+            self.assertIsNone(broken["error"])
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM delivery WHERE post_id = ? AND network = 'instagram'",
+                    (broken_id,),
+                ).fetchone()["status"],
+                "published",
+            )
+            failed_story = db.execute(
+                "SELECT status, error FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                (broken_id,),
+            ).fetchone()
+            self.assertEqual(failed_story["status"], "failed")
+            self.assertEqual(failed_story["error"], "story broke")
+
+            retry_id = server.insert_post(
+                db, "Hello", media_name, "video", None, ["facebook", "instagram"], future,
+                status="queued", hook="Watch", account_id=1,
+            )
+            facebook_state = {"fail": True}
+
+            def flaky_facebook(*_args):
+                if facebook_state["fail"]:
+                    raise RuntimeError("facebook down")
+                return "fb1"
+
+            def flaky_story(path, _token, fields):
+                if fields.get("media_type") == "STORIES" and facebook_state["fail"]:
+                    raise RuntimeError("story broke")
+                return fake_post(path, _token, fields)
+
+            with patch("server.publish_facebook", flaky_facebook), patch("server.graph_post", flaky_story), patch(
+                "server.upload_bytes", fake_upload
+            ), patch("server.wait_ig_ready", return_value="FINISHED"), patch(
+                "server.media_seconds", return_value=15
+            ), contextlib.redirect_stderr(io.StringIO()):
+                server.publish_claimed(db, retry_id)
+            self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (retry_id,)).fetchone()["status"], "failed")
+            self.assertNotIn(
+                "story broke",
+                db.execute("SELECT error FROM post WHERE id = ?", (retry_id,)).fetchone()["error"],
+            )
+            self.assertTrue(server.retry_post(db, retry_id))
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (retry_id,),
+                ).fetchone()["status"],
+                "queued",
+            )
+            facebook_state["fail"] = False
+            calls.clear()
+            with patch("server.publish_facebook", flaky_facebook), patch("server.graph_post", flaky_story), patch(
+                "server.upload_bytes", fake_upload
+            ), patch("server.wait_ig_ready", return_value="FINISHED"), patch("server.media_seconds", return_value=15):
+                server.publish_claimed(db, retry_id)
+            self.assertEqual(story_fields(), [{"media_type": "STORIES", "upload_type": "resumable"}])
+            self.assertFalse(any(fields.get("media_type") == "REELS" for _path, fields in calls))
+            self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (retry_id,)).fetchone()["status"], "published")
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, remote_id FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                    (retry_id,),
+                ).fetchone()["status"],
+                "published",
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM delivery WHERE post_id = ? AND network = 'facebook'",
+                    (retry_id,),
+                ).fetchone()["status"],
+                "published",
+            )
+
+            db.execute("UPDATE post SET status = 'published' WHERE id IN (?, ?)", (eligible["id"], limited_ids[0]))
+            db.commit()
+            shown = server.render_schedule(server.list_posts(db), selected_id=eligible["id"])
+            self.assertIn("Instagram story published", shown)
+            self.assertIn("Instagram story skipped: A story has to be 60 seconds or less.", shown)
+            self.assertIn("Instagram story failed: story broke", shown)
+
+
+class DragRescheduleTests(unittest.TestCase):
+    def test_a_drag_moves_the_day_and_keeps_the_clock(self):
+        db = memory_db()
+        save_sample_connection(db)
+        when = "2027-06-02T13:00:00+00:00"
+        queued = server.insert_post(
+            db, "Keep me", None, "video", None, ["instagram"], when, status="queued", account_id=1,
+        )
+        draft = server.insert_post(
+            db, "Draft me", None, "video", None, ["instagram"], when, status="draft", account_id=1,
+        )
+        other = server.insert_post(
+            db, "Other page", None, "video", None, ["instagram"], "2027-06-04T13:00:00+00:00",
+            status="queued", account_id=2,
+        )
+        blocked = server.insert_post(
+            db, "Same minute", None, "video", None, ["instagram"], "2027-06-05T13:00:00+00:00",
+            status="queued", account_id=1,
+        )
+        published = server.insert_post(
+            db, "Already out", None, "video", None, ["instagram"], when, status="queued", account_id=1,
+        )
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (published,))
+        db.commit()
+
+        self.assertIsNone(server.move_post(db, queued, "2027-06-04", 1))
+        moved = db.execute("SELECT status, caption, publish_at FROM post WHERE id = ?", (queued,)).fetchone()
+        self.assertEqual(moved["status"], "queued")
+        self.assertEqual(moved["caption"], "Keep me")
+        self.assertEqual(moved["publish_at"], "2027-06-04T13:00:00+00:00")
+        self.assertEqual(server.format_ist(moved["publish_at"]), "04 Jun 2027, 18:30 IST")
+        self.assertEqual(
+            db.execute("SELECT publish_at FROM post WHERE id = ?", (other,)).fetchone()["publish_at"],
+            "2027-06-04T13:00:00+00:00",
+        )
+
+        self.assertIsNone(server.move_post(db, draft, "2027-06-03", 1))
+        self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (draft,)).fetchone()["status"], "draft")
+        self.assertEqual(
+            db.execute("SELECT publish_at FROM post WHERE id = ?", (draft,)).fetchone()["publish_at"],
+            "2027-06-03T13:00:00+00:00",
+        )
+
+        self.assertEqual(server.move_post(db, queued, "2027-06-05", 1), "That minute is already used.")
+        self.assertEqual(
+            db.execute("SELECT publish_at FROM post WHERE id = ?", (queued,)).fetchone()["publish_at"],
+            "2027-06-04T13:00:00+00:00",
+        )
+        self.assertEqual(server.move_post(db, queued, "2020-01-02", 1), "Pick a time that is still ahead.")
+        self.assertEqual(server.move_post(db, published, "2027-06-08", 1), "Only a draft or a queued post can be moved.")
+        self.assertEqual(server.move_post(db, queued, "2027-06-08", 2), "That post can no longer be changed.")
+        self.assertEqual(server.move_post(db, queued, "soon", 1), "Pick a day on the calendar.")
+        self.assertEqual(
+            db.execute("SELECT publish_at FROM post WHERE id = ?", (queued,)).fetchone()["publish_at"],
+            "2027-06-04T13:00:00+00:00",
+        )
+        self.assertEqual(
+            db.execute("SELECT publish_at FROM post WHERE id = ?", (blocked,)).fetchone()["publish_at"],
+            "2027-06-05T13:00:00+00:00",
+        )
+
+        visible = (datetime.now(server.IST) + timedelta(days=2)).replace(hour=18, minute=30, second=0, microsecond=0)
+        visible_at = visible.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        on_calendar = server.insert_post(
+            db, "On the calendar", None, "video", None, ["instagram"], visible_at, status="queued", account_id=1,
+        )
+        gone = server.insert_post(
+            db, "Already out", None, "video", None, ["instagram"], visible_at, status="queued", account_id=1,
+        )
+        db.execute("UPDATE post SET status = 'published' WHERE id = ?", (gone,))
+        db.commit()
+        shown = server.render_schedule(server.list_posts(db), month=True)
+        self.assertIn("Drag a draft or a queued post onto another day. Its clock time stays.", shown)
+        self.assertIn('data-poll="drag"', shown)
+        self.assertIn('draggable="true"', shown)
+        self.assertIn(f'data-post="{on_calendar}"', shown)
+        self.assertNotIn(f'data-post="{gone}"', shown)
+        self.assertNotIn(f'data-post="{published}"', shown)
+        self.assertIn(f'data-day="{visible.date().isoformat()}"', shown)
+        self.assertIn('view=month', shown)
+        self.assertNotIn("<script>", shown)
+
+        with isolated_app():
+            app_db = server.connect_db()
+            try:
+                save_sample_connection(app_db)
+                held = server.insert_post(
+                    app_db, "Keep me", None, "video", None, ["instagram"], when, status="queued", account_id=1,
+                )
+            finally:
+                app_db.close()
+            fake = Recorder()
+            with patch.object(server.WAKE, "set") as woken:
+                server.Handler.handle_planner_settings(
+                    fake, {"action": ["move"], "post_id": [str(held)], "day": ["2027-06-04"], "view": ["month"]},
+                )
+                woken.assert_not_called()
+            self.assertEqual(fake.status, 302)
+            self.assertEqual(fake.location, f"/schedule?post={held}&view=month")
+            app_db = server.connect_db()
+            try:
+                row = app_db.execute("SELECT status, publish_at FROM post WHERE id = ?", (held,)).fetchone()
+                self.assertEqual(row["status"], "queued")
+                self.assertEqual(row["publish_at"], "2027-06-04T13:00:00+00:00")
+                self.assertFalse(server.state_get(app_db, "planner_notice"))
+            finally:
+                app_db.close()
+            refused = Recorder()
+            server.Handler.handle_planner_settings(
+                refused, {"action": ["move"], "post_id": [str(held)], "day": ["2020-01-02"]},
+            )
+            self.assertEqual(refused.location, f"/schedule?post={held}")
+            app_db = server.connect_db()
+            try:
+                self.assertEqual(server.state_get(app_db, "planner_notice"), "Pick a time that is still ahead.")
+                self.assertEqual(
+                    app_db.execute("SELECT publish_at FROM post WHERE id = ?", (held,)).fetchone()["publish_at"],
+                    "2027-06-04T13:00:00+00:00",
+                )
+            finally:
+                app_db.close()
+
+
+class FacebookLoginTests(unittest.TestCase):
+    def page(self, page_id, name, token, username):
+        return {
+            "id": page_id,
+            "name": name,
+            "access_token": token,
+            "instagram_business_account": {"id": "ig-" + page_id, "username": username},
+        }
+
+    def tokens(self, db):
+        return {
+            row["page_id"]: (row["user_token"], row["page_token"], row["fb_user_id"], int(row["active"]))
+            for row in db.execute("SELECT page_id, user_token, page_token, fb_user_id, active FROM connection")
+        }
+
+    def test_a_page_saved_before_ids_can_be_claimed_by_its_login(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+        fresh = self.page("page-north", "North", "page-north-new", "north")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-north-new", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "111", "name": "Ada North"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None)
+                server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+            finally:
+                db.close()
+            listed = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[fresh, south]):
+                server.Handler.handle_callback(listed, {"state": ["same"], "code": ["abc"]})
+            self.assertIn('value="page-north" checked', listed.html)
+            self.assertNotIn('value="page-south"', listed.html)
+            chosen = FakeHandler()
+            server.Handler.handle_choose(chosen, ["page-north"])
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north-new", "page-north-new", "111", 1))
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+
+    def test_one_returned_page_does_not_spread_its_token(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-south", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "222", "name": "Bea South"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+            finally:
+                db.close()
+            one = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[south]):
+                server.Handler.handle_callback(one, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(one.location, "/connections")
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north", "page-north", "111", 1))
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+
+    def test_a_second_login_does_not_overwrite_the_first_token(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+        west = self.page("page-west", "West", "page-west", "west")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-south", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "222", "name": "Bea South"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+            finally:
+                db.close()
+            listed = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[south, west]):
+                server.Handler.handle_callback(listed, {"state": ["same"], "code": ["abc"]})
+            self.assertIn('value="page-south"', listed.html)
+            self.assertIn('value="page-west"', listed.html)
+            self.assertNotIn('value="page-north"', listed.html)
+            self.assertNotIn("222", listed.html)
+            chosen = FakeHandler()
+            server.Handler.handle_choose(chosen, ["page-south"])
+            self.assertEqual(chosen.location, "/connections")
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north", "page-north", "111", 1))
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+        self.assertNotIn("page-west", saved)
+
+    def test_the_same_facebook_login_refreshes_only_its_pages(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        west = self.page("page-west", "West", "page-west", "west")
+        south = self.page("page-south", "South", "page-south", "south")
+        fresh_north = self.page("page-north", "North", "page-north-new", "north")
+        fresh_west = self.page("page-west", "West", "page-west-new", "west")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-north-new", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "111", "name": "Ada North"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                server.save_connection(db, west, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+            finally:
+                db.close()
+            listed = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch(
+                "server.fetch_pages", return_value=[fresh_north, fresh_west, south]
+            ):
+                server.Handler.handle_callback(listed, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(listed.location, "/connections")
+            self.assertNotIn('value="page-south"', listed.html or "")
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north-new", "page-north-new", "111", 1))
+        self.assertEqual(saved["page-west"], ("token-north-new", "page-west-new", "111", 1))
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+
+    def test_a_refresh_leaves_a_hidden_page_hidden(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        west = self.page("page-west", "West", "page-west", "west")
+        south = self.page("page-south", "South", "page-south", "south")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-north-new", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "111", "name": "Ada North"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                west_id = server.save_connection(db, west, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+                db.execute("UPDATE connection SET active = 0 WHERE id = ?", (west_id,))
+                db.commit()
+            finally:
+                db.close()
+            listed = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[north, west]):
+                server.Handler.handle_callback(listed, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(listed.location, "/connections")
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"][3], 1)
+        self.assertEqual(saved["page-west"][3], 0)
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+        self.assertEqual(saved["page-north"][0], "token-north-new")
+        self.assertEqual(saved["page-west"][0], "token-north-new")
+
+    def test_renewal_updates_only_that_login(self):
+        db = memory_db()
+        soon = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+        server.save_connection(db, north, "token-north", soon, fb_user_id="111", fb_user_name="Ada North")
+        server.save_connection(db, south, "token-south", soon, fb_user_id="222", fb_user_name="Bea South")
+        fresh = self.page("page-north", "North", "page-north-new", "north")
+
+        def fake_graph(path, params):
+            if path == "oauth/access_token":
+                self.assertEqual(params["fb_exchange_token"], "token-north")
+                return {"access_token": "token-north-new", "expires_in": 5_000_000}
+            if path == "me/accounts":
+                self.assertEqual(params["access_token"], "token-north-new")
+                return {"data": [fresh]}
+            raise AssertionError(path)
+
+        row = dict(db.execute("SELECT * FROM connection WHERE page_id = 'page-north'").fetchone())
+        with patch("server.graph", fake_graph):
+            self.assertIsNone(server.maybe_refresh_token(db, row))
+        saved = self.tokens(db)
+        self.assertEqual(saved["page-north"][:3], ("token-north-new", "page-north-new", "111"))
+        self.assertEqual(saved["page-south"][:3], ("token-south", "page-south", "222"))
+
+        def fail_graph(path, params):
+            if path == "oauth/access_token":
+                self.assertEqual(params["fb_exchange_token"], "token-south")
+                raise RuntimeError("renew broke")
+            raise AssertionError(path)
+
+        south_row = dict(db.execute("SELECT * FROM connection WHERE page_id = 'page-south'").fetchone())
+        with patch("server.graph", fail_graph):
+            notice = server.maybe_refresh_token(db, south_row)
+            again = server.maybe_refresh_token(db, south_row)
+        self.assertIn("renew broke", notice)
+        self.assertIn("expires", notice)
+        self.assertEqual(again, notice)
+        self.assertEqual(server.login_notice(db, south_row), notice)
+        self.assertFalse(server.login_notice(db, {"fb_user_id": "111"}))
+        self.assertEqual(self.tokens(db)["page-north"][0], "token-north-new")
+        self.assertEqual(self.tokens(db)["page-south"][0], "token-south")
+
+    def test_the_background_cycle_renews_each_login_on_its_own(self):
+        db = memory_db()
+        soon = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+        server.save_connection(db, north, "token-north", soon, fb_user_id="111", fb_user_name="Ada North")
+        server.save_connection(db, south, "token-south", soon, fb_user_id="222", fb_user_name="Bea South")
+
+        def fake_graph(path, params):
+            if path == "oauth/access_token":
+                current = params["fb_exchange_token"]
+                return {"access_token": current + "-new", "expires_in": 5_000_000}
+            if path == "me/accounts":
+                current = params["access_token"]
+                if current.startswith("token-north"):
+                    return {"data": [self.page("page-north", "North", "page-north-new", "north")]}
+                return {"data": [self.page("page-south", "South", "page-south-new", "south")]}
+            raise AssertionError(path)
+
+        with patch("server.graph", fake_graph):
+            self.assertIsNone(server.refresh_due_logins(db))
+        saved = self.tokens(db)
+        self.assertEqual(saved["page-north"][:2], ("token-north-new", "page-north-new"))
+        self.assertEqual(saved["page-south"][:2], ("token-south-new", "page-south-new"))
+
+    def test_a_check_already_recorded_today_stays_on_the_original_login(self):
+        db = memory_db()
+        soon = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        save_sample_connection(db, expiry=soon)
+        today = datetime.now(server.IST).date().isoformat()
+        server.state_set(db, "token_checked_on", today)
+        server.state_set(db, "token_notice", "Already tried")
+        with patch("server.graph") as mocked:
+            notice = server.maybe_refresh_token(db, dict(server.load_connection(db)))
+        mocked.assert_not_called()
+        self.assertEqual(notice, "Already tried")
+        self.assertEqual(server.state_get(db, "token_checked_on:original"), today)
+
+    def test_the_menu_adds_the_person_when_two_logins_are_open(self):
+        ada = {"id": 1, "page_name": "North", "ig_username": "north", "fb_user_id": "111", "fb_user_name": "Ada North"}
+        bea = {"id": 2, "page_name": "South", "ig_username": "south", "fb_user_id": "222", "fb_user_name": "Bea South"}
+        try:
+            server.bind_account_bar([ada, bea], 1)
+            both = server.account_switch_html("Analytics")
+            server.bind_account_bar([ada], 1)
+            alone = server.account_switch_html("Analytics")
+        finally:
+            server.clear_account_bar()
+        self.assertIn("North · @north · Ada North", both)
+        self.assertIn("South · @south · Bea South", both)
+        self.assertIn("North · @north", alone)
+        self.assertNotIn("Ada North", alone)
+
+    def test_an_instagram_like_uses_that_pages_user_token(self):
+        seen = []
+
+        def fake_post(path, token, fields):
+            seen.append((path, token, dict(fields)))
+            return {}
+
+        account = {"ig_user_id": "ig-south", "user_token": "token-south", "page_token": "page-south"}
+        with patch("server.graph_post", fake_post):
+            server.like_comment("instagram", "c1", account)
+        self.assertEqual(seen, [("ig-south/likes", "token-south", {"comment_id": "c1"})])
+
+    def test_turning_a_page_off_keeps_posts_and_the_other_login(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        south = self.page("page-south", "South", "page-south", "south")
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                north_id = server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                south_id = server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+                kept = server.insert_post(db, "Keep", None, None, None, ["facebook"], future, account_id=north_id)
+                server.state_set(db, "account_id", str(north_id))
+            finally:
+                db.close()
+            hidden = FakeHandler()
+            server.Handler.handle_connection_action(hidden, {"action": ["off"], "account_id": [str(north_id)]})
+            self.assertEqual(hidden.location, "/connections")
+            home = FakeHandler()
+            server.Handler.handle_home(home)
+            self.assertNotIn(">Reconnect</a>", home.html)
+            self.assertNotIn("Add a Facebook login", home.html)
+            self.assertNotIn("Hide this Facebook login", home.html)
+            self.assertIn("South", home.html)
+            self.assertNotIn(">North", home.html)
+            page = FakeHandler()
+            server.Handler.handle_connections(page)
+            self.assertIn("Ada North", page.html)
+            self.assertIn("Bea South", page.html)
+            self.assertIn('value="on"', page.html)
+            self.assertIn(">Off</button>", page.html)
+            self.assertNotIn(">111<", page.html)
+            self.assertNotIn(">222<", page.html)
+            self.assertNotIn('value="111"', page.html)
+            self.assertNotIn('value="222"', page.html)
+            self.assertNotIn("token-north", page.html)
+            self.assertNotIn("token-south", page.html)
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+                post = db.execute("SELECT id, account_id FROM post WHERE id = ?", (kept,)).fetchone()
+                self.assertEqual(server.selected_account_id(db), south_id)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north", "page-north", "111", 0))
+        self.assertEqual(saved["page-south"], ("token-south", "page-south", "222", 1))
+        self.assertEqual(post["account_id"], north_id)
+
+    def test_one_saved_page_stays_off_when_that_login_returns(self):
+        north = self.page("page-north", "North", "page-north", "north")
+        fresh = self.page("page-north", "North", "page-north-new", "north")
+
+        def fake_graph(path, _params):
+            if path == "oauth/access_token":
+                return {"access_token": "token-north-new", "expires_in": 5_000_000}
+            if path == "me":
+                return {"id": "111", "name": "Ada North"}
+            raise AssertionError(path)
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                north_id = server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                db.execute("UPDATE connection SET active = 0 WHERE id = ?", (north_id,))
+                db.commit()
+            finally:
+                db.close()
+            one = FakeHandler(cookie="meta_state=same")
+            with patch("server.graph", side_effect=fake_graph), patch("server.fetch_pages", return_value=[fresh]):
+                server.Handler.handle_callback(one, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(one.location, "/connections")
+            db = server.connect_db()
+            try:
+                saved = self.tokens(db)
+            finally:
+                db.close()
+        self.assertEqual(saved["page-north"], ("token-north-new", "page-north-new", "111", 0))
+
+
+class ConnectionPageTests(unittest.TestCase):
+    def test_connections_names_later_logins_and_hides_ids(self):
+        north = {
+            "id": "page-north",
+            "name": "North",
+            "access_token": "token-north",
+            "instagram_business_account": {"id": "ig-north", "username": "north"},
+        }
+        plain = {"id": "page-plain", "name": "Plain", "access_token": "token-plain"}
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                plain_id = server.save_connection(db, plain, "token-plain", None, fb_user_id="111", fb_user_name="Ada North")
+                db.execute("UPDATE connection SET active = 0 WHERE id = ?", (plain_id,))
+                db.commit()
+            finally:
+                db.close()
+            page = FakeHandler(path="/connections")
+            server.Handler.do_GET(page)
+            self.assertEqual(page.status, 200)
+            self.assertIn('class="on" href="/connections"', page.html)
+            self.assertIn("Add a Facebook login", page.html)
+            self.assertIn('href="/auth/meta/start"', page.html)
+            self.assertIn("Ada North", page.html)
+            self.assertIn("Instagram @north", page.html)
+            self.assertIn("No linked Instagram", page.html)
+            self.assertIn(">Off</button>", page.html)
+            self.assertIn(">On</button>", page.html)
+            self.assertIn(">Open</span>", page.html)
+            self.assertIn('class="connect-grid"', page.html)
+            self.assertIn("Connect a YouTube channel", page.html)
+            self.assertIn("Connect a LinkedIn account", page.html)
+            self.assertIn("Connect an X account", page.html)
+            self.assertIn(">X</h2>", page.html)
+            self.assertIn("Not connected yet.", page.html)
+            self.assertIn(">@north</strong>", page.html)
+            self.assertNotIn("TikTok", page.html)
+            self.assertNotIn("Threads", page.html)
+            self.assertNotIn("Bluesky", page.html)
+            self.assertNotIn("Pinterest", page.html)
+            instagram = page.html.split(">Instagram</h2>", 1)[1].split("<section", 1)[0]
+            youtube = page.html.split(">YouTube</h2>", 1)[1].split("<section", 1)[0]
+            linkedin = page.html.split(">LinkedIn</h2>", 1)[1].split("<section", 1)[0]
+            x_card = page.html.split(">X</h2>", 1)[1].split("</section>", 1)[0]
+            self.assertIn("Comes with the Facebook Page.", instagram)
+            self.assertNotIn("/auth/", instagram)
+            self.assertIn('href="/auth/youtube/start"', youtube)
+            self.assertIn('href="/auth/linkedin/start"', linkedin)
+            self.assertIn('href="/auth/x/start"', x_card)
+            self.assertNotIn("disabled", youtube)
+            self.assertNotIn("disabled", linkedin)
+            self.assertNotIn("disabled", x_card)
+            self.assertNotIn(">111<", page.html)
+            self.assertNotIn('value="111"', page.html)
+            self.assertNotIn("token-north", page.html)
+            self.assertNotIn("token-plain", page.html)
+            self.assertNotIn("<script>", page.html)
+            try:
+                server.bind_account_bar(
+                    [{"id": 1, "page_name": "North", "ig_username": "north", "fb_user_id": "111", "fb_user_name": "Ada North"}],
+                    1,
+                )
+                shell = server.page_shell("Connections", "<p>Hi</p>")
+                self.assertIn('name="next" value="/connections"', shell)
+            finally:
+                server.clear_account_bar()
+
+    def test_turning_a_page_on_puts_it_back_in_the_menu(self):
+        plain = {"id": "page-plain", "name": "Plain", "access_token": "token-plain"}
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                plain_id = server.save_connection(db, plain, "token-plain", None, fb_user_id="111", fb_user_name="Ada North")
+                db.execute("UPDATE connection SET active = 0 WHERE id = ?", (plain_id,))
+                server.state_set(db, "account_id", str(plain_id))
+                db.commit()
+            finally:
+                db.close()
+            turned = FakeHandler()
+            server.Handler.handle_connection_action(turned, {"action": ["on"], "account_id": [str(plain_id)]})
+            self.assertEqual(turned.location, "/connections")
+            db = server.connect_db()
+            try:
+                self.assertEqual(db.execute("SELECT active FROM connection WHERE id = ?", (plain_id,)).fetchone()["active"], 1)
+                self.assertEqual(server.selected_account_id(db), plain_id)
+                server.bind_account_bar(server.list_accounts(db), server.selected_account_id(db))
+                menu = server.page_shell("Analytics", "<p>Hi</p>")
+            finally:
+                server.clear_account_bar()
+                db.close()
+        self.assertIn("Plain", menu)
+        self.assertIn('action="/account"', menu)
+
+    def test_open_stays_on_connections_and_a_bad_account_is_refused(self):
+        north = {
+            "id": "page-north",
+            "name": "North",
+            "access_token": "token-north",
+            "instagram_business_account": {"id": "ig-north", "username": "north"},
+        }
+        south = {
+            "id": "page-south",
+            "name": "South",
+            "access_token": "token-south",
+            "instagram_business_account": {"id": "ig-south", "username": "south"},
+        }
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                south_id = server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+            finally:
+                db.close()
+            opened = FakeHandler()
+            server.Handler.handle_account(opened, {"account_id": [str(south_id)], "next": ["/connections"]})
+            self.assertEqual(opened.location, "/connections")
+            blocked = FakeHandler()
+            server.Handler.handle_account(blocked, {"account_id": [str(south_id)], "next": ["/auth/meta/start"]})
+            self.assertEqual(blocked.location, "/")
+            missing = FakeHandler()
+            server.Handler.handle_connection_action(missing, {"action": ["off"], "account_id": ["99"]})
+            self.assertEqual(missing.status, 400)
+            self.assertIn("not on this computer", missing.html)
+            unknown = FakeHandler()
+            server.Handler.handle_connection_action(unknown, {"action": ["hide"], "account_id": [str(south_id)]})
+            self.assertEqual(unknown.status, 400)
+            self.assertIn("not recognised", unknown.html)
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.state_get(db, "account_id"), str(south_id))
+                self.assertEqual(db.execute("SELECT active FROM connection WHERE id = ?", (south_id,)).fetchone()["active"], 1)
+            finally:
+                db.close()
+
+    def login_env(self, **overrides):
+        cleaned = dict(server.ENV)
+        for key in (
+            "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI",
+            "LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET", "LINKEDIN_REDIRECT_URI",
+            "X_CLIENT_ID", "X_CLIENT_SECRET", "X_REDIRECT_URI",
+        ):
+            cleaned.pop(key, None)
+        cleaned.update(overrides)
+        return cleaned
+
+    def test_youtube_linkedin_and_x_open_their_own_login(self):
+        with isolated_app(), patch.dict(server.ENV, self.login_env(), clear=True):
+            for path, key, redirect in (
+                ("/auth/youtube/start", "GOOGLE_CLIENT_ID", "https://localhost:8000/auth/youtube/callback"),
+                ("/auth/linkedin/start", "LINKEDIN_CLIENT_ID", "https://localhost:8000/auth/linkedin/callback"),
+                ("/auth/x/start", "X_CLIENT_ID", "https://localhost:8000/auth/x/callback"),
+            ):
+                page = FakeHandler(path=path)
+                server.Handler.do_GET(page)
+                self.assertEqual(page.status, 200)
+                self.assertIsNone(page.location)
+                self.assertIn(key, page.html)
+                self.assertIn(redirect, page.html)
+                self.assertNotIn("accounts.google.com", page.html)
+                self.assertNotIn("linkedin.com/oauth", page.html)
+                self.assertNotIn("twitter.com", page.html)
+        env = self.login_env(
+            GOOGLE_CLIENT_ID="test-google-client",
+            GOOGLE_CLIENT_SECRET="test-google-secret",
+            LINKEDIN_CLIENT_ID="test-linkedin-client",
+            LINKEDIN_CLIENT_SECRET="test-linkedin-secret",
+            X_CLIENT_ID="test-x-client",
+            X_CLIENT_SECRET="test-x-secret",
+        )
+        with isolated_app(), patch.dict(server.ENV, env, clear=True):
+            youtube = FakeHandler(path="/auth/youtube/start")
+            server.Handler.do_GET(youtube)
+            self.assertEqual(youtube.status, 302)
+            self.assertTrue(youtube.location.startswith("https://accounts.google.com/o/oauth2/v2/auth?"))
+            self.assertIn("client_id=test-google-client", youtube.location)
+            self.assertIn("youtube.readonly", youtube.location)
+            self.assertIn("youtube.upload", youtube.location)
+            self.assertIn("yt-analytics.readonly", youtube.location)
+            self.assertIn("access_type=offline", youtube.location)
+            self.assertNotIn("test-google-secret", youtube.location)
+            self.assertTrue(any(value.startswith("yt_state=") for _key, value in youtube.extra_headers))
+            linkedin = FakeHandler(path="/auth/linkedin/start")
+            server.Handler.do_GET(linkedin)
+            self.assertTrue(linkedin.location.startswith("https://www.linkedin.com/oauth/v2/authorization?"))
+            self.assertIn("scope=openid+profile+email", linkedin.location)
+            self.assertNotIn("test-linkedin-secret", linkedin.location)
+            x_start = FakeHandler(path="/auth/x/start")
+            server.Handler.do_GET(x_start)
+            self.assertTrue(x_start.location.startswith("https://twitter.com/i/oauth2/authorize?"))
+            self.assertIn("code_challenge_method=S256", x_start.location)
+            self.assertIn("offline.access", x_start.location)
+            self.assertNotIn("test-x-secret", x_start.location)
+            verifier = next(value for _key, value in x_start.extra_headers if value.startswith("x_verifier="))
+            verifier = verifier.split("=", 1)[1].split(";", 1)[0]
+            self.assertNotIn(verifier, x_start.location)
+            self.assertTrue(any(value.startswith("x_state=") for _key, value in x_start.extra_headers))
+            mismatch = FakeHandler(cookie="yt_state=other")
+            server.complete_youtube_login(mismatch, {"state": ["nope"], "code": ["abc"]})
+            self.assertIn("did not match", mismatch.html)
+
+    def test_youtube_login_saves_channels_and_leaves_meta_alone(self):
+        north = {"id": "page-north", "name": "North", "access_token": "token-north", "instagram_business_account": {"id": "ig-north", "username": "north"}}
+        channels = [
+            {"id": "UCNORTH", "snippet": {"title": "North Channel", "customUrl": "@northchannel"}},
+            {"id": "UCSOUTH", "snippet": {"title": "South Channel", "customUrl": "@southchannel"}},
+        ]
+        tokens = {"access": "ya-access"}
+
+        def fake_form(url, fields, headers=None):
+            self.assertNotIn("graph.facebook.com", url)
+            if fields.get("grant_type") == "refresh_token":
+                self.assertEqual(fields.get("refresh_token"), "ya-refresh")
+                return {"access_token": "ya-renewed", "expires_in": 3600, "refresh_token": "ya-refresh-2"}
+            self.assertEqual(fields.get("grant_type"), "authorization_code")
+            return {"access_token": tokens["access"], "expires_in": 3600, "refresh_token": "ya-refresh"}
+
+        def fake_get(url, token, params=None):
+            if url.endswith("/userinfo"):
+                return {"sub": "google-user-1", "name": "Ada Google"}
+            if "youtube/v3/channels" in url:
+                return {"items": channels}
+            raise AssertionError(url)
+
+        env = self.login_env(GOOGLE_CLIENT_ID="test-google-client", GOOGLE_CLIENT_SECRET="test-google-secret")
+        with isolated_app(), patch.dict(server.ENV, env, clear=True):
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                db.execute(
+                    "INSERT INTO pending_login (id, user_token, user_token_expires_at, pages_json, created_at) VALUES (1, 'pending-token', NULL, '[]', ?)",
+                    (server.now_iso(),),
+                )
+                db.commit()
+            finally:
+                db.close()
+            with patch("server.form_post", side_effect=fake_form), patch("server.bearer_get", side_effect=fake_get), patch("server.graph", side_effect=AssertionError("graph")):
+                choose = FakeHandler(cookie="yt_state=same")
+                server.complete_youtube_login(choose, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(choose.status, 200)
+            self.assertIn('value="UCNORTH" checked', choose.html)
+            self.assertIn('value="UCSOUTH" checked', choose.html)
+            self.assertNotIn("ya-access", choose.html)
+            self.assertNotIn("google-user-1", choose.html)
+            saved = FakeHandler()
+            server.complete_youtube_choice(saved, ["UCNORTH", "UCSOUTH"])
+            self.assertEqual(saved.location, "/connections")
+            db = server.connect_db()
+            try:
+                self.assertEqual(db.execute("SELECT user_token FROM pending_login WHERE id = 1").fetchone()["user_token"], "pending-token")
+                rows = {row["page_id"]: row for row in db.execute("SELECT * FROM connection")}
+                self.assertEqual(rows["page-north"]["user_token"], "token-north")
+                self.assertEqual(rows["page-north"]["platform"], "facebook")
+                self.assertEqual(rows["youtube:UCNORTH"]["user_token"], "ya-access")
+                self.assertEqual(rows["youtube:UCNORTH"]["refresh_token"], "ya-refresh")
+                self.assertEqual(rows["youtube:UCNORTH"]["active"], 1)
+                self.assertEqual(rows["youtube:UCSOUTH"]["active"], 1)
+                south_id = rows["youtube:UCSOUTH"]["id"]
+                db.execute("UPDATE connection SET active = 0 WHERE id = ?", (south_id,))
+                db.commit()
+                self.assertEqual(server.selected_account_id(db), rows["page-north"]["id"])
+            finally:
+                db.close()
+            tokens["access"] = "ya-access-2"
+            with patch("server.form_post", side_effect=fake_form), patch("server.bearer_get", side_effect=fake_get), patch("server.graph", side_effect=AssertionError("graph")):
+                again = FakeHandler(cookie="yt_state=same")
+                server.complete_youtube_login(again, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(again.location, "/connections")
+            db = server.connect_db()
+            try:
+                south = db.execute("SELECT active, user_token FROM connection WHERE page_id = 'youtube:UCSOUTH'").fetchone()
+                north_channel = db.execute("SELECT user_token, active FROM connection WHERE page_id = 'youtube:UCNORTH'").fetchone()
+                self.assertEqual(south["active"], 0)
+                self.assertEqual(south["user_token"], "ya-access-2")
+                self.assertEqual(north_channel["active"], 1)
+                self.assertEqual(db.execute("SELECT user_token FROM connection WHERE page_id = 'page-north'").fetchone()["user_token"], "token-north")
+                yt_id = db.execute("SELECT id FROM connection WHERE page_id = 'youtube:UCNORTH'").fetchone()["id"]
+                server.state_set(db, "account_id", str(yt_id))
+            finally:
+                db.close()
+            page = FakeHandler(path="/connections")
+            server.Handler.do_GET(page)
+            self.assertIn("North Channel", page.html)
+            self.assertIn("@northchannel", page.html)
+            self.assertNotIn("UCNORTH", page.html)
+            self.assertNotIn("ya-access-2", page.html)
+            self.assertNotIn("google-user-1", page.html)
+            self.assertNotIn("Ada Google", page.html)
+            facebook = page.html.split(">Facebook</h2>", 1)[1].split("<section", 1)[0]
+            self.assertNotIn("North Channel", facebook)
+            home = FakeHandler(path="/")
+            server.Handler.do_GET(home)
+            self.assertIn("not built yet", home.html)
+            self.assertNotIn(">Refresh</button>", home.html)
+            self.assertNotIn("ya-access-2", home.html)
+            compose = FakeHandler(path="/compose")
+            server.Handler.do_GET(compose)
+            self.assertIn("not built yet", compose.html)
+            self.assertNotIn('name="caption"', compose.html)
+            plan = FakeHandler(path="/schedule")
+            server.Handler.do_GET(plan)
+            self.assertIn("not built yet", plan.html)
+            self.assertNotIn("Prepare drafts", plan.html)
+            db = server.connect_db()
+            try:
+                post_id = server.insert_post(db, "Hello", None, None, "", ["facebook"], server.now_iso(), status="draft", account_id=yt_id)
+                db.execute(
+                    "INSERT INTO delivery (post_id, network, status, updated_at) VALUES (?, 'facebook', 'publishing', ?)",
+                    (post_id, server.now_iso()),
+                )
+                db.execute("UPDATE post SET status = 'publishing' WHERE id = ?", (post_id,))
+                db.commit()
+                with patch("server.form_post", side_effect=fake_form), patch("server.graph", side_effect=AssertionError("graph")):
+                    server.publish_claimed(db, post_id)
+                delivery = db.execute("SELECT status, error FROM delivery WHERE post_id = ?", (post_id,)).fetchone()
+                self.assertEqual(delivery["status"], "failed")
+                self.assertIn("not built yet", delivery["error"])
+                self.assertNotIn("graph", delivery["error"])
+                self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()["status"], "failed")
+                soon = (datetime.now(timezone.utc) + timedelta(minutes=2)).replace(microsecond=0).isoformat()
+                db.execute(
+                    "UPDATE connection SET user_token_expires_at = ?, active = 0 WHERE page_id = 'youtube:UCNORTH'",
+                    (soon,),
+                )
+                db.commit()
+                with patch("server.form_post", side_effect=fake_form), patch("server.graph", side_effect=AssertionError("graph")):
+                    server.refresh_due_logins(db)
+                renewed = db.execute("SELECT user_token, refresh_token, active FROM connection WHERE page_id = 'youtube:UCNORTH'").fetchone()
+                self.assertEqual(renewed["user_token"], "ya-renewed")
+                self.assertEqual(renewed["refresh_token"], "ya-refresh-2")
+                self.assertEqual(renewed["active"], 0)
+                self.assertEqual(db.execute("SELECT user_token FROM connection WHERE page_id = 'page-north'").fetchone()["user_token"], "token-north")
+                lines = server.account_week_lines(db)
+            finally:
+                db.close()
+        self.assertTrue(all("YouTube" not in item["label"] for item in lines))
+
+    def test_linkedin_and_x_logins_save_one_account(self):
+        north = {"id": "page-north", "name": "North", "access_token": "token-north"}
+
+        def fake_form(url, fields, headers=None):
+            if "linkedin.com" in url:
+                self.assertEqual(fields.get("client_secret"), "test-linkedin-secret")
+                return {"access_token": "li-access", "expires_in": 3600}
+            self.assertIn("api.twitter.com", url)
+            self.assertTrue(headers["Authorization"].startswith("Basic "))
+            self.assertEqual(fields.get("code_verifier"), "verifier-value")
+            self.assertNotIn("client_secret", fields)
+            return {"access_token": "x-access", "expires_in": 7200, "refresh_token": "x-refresh"}
+
+        def fake_get(url, token, params=None):
+            if "userinfo" in url:
+                return {"sub": "li-person-1", "name": "Lia Linked"}
+            if url.endswith("/users/me"):
+                return {"data": {"id": "99887766", "name": "Ex Person", "username": "experson"}}
+            raise AssertionError(url)
+
+        env = self.login_env(
+            LINKEDIN_CLIENT_ID="test-linkedin-client",
+            LINKEDIN_CLIENT_SECRET="test-linkedin-secret",
+            X_CLIENT_ID="test-x-client",
+            X_CLIENT_SECRET="test-x-secret",
+        )
+        with isolated_app(), patch.dict(server.ENV, env, clear=True):
+            db = server.connect_db()
+            try:
+                server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                db.execute(
+                    "INSERT INTO pending_login (id, user_token, user_token_expires_at, pages_json, created_at) VALUES (1, 'pending-token', NULL, '[]', ?)",
+                    (server.now_iso(),),
+                )
+                db.commit()
+            finally:
+                db.close()
+            with patch("server.form_post", side_effect=fake_form), patch("server.bearer_get", side_effect=fake_get), patch("server.graph", side_effect=AssertionError("graph")):
+                linkedin = FakeHandler(cookie="li_state=same")
+                server.complete_linkedin_login(linkedin, {"state": ["same"], "code": ["abc"]})
+                x_login = FakeHandler(cookie="x_state=same; x_verifier=verifier-value")
+                server.complete_x_login(x_login, {"state": ["same"], "code": ["abc"]})
+            self.assertEqual(linkedin.location, "/connections")
+            self.assertEqual(x_login.location, "/connections")
+            page = FakeHandler(path="/connections")
+            server.Handler.do_GET(page)
+            self.assertIn("Lia Linked", page.html)
+            self.assertIn("@experson", page.html)
+            self.assertIn("Add a LinkedIn account", page.html)
+            self.assertIn("Add an X account", page.html)
+            self.assertNotIn("li-access", page.html)
+            self.assertNotIn("x-access", page.html)
+            self.assertNotIn("99887766", page.html)
+            self.assertNotIn("li-person-1", page.html)
+            db = server.connect_db()
+            try:
+                linked = db.execute("SELECT * FROM connection WHERE page_id = 'linkedin:li-person-1'").fetchone()
+                ex = db.execute("SELECT * FROM connection WHERE page_id = 'x:99887766'").fetchone()
+                self.assertEqual(linked["page_name"], "Lia Linked")
+                self.assertEqual(linked["platform"], "linkedin")
+                self.assertEqual(ex["ig_username"], "experson")
+                self.assertEqual(ex["refresh_token"], "x-refresh")
+                self.assertEqual(db.execute("SELECT user_token FROM connection WHERE page_id = 'page-north'").fetchone()["user_token"], "token-north")
+                self.assertEqual(db.execute("SELECT user_token FROM pending_login").fetchone()["user_token"], "pending-token")
+                server.bind_account_bar(server.list_accounts(db), server.selected_account_id(db))
+                menu = server.page_shell("Analytics", "<p>Hi</p>")
+            finally:
+                server.clear_account_bar()
+                db.close()
+        self.assertNotIn("Lia Linked · LinkedIn", menu)
+        self.assertNotIn("@experson · X", menu)
+        self.assertIn(">North</option>", menu)
+        self.assertNotIn("99887766", menu)
+
+    def test_a_creator_shares_analytics_and_planning_across_networks(self):
+        north_page = {"platform": "facebook", "ig_username": "North", "id": 1, "active": 1}
+        north_channel = {"platform": "youtube", "ig_username": "@north", "id": 2, "active": 1, "page_name": "North Channel"}
+        self.assertEqual(server.matching_creator([north_page, north_channel], north_channel)["id"], 1)
+        self.assertEqual(server.creator_channel([north_page, north_channel], north_page)["id"], 2)
+        self.assertIsNone(server.matching_creator(
+            [north_page],
+            {"platform": "youtube", "ig_username": "@northchannel", "id": 3},
+        ))
+        self.assertIsNone(server.creator_channel(
+            [north_page, {"platform": "youtube", "ig_username": "north", "id": 9, "active": 0}],
+            north_page,
+        ))
+
+        north = {
+            "id": "page-north",
+            "name": "North",
+            "access_token": "token-north",
+            "instagram_business_account": {"id": "ig-north", "username": "north"},
+        }
+        south = {
+            "id": "page-south",
+            "name": "South",
+            "access_token": "token-south",
+            "instagram_business_account": {"id": "ig-south", "username": "south"},
+        }
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                north_id = server.save_connection(db, north, "token-north", None, fb_user_id="111", fb_user_name="Ada North")
+                south_id = server.save_connection(db, south, "token-south", None, fb_user_id="222", fb_user_name="Bea South")
+                channel_id = server.save_external_login(
+                    db, "youtube", "UCNORTH", "North Channel", "north", "ya-access", None,
+                )
+                server.save_external_login(
+                    db, "youtube", "UCORPHAN", "Orphan Channel", "orphan", "ya-orphan", None,
+                )
+                server.write_setting(db, "slots", "10:00,18:00", north_id)
+                later = (datetime.now(timezone.utc) + timedelta(days=4)).replace(minute=0, second=0, microsecond=0)
+                face_id = server.insert_post(
+                    db, "Face only", None, "video", None, ["facebook"], later.isoformat(),
+                    status="queued", account_id=north_id,
+                )
+                gram_id = server.insert_post(
+                    db, "Gram only", None, "video", None, ["instagram"], (later + timedelta(hours=2)).isoformat(),
+                    status="queued", account_id=north_id,
+                )
+                server.insert_post(
+                    db, "Shared reel", None, "video", None, ["facebook", "instagram"],
+                    (later + timedelta(hours=4)).isoformat(), status="queued", account_id=north_id,
+                )
+                server.insert_post(
+                    db, "Face draft", None, "video", None, ["facebook"], (later + timedelta(hours=6)).isoformat(),
+                    status="draft", account_id=north_id,
+                )
+                server.insert_post(
+                    db, "Gram draft", None, "video", None, ["instagram"], (later + timedelta(hours=8)).isoformat(),
+                    status="draft", account_id=north_id,
+                )
+                payload = {
+                    "instagram": {
+                        "followers": 12,
+                        "views": 4,
+                        "interactions": 2,
+                        "posts": [{
+                            "caption": "Gram tile",
+                            "likes": 6,
+                            "comments": 1,
+                            "when": "21 Oct 2026, 18:00 IST",
+                        }],
+                    },
+                    "facebook": {
+                        "followers": 9,
+                        "views": 3,
+                        "interactions": 1,
+                        "posts": [{
+                            "caption": "Face tile",
+                            "likes": 2,
+                            "comments": 0,
+                            "when": "20 Oct 2026, 10:00 IST",
+                        }],
+                    },
+                    "errors": [],
+                }
+                db.execute(
+                    "INSERT INTO metric_snapshot (id, payload_json, fetched_at) VALUES (?, ?, ?)",
+                    (north_id, json.dumps(payload), "2026-10-21T00:00:00+00:00"),
+                )
+                for fetched_at, network, followers, views in (
+                    ("2026-10-14T00:00:00+00:00", "instagram", 10, 5),
+                    ("2026-10-21T00:00:00+00:00", "instagram", 18, 9),
+                    ("2026-10-14T00:00:00+00:00", "facebook", 4, 1),
+                    ("2026-10-21T00:00:00+00:00", "facebook", 8, 2),
+                ):
+                    db.execute(
+                        "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, ?, ?, ?, ?)",
+                        (fetched_at, network, followers, views, north_id),
+                    )
+                db.commit()
+            finally:
+                db.close()
+
+            def menu_of(html):
+                return html.split('aria-label="Account"', 1)[1].split("</select>", 1)[0]
+
+            home = FakeHandler(path="/")
+            server.Handler.do_GET(home)
+            self.assertEqual(home.status, 200)
+            self.assertIn('class="network-strip"', home.html)
+            self.assertIn('class="on" href="/?network=all"', home.html)
+            self.assertIn('href="/?network=threads"', home.html)
+            self.assertIn("North Channel. YouTube numbers are not loaded yet.", home.html)
+            self.assertIn("YouTube subscribers", home.html)
+            self.assertIn(">Refresh</button>", home.html)
+            self.assertIn("Send thank-you replies", home.html)
+            self.assertIn("Gram tile", home.html)
+            self.assertIn("Face tile", home.html)
+            self.assertIn("One line for each network with a history.", home.html)
+            self.assertIn('stroke="#6228d7"', home.html)
+            self.assertIn('stroke="#1877f2"', home.html)
+            self.assertIn("Instagram 10 to 18", home.html)
+            self.assertIn("Facebook 4 to 8", home.html)
+            self.assertNotIn("Views 5 to 9", home.html)
+            self.assertNotIn("Orphan Channel", home.html)
+            self.assertNotIn("Threads is not connected yet.", home.html)
+            menu = menu_of(home.html)
+            self.assertNotIn("YouTube", menu)
+            self.assertNotIn("North Channel", menu)
+            self.assertIn("North · @north", menu)
+            plan = FakeHandler(path="/schedule")
+            server.Handler.do_GET(plan)
+            self.assertIn('href="/schedule?view=month"', plan.html)
+            self.assertNotIn('href="/schedule?view=month&network=', plan.html)
+            self.assertIn("Face only", plan.html)
+            self.assertIn("Gram only", plan.html)
+            self.assertIn("Save folder", plan.html)
+
+            switched = FakeHandler()
+            server.Handler.handle_account(switched, {"account_id": [str(south_id)], "next": ["/"]})
+            south_home = FakeHandler(path="/")
+            server.Handler.do_GET(south_home)
+            self.assertNotIn("North Channel", south_home.html)
+            self.assertNotIn("YouTube numbers are not loaded yet.", south_home.html)
+            self.assertNotIn("Orphan Channel", south_home.html)
+            self.assertIn("North · @north", menu_of(south_home.html))
+            server.Handler.handle_account(FakeHandler(), {"account_id": [str(north_id)], "next": ["/"]})
+
+            youtube = FakeHandler(path="/?network=youtube")
+            server.Handler.do_GET(youtube)
+            self.assertIn("North Channel · @north", youtube.html)
+            self.assertIn("YouTube numbers are not loaded yet.", youtube.html)
+            self.assertNotIn("Send thank-you replies", youtube.html)
+            self.assertIn(">Refresh</button>", youtube.html)
+            self.assertIn('name="network" value="youtube"', youtube.html)
+            self.assertNotIn("Gram tile", youtube.html)
+            threads = FakeHandler(path="/?network=threads")
+            server.Handler.do_GET(threads)
+            self.assertIn("Threads is not connected yet.", threads.html)
+            self.assertNotIn("Send thank-you replies", threads.html)
+            self.assertNotIn(">Refresh</button>", threads.html)
+            instagram = FakeHandler(path="/?network=instagram")
+            server.Handler.do_GET(instagram)
+            self.assertIn("Gram tile", instagram.html)
+            self.assertIn("Better recent Instagram times", instagram.html)
+            self.assertNotIn("Face tile", instagram.html)
+            self.assertNotIn("YouTube numbers are not loaded yet.", instagram.html)
+            facebook = FakeHandler(path="/?network=facebook")
+            server.Handler.do_GET(facebook)
+            self.assertIn("Face tile", facebook.html)
+            self.assertNotIn("Gram tile", facebook.html)
+            self.assertNotIn("Better recent Instagram times", facebook.html)
+
+            ig_plan = FakeHandler(path="/schedule?network=instagram")
+            server.Handler.do_GET(ig_plan)
+            self.assertIn("Gram only", ig_plan.html)
+            self.assertIn("Gram draft", ig_plan.html)
+            self.assertIn("Shared reel", ig_plan.html)
+            self.assertIn("Save folder", ig_plan.html)
+            self.assertIn("Save slots", ig_plan.html)
+            self.assertNotIn("Face only", ig_plan.html)
+            self.assertNotIn("Face draft", ig_plan.html)
+            self.assertIn('href="/schedule?view=month&network=instagram"', ig_plan.html)
+            fb_plan = FakeHandler(path="/schedule?network=facebook")
+            server.Handler.do_GET(fb_plan)
+            self.assertIn("Face only", fb_plan.html)
+            self.assertIn("Face draft", fb_plan.html)
+            self.assertIn("Shared reel", fb_plan.html)
+            self.assertNotIn("Gram only", fb_plan.html)
+            self.assertNotIn("Gram draft", fb_plan.html)
+            yt_plan = FakeHandler(path="/schedule?network=youtube")
+            server.Handler.do_GET(yt_plan)
+            self.assertNotIn("Scheduling a YouTube video is not available yet.", yt_plan.html)
+            self.assertIn("Prepare drafts", yt_plan.html)
+            self.assertIn("Save folder", yt_plan.html)
+            self.assertIn('name="prepare_youtube" value="1"', yt_plan.html)
+            self.assertNotIn('name="prepare_youtube" value="1" checked', yt_plan.html)
+            self.assertNotIn("Face only", yt_plan.html)
+            self.assertNotIn("Gram only", yt_plan.html)
+            self.assertNotIn("Face draft", yt_plan.html)
+            self.assertNotIn("Gram draft", yt_plan.html)
+            self.assertNotIn('href="/compose?day=', yt_plan.html)
+            th_plan = FakeHandler(path="/schedule?network=threads")
+            server.Handler.do_GET(th_plan)
+            self.assertIn("Scheduling a Threads post is not available yet.", th_plan.html)
+            self.assertNotIn("Prepare drafts", th_plan.html)
+            self.assertNotIn('href="/compose?day=', th_plan.html)
+
+            kept_slots = FakeHandler()
+            server.Handler.handle_planner_settings(
+                kept_slots, {"action": ["slots"], "slots": ["09:00"], "network": ["youtube"]},
+            )
+            self.assertIn("network=youtube", kept_slots.location)
+            quiet = FakeHandler()
+            with patch("server.start_prepare", side_effect=AssertionError("prepare")):
+                server.Handler.handle_planner_settings(
+                    quiet, {"action": ["slots"], "slots": ["11:00"], "network": ["threads"]},
+                )
+                server.Handler.handle_planner_settings(
+                    quiet, {"action": ["prepare"], "network": ["threads"]},
+                )
+            self.assertIn("network=threads", quiet.location)
+            blocked = FakeHandler()
+            with patch("server.start_prepare", side_effect=AssertionError("prepare")):
+                server.Handler.handle_planner_settings(
+                    blocked, {"action": ["prepare"], "network": ["youtube"]},
+                )
+            self.assertIn("network=youtube", blocked.location)
+            started = FakeHandler()
+            with patch("server.start_prepare", return_value=True) as prepared:
+                server.Handler.handle_planner_settings(
+                    started, {"action": ["prepare"], "prepare_youtube": ["1"], "network": ["youtube"]},
+                )
+            self.assertTrue(prepared.called)
+            self.assertIn("network=youtube", started.location)
+            move_day = (datetime.now(server.IST) + timedelta(days=6)).date().isoformat()
+            moved = FakeHandler()
+            with patch.object(server.WAKE, "set") as woken:
+                server.Handler.handle_planner_settings(
+                    moved,
+                    {"action": ["move"], "post_id": [str(gram_id)], "day": [move_day], "network": ["instagram"]},
+                )
+                woken.assert_not_called()
+            self.assertIn("network=instagram", moved.location)
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.read_setting(db, "slots", north_id), "09:00")
+                self.assertEqual(server.read_setting(db, "prepare_networks", north_id), "youtube")
+                self.assertEqual(
+                    server.read_setting(db, "planner_notice", north_id),
+                    "Choose Facebook, Instagram, or YouTube.",
+                )
+                server.state_set(db, "account_id", str(channel_id))
+            finally:
+                db.close()
+
+            connections = FakeHandler(path="/connections")
+            server.Handler.do_GET(connections)
+            self.assertEqual(connections.status, 200)
+            self.assertIsNone(connections.location)
+            self.assertNotIn('class="network-strip"', connections.html)
+            self.assertNotIn("Threads", connections.html)
+            self.assertIn(f'value="{north_id}" selected', connections.html)
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.selected_account_id(db), channel_id)
+            finally:
+                db.close()
+            adopted = FakeHandler(path=f"/schedule?post={face_id}&view=month")
+            server.Handler.do_GET(adopted)
+            self.assertEqual(adopted.status, 302)
+            self.assertEqual(adopted.location, f"/schedule?post={face_id}&view=month&network=youtube")
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.selected_account_id(db), north_id)
+                server.state_set(db, "account_id", str(channel_id))
+            finally:
+                db.close()
+            explicit = FakeHandler(path="/?network=all")
+            server.Handler.do_GET(explicit)
+            self.assertEqual(explicit.status, 302)
+            self.assertEqual(explicit.location, "/?network=all")
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.selected_account_id(db), north_id)
+                server.state_set(db, "account_id", str(channel_id))
+            finally:
+                db.close()
+            opened = FakeHandler(path="/")
+            server.Handler.do_GET(opened)
+            self.assertEqual(opened.status, 302)
+            self.assertEqual(opened.location, "/?network=youtube")
+            landed = FakeHandler(path="/?network=youtube")
+            server.Handler.do_GET(landed)
+            self.assertEqual(landed.status, 200)
+            self.assertIn("North Channel · @north", landed.html)
+            self.assertIn(f'value="{north_id}" selected', landed.html)
+            db = server.connect_db()
+            try:
+                self.assertEqual(server.selected_account_id(db), north_id)
+                linked_id = server.save_external_login(
+                    db, "linkedin", "li-person-9", "Lia Linked", "", "li-access", None,
+                )
+                server.state_set(db, "account_id", str(linked_id))
+            finally:
+                db.close()
+            wall = FakeHandler(path="/")
+            with patch("server.fetch_analytics", side_effect=AssertionError("fetch")):
+                server.Handler.do_GET(wall)
+                refresh = FakeHandler()
+                server.Handler.handle_refresh(refresh, {})
+            self.assertIn("not built yet", wall.html)
+            self.assertNotIn('class="network-strip"', wall.html)
+            self.assertEqual(refresh.location, "/")
+
+    def test_refresh_loads_youtube_subscribers_views_and_recent_videos(self):
+        north = {
+            "id": "page-north",
+            "name": "North",
+            "access_token": "token-north",
+            "instagram_business_account": {"id": "ig-north", "username": "north"},
+        }
+        calls = []
+
+        def fake_get(url, token, params=None):
+            calls.append((url, token, dict(params or {})))
+            self.assertEqual(token, "ya-access")
+            self.assertNotIn("mine", params or {})
+            if url.endswith("/channels"):
+                self.assertEqual(params["id"], "UCNORTH")
+                self.assertIn("statistics", params["part"])
+                return {
+                    "items": [{
+                        "id": "UCNORTH",
+                        "statistics": {
+                            "subscriberCount": "4321",
+                            "viewCount": "987654",
+                            "videoCount": "17",
+                            "hiddenSubscriberCount": True,
+                        },
+                        "contentDetails": {"relatedPlaylists": {"uploads": "UUNORTH"}},
+                    }],
+                }
+            if url.endswith("/playlistItems"):
+                self.assertEqual(params["playlistId"], "UUNORTH")
+                self.assertEqual(params["maxResults"], "6")
+                return {"items": [{"contentDetails": {"videoId": "abcdefghijk"}, "snippet": {"title": "North reel"}}]}
+            if url.endswith("/videos"):
+                self.assertEqual(params["id"], "abcdefghijk")
+                return {
+                    "items": [{
+                        "id": "abcdefghijk",
+                        "snippet": {
+                            "title": "North reel",
+                            "publishedAt": "2026-10-02T12:00:00+00:00",
+                            "thumbnails": {"high": {"url": "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}},
+                        },
+                        "statistics": {"viewCount": "15", "likeCount": "3", "commentCount": "1"},
+                    }],
+                }
+            if "youtubeanalytics.googleapis.com" in url:
+                self.assertEqual(params["ids"], "channel==UCNORTH")
+                start, end = server.youtube_report_dates()
+                self.assertEqual(params["startDate"], start)
+                self.assertEqual(params["endDate"], end)
+                if params.get("dimensions") == "video":
+                    self.assertEqual(params["filters"], "video==abcdefghijk")
+                    return {"rows": [["abcdefghijk", 9, 1.5, 12, 2, 1]]}
+                return {"rows": [[40, 3, 8]]}
+            raise AssertionError(url)
+
+        def fetch(_account):
+            return {"facebook": {"followers": 4, "views": 3, "errors": []}, "instagram": {"followers": 8, "views": 2, "errors": []}, "errors": []}
+
+        with isolated_app():
+            db = server.connect_db()
+            try:
+                north_id = server.save_connection(db, north, "token-north", None)
+                server.save_external_login(db, "youtube", "UCNORTH", "North Channel", "north", "ya-access", None)
+            finally:
+                db.close()
+            refreshed = FakeHandler()
+            with patch("server.fetch_analytics", side_effect=fetch), patch("server.bearer_get", side_effect=fake_get), patch(
+                "server.refresh_delivery_counts"
+            ), patch("server.graph", side_effect=AssertionError("graph")), patch(
+                "server.cache_picture", return_value="0123456789abcdef0123.jpg",
+            ) as cached:
+                server.Handler.handle_refresh(refreshed, {"network": ["youtube"]})
+            self.assertEqual(refreshed.location, "/?network=youtube")
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(cached.call_args.args[1], "youtube:abcdefghijk")
+            self.assertTrue(str(cached.call_args.args[0]).startswith("https://i.ytimg.com/"))
+            db = server.connect_db()
+            try:
+                stored = json.loads(db.execute("SELECT payload_json, fetched_at FROM metric_snapshot WHERE id = ?", (north_id,)).fetchone()["payload_json"])
+                fetched_at = db.execute("SELECT fetched_at FROM metric_snapshot WHERE id = ?", (north_id,)).fetchone()["fetched_at"]
+                prior = (server.parse_iso(fetched_at) - timedelta(days=8)).isoformat()
+                db.execute(
+                    "INSERT INTO metric_point (fetched_at, network, followers, views, account_id) VALUES (?, ?, ?, ?, ?)",
+                    (prior, "youtube", 4000, 900000, north_id),
+                )
+                point = db.execute(
+                    "SELECT followers, views FROM metric_point WHERE account_id = ? AND network = 'youtube' AND fetched_at != ? ",
+                    (north_id, prior),
+                ).fetchone()
+                db.commit()
+            finally:
+                db.close()
+            self.assertEqual(stored["facebook"]["followers"], 4)
+            self.assertEqual(stored["youtube"]["followers"], 4321)
+            self.assertEqual(stored["youtube"]["views"], 987654)
+            self.assertEqual(stored["youtube"]["posts"][0]["caption"], "North reel")
+            self.assertEqual(point["followers"], 4321)
+            self.assertEqual(point["views"], 987654)
+            youtube = FakeHandler(path="/?network=youtube")
+            server.Handler.do_GET(youtube)
+            self.assertIn("North Channel · @north", youtube.html)
+            self.assertIn("<span>Subscribers</span><strong>4,321</strong>", youtube.html)
+            self.assertIn("<span>Channel views</span><strong>987,654</strong>", youtube.html)
+            self.assertIn("<span>Videos</span><strong>17</strong>", youtube.html)
+            self.assertIn("Channel views are the lifetime total, not the last 30 days.", youtube.html)
+            self.assertIn("YouTube hides this subscriber count on the public channel.", youtube.html)
+            self.assertIn("Best recent", youtube.html)
+            self.assertNotIn("Recent videos", youtube.html)
+            self.assertIn("North reel", youtube.html)
+            self.assertIn('src="/thumbs/0123456789abcdef0123.jpg"', youtube.html)
+            self.assertIn("<span>Views, 30 days</span><strong>40</strong>", youtube.html)
+            self.assertIn("<span>Avg watch</span><strong>12s</strong>", youtube.html)
+            self.assertIn("<span>Watch time</span><strong>1m 30s</strong>", youtube.html)
+            self.assertIn("<span>Shares</span><strong>2</strong>", youtube.html)
+            self.assertIn("<span>Follows</span><strong>1</strong>", youtube.html)
+            self.assertIn("https://www.youtube.com/watch?v=abcdefghijk", youtube.html)
+            self.assertIn("+321 vs last week", youtube.html)
+            self.assertIn("Subscribers at each save.", youtube.html)
+            self.assertNotIn("YouTube numbers are not loaded yet.", youtube.html)
+            self.assertNotIn("Send thank-you replies", youtube.html)
+            self.assertNotIn("UCNORTH", youtube.html)
+            self.assertNotIn("UUNORTH", youtube.html)
+            self.assertNotIn("ya-access", youtube.html)
+            self.assertNotIn("Last 30 days", youtube.html)
+            home = FakeHandler(path="/?network=all")
+            server.Handler.do_GET(home)
+            self.assertIn("<span>YouTube subscribers</span><strong>4,321</strong>", home.html)
+            self.assertIn("+321 vs last week", home.html)
+            self.assertNotIn("987,654", home.html)
+            self.assertNotIn("Channel views", home.html)
+            self.assertNotIn("North reel", home.html)
+            self.assertNotIn("Views, 30 days", home.html)
+            self.assertNotIn("YouTube numbers are not loaded yet.", home.html)
+            self.assertNotIn('stroke="#ff0033"', home.html)
+
+            def analytics_refused(url, token, params=None):
+                if "youtubeanalytics.googleapis.com" in url:
+                    raise RuntimeError("Request had insufficient authentication scopes.")
+                return fake_get(url, token, params)
+
+            noted = FakeHandler()
+            with patch("server.fetch_analytics", side_effect=fetch), patch("server.bearer_get", side_effect=analytics_refused), patch(
+                "server.refresh_delivery_counts"
+            ), patch("server.graph", side_effect=AssertionError("graph")), patch(
+                "server.cache_picture", return_value="0123456789abcdef0123.jpg",
+            ):
+                server.Handler.handle_refresh(noted, {"network": ["youtube"]})
+            db = server.connect_db()
+            try:
+                noted_payload = json.loads(
+                    db.execute("SELECT payload_json FROM metric_snapshot WHERE id = ?", (north_id,)).fetchone()["payload_json"]
+                )
+            finally:
+                db.close()
+            self.assertEqual(noted_payload["youtube"]["followers"], 4321)
+            self.assertEqual(noted_payload["youtube"]["analytics_note"], "Reconnect YouTube to load watch time.")
+            self.assertEqual(noted_payload["youtube"]["errors"], [])
+            noted_page = FakeHandler(path="/?network=youtube")
+            server.Handler.do_GET(noted_page)
+            self.assertIn("<span>Subscribers</span><strong>4,321</strong>", noted_page.html)
+            self.assertIn("Reconnect YouTube to load watch time.", noted_page.html)
+            self.assertNotIn("allow View your YouTube account", noted_page.html)
+            raw_api = (
+                "YouTube Analytics API has not been used in project 123 before or it is disabled. "
+                "Enable it by visiting https://console.developers.google.com/apis/api/youtubeanalytics.googleapis.com/ then retry."
+            )
+            self.assertEqual(
+                server.youtube_public_error(raw_api, "analytics"),
+                "Turn on the YouTube Analytics API, then refresh.",
+            )
+            self.assertNotIn("123", server.youtube_public_error(raw_api, "analytics"))
+
+            def refused(_url, _token, _params=None):
+                raise RuntimeError("Request had insufficient authentication scopes.")
+
+            failed = FakeHandler()
+            with patch("server.fetch_analytics", side_effect=fetch), patch("server.bearer_get", side_effect=refused), patch(
+                "server.refresh_delivery_counts"
+            ), patch("server.graph", side_effect=AssertionError("graph")):
+                server.Handler.handle_refresh(failed, {"network": ["youtube"]})
+            self.assertEqual(failed.location, "/?network=youtube")
+            db = server.connect_db()
+            try:
+                again = json.loads(db.execute("SELECT payload_json FROM metric_snapshot WHERE id = ?", (north_id,)).fetchone()["payload_json"])
+            finally:
+                db.close()
+            self.assertEqual(again["facebook"]["followers"], 4)
+            self.assertEqual(again["youtube"]["errors"], ["Reconnect YouTube and allow View your YouTube account."])
+            broken = FakeHandler(path="/?network=youtube")
+            server.Handler.do_GET(broken)
+            self.assertIn("Reconnect YouTube and allow View your YouTube account.", broken.html)
+            self.assertNotIn("insufficient authentication scopes", broken.html)
+            self.assertNotIn("4,321", broken.html)
+            self.assertNotIn("ya-access", broken.html)
+
+    def test_a_youtube_video_uploads_when_it_is_due(self):
+        db = memory_db()
+        page = {
+            "id": "page-north",
+            "name": "North",
+            "access_token": "token-north",
+            "instagram_business_account": {"id": "ig-north", "username": "north"},
+        }
+        plain = {"id": "page-plain", "name": "Plain", "access_token": "token-plain"}
+        north_id = server.save_connection(db, page, "token-north", None)
+        plain_id = server.save_connection(db, plain, "token-plain", None)
+        server.save_external_login(db, "youtube", "UCNORTH", "North Channel", "north", "ya-access", None)
+        self.assertEqual(server.stored_prepare_networks(db, north_id, True, True), ["facebook", "instagram"])
+        picks = server.render_prepare_tools("", None, has_youtube=True)
+        self.assertIn('name="prepare_youtube" value="1"', picks)
+        self.assertNotIn('name="prepare_youtube" value="1" checked', picks)
+        self.assertIn("YouTube uploads the video when its time arrives.", picks)
+        self.assertNotIn('value="0"', picks)
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(microsecond=0).isoformat()
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        video = b"0123456789abcdef0123456789abcdef"
+        calls = []
+
+        def exchange(request, timeout=120):
+            calls.append(request.get_method())
+            if request.get_method() == "POST":
+                self.assertIn("uploadType=resumable", request.full_url)
+                self.assertNotIn("ya-access", request.full_url)
+                self.assertEqual(request.get_header("Authorization"), "Bearer ya-access")
+                self.assertEqual(request.get_header("X-upload-content-type"), "video/mp4")
+                self.assertEqual(request.get_header("X-upload-content-length"), str(len(video)))
+                body = json.loads(request.data.decode())
+                self.assertEqual(body["snippet"]["title"], "Hook line")
+                self.assertEqual(body["snippet"]["description"], "Caption line")
+                self.assertEqual(body["snippet"]["tags"], ["one", "two"])
+                self.assertEqual(body["snippet"]["categoryId"], "22")
+                self.assertEqual(body["status"]["privacyStatus"], "public")
+                self.assertIs(body["status"]["selfDeclaredMadeForKids"], False)
+                return 200, {"location": "https://upload.example/put"}, b""
+            self.assertEqual(request.full_url, "https://upload.example/put")
+            self.assertEqual(request.get_header("Content-length"), str(len(video)))
+            self.assertEqual(request.data.read(), video)
+            return 200, {}, json.dumps({"id": "abcdefghijk"}).encode()
+
+        with temp_media() as media:
+            (media / "abcdabcdabcdabcd.mp4").write_bytes(video)
+            (media / "bbbbbbbbbbbbbbbb.mp4").write_bytes(b"short")
+            post_id = server.insert_post(
+                db, "Caption line", "abcdabcdabcdabcd.mp4", "video", None, ["youtube"], past,
+                status="queued", hook="Hook line", tags="one, two", account_id=north_id,
+            )
+            with patch("server.open_exchange", side_effect=exchange):
+                server.publish_claimed(db, post_id)
+            self.assertEqual(calls, ["POST", "PUT"])
+            self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()["status"], "published")
+            delivery = db.execute(
+                "SELECT status, remote_id FROM delivery WHERE post_id = ? AND network = 'youtube'",
+                (post_id,),
+            ).fetchone()
+            self.assertEqual(delivery["status"], "published")
+            self.assertEqual(delivery["remote_id"], "abcdefghijk")
+            with patch("server.open_exchange", side_effect=AssertionError("again")):
+                server.publish_claimed(db, post_id)
+            db.execute("UPDATE post SET status = 'queued' WHERE id = ?", (post_id,))
+            db.execute(
+                "UPDATE delivery SET status = 'queued' WHERE post_id = ? AND network = 'youtube'",
+                (post_id,),
+            )
+            db.commit()
+            with patch("server.open_exchange", side_effect=AssertionError("again")):
+                server.publish_claimed(db, post_id)
+            self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()["status"], "published")
+
+            missing = server.insert_post(
+                db, "Gone", "eeeeeeeeeeeeeeee.mp4", "video", None, ["youtube"], past,
+                status="queued", account_id=north_id,
+            )
+            with patch("server.open_exchange", side_effect=AssertionError("upload")):
+                server.publish_claimed(db, missing)
+            failed = db.execute(
+                "SELECT status, error FROM delivery WHERE post_id = ? AND network = 'youtube'",
+                (missing,),
+            ).fetchone()
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["error"], "YouTube needs the video file.")
+            self.assertEqual(db.execute("SELECT status FROM post WHERE id = ?", (missing,)).fetchone()["status"], "failed")
+
+            empty = server.insert_post(
+                db, "Empty", "bbbbbbbbbbbbbbbb.mp4", "video", None, ["youtube"], past,
+                status="queued", account_id=north_id,
+            )
+            with patch("server.open_exchange", side_effect=AssertionError("upload")):
+                server.publish_claimed(db, empty)
+            empty_row = db.execute(
+                "SELECT error FROM delivery WHERE post_id = ? AND network = 'youtube'",
+                (empty,),
+            ).fetchone()
+            self.assertEqual(empty_row["error"], "That video is empty or larger than 100 MB.")
+
+            refused_id = server.insert_post(
+                db, "Scope", "abcdabcdabcdabcd.mp4", "video", None, ["youtube"], past,
+                status="queued", account_id=north_id,
+            )
+
+            def scope_refused(request, timeout=120):
+                self.assertEqual(request.get_method(), "POST")
+                return 403, {}, b'{"error":{"message":"Request had insufficient authentication scopes."}}'
+
+            with patch("server.open_exchange", side_effect=scope_refused):
+                server.publish_claimed(db, refused_id)
+            scope_row = db.execute(
+                "SELECT error FROM delivery WHERE post_id = ? AND network = 'youtube'",
+                (refused_id,),
+            ).fetchone()
+            self.assertEqual(scope_row["error"], "Reconnect YouTube and allow uploading videos.")
+            self.assertNotIn("ya-access", scope_row["error"])
+
+            lonely = server.insert_post(
+                db, "No channel", "abcdabcdabcdabcd.mp4", "video", None, ["youtube"], past,
+                status="queued", account_id=plain_id,
+            )
+            with patch("server.open_exchange", side_effect=AssertionError("upload")):
+                server.publish_claimed(db, lonely)
+            lonely_row = db.execute(
+                "SELECT error FROM delivery WHERE post_id = ? AND network = 'youtube'",
+                (lonely,),
+            ).fetchone()
+            self.assertEqual(lonely_row["error"], "YouTube is not connected yet.")
+
+        mixed = server.insert_post(
+            db, "Both", None, "video", None, ["facebook", "youtube"], past,
+            status="queued", account_id=north_id,
+        )
+        server.mark_delivery(db, mixed, "facebook", "published", remote_id="fb1")
+        server.mark_delivery(db, mixed, "youtube", "failed", error="YouTube did not confirm the upload.")
+        self.assertEqual(server.sync_post_status(db, mixed), "failed")
+        self.assertTrue(server.retry_post(db, mixed))
+        again = {
+            row["network"]: row["status"]
+            for row in db.execute("SELECT network, status FROM delivery WHERE post_id = ?", (mixed,))
+        }
+        self.assertEqual(again["facebook"], "published")
+        self.assertEqual(again["youtube"], "queued")
+
+        draft = server.insert_post(
+            db, "Later", None, "video", None, ["youtube"], future, status="draft", account_id=north_id,
+        )
+        blank = server.insert_post(
+            db, "None", None, "video", None, [], future, status="draft", account_id=north_id,
+        )
+        queued_ids, skipped = server.queue_drafts(db, [draft, blank], account_id=north_id)
+        self.assertEqual(queued_ids, [draft])
+        self.assertEqual(skipped[0]["error"], "Choose Facebook, Instagram, or YouTube.")
+        networks = db.execute(
+            "SELECT network FROM delivery WHERE post_id = ?",
+            (draft,),
+        ).fetchall()
+        self.assertEqual([item["network"] for item in networks], ["youtube"])
+
+    def test_a_transient_youtube_renewal_is_tried_again(self):
+        db = memory_db()
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat()
+        server.save_external_login(db, "youtube", "UCNORTH", "North Channel", "north", "ya-old", past, "ya-refresh")
+        row = db.execute("SELECT * FROM connection WHERE page_id = 'youtube:UCNORTH'").fetchone()
+        hour = datetime.now(server.IST).strftime("%Y-%m-%dT%H")
+        checked = "token_checked_on:youtube:UCNORTH"
+        calls = []
+
+        def boom(_platform, refresh):
+            calls.append(refresh)
+            raise RuntimeError("[Errno -3] Temporary failure in name resolution")
+
+        with patch("server.refresh_login_token", side_effect=boom):
+            notice = server.maybe_refresh_external(db, row)
+            server.maybe_refresh_external(db, row)
+        self.assertEqual(calls, ["ya-refresh", "ya-refresh"])
+        self.assertIn("Could not renew the YouTube login: [Errno -3] Temporary failure in name resolution.", notice)
+        self.assertIn(". It expires ", notice)
+        self.assertNotEqual(server.state_get(db, checked), hour)
+        self.assertIn("name resolution", server.state_get(db, server.external_notice_key(row)))
+
+        def refused(_platform, _refresh):
+            raise RuntimeError("invalid_grant")
+
+        with patch("server.refresh_login_token", side_effect=refused):
+            stuck = server.maybe_refresh_external(db, row)
+        self.assertIn("invalid_grant.", stuck)
+        self.assertEqual(server.state_get(db, checked), hour)
+        with patch("server.refresh_login_token", side_effect=AssertionError("again")):
+            self.assertEqual(server.maybe_refresh_external(db, row), stuck)
+
+        server.state_set(db, checked, hour)
+        server.set_external_notice(db, [row], notice)
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0).isoformat()
+
+        def renewed(_platform, _refresh):
+            return "ya-new", future, "ya-refresh"
+
+        with patch("server.refresh_login_token", side_effect=renewed):
+            self.assertIsNone(server.maybe_refresh_external(db, row))
+        fresh = db.execute("SELECT user_token, user_token_expires_at FROM connection WHERE page_id = 'youtube:UCNORTH'").fetchone()
+        self.assertEqual(fresh["user_token"], "ya-new")
+        self.assertEqual(fresh["user_token_expires_at"], future)
+        self.assertEqual(server.state_get(db, server.external_notice_key(row)), "")
+        self.assertEqual(server.state_get(db, checked), hour)
 
 
 if __name__ == "__main__":

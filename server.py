@@ -45,6 +45,10 @@ THUMB_LOCK = threading.Lock()
 MAX_THUMB = 2 * 1024 * 1024
 IST = ZoneInfo("Asia/Kolkata")
 MAX_UPLOAD = 100 * 1024 * 1024
+# Instagram rejects a Story video outside these bounds. A Reel can be longer.
+STORY_MIN_SECONDS = 3
+STORY_MAX_SECONDS = 60
+STORY_MAX_BYTES = 100 * 1024 * 1024
 CAPTION_LIMIT = 2200
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
@@ -161,7 +165,10 @@ ENV = load_env(ENV_PATH)
 
 def scrub(text):
     cleaned = re.sub(r"(access_token=)[^&\s\"']+", r"\1[redacted]", str(text))
+    cleaned = re.sub(r"(refresh_token=)[^&\s\"']+", r"\1[redacted]", cleaned)
+    cleaned = re.sub(r"(client_secret=)[^&\s\"']+", r"\1[redacted]", cleaned)
     cleaned = re.sub(r"\bEAA[A-Za-z0-9]+", "[redacted]", cleaned)
+    cleaned = re.sub(r"\bya29\.[A-Za-z0-9_\-]+", "[redacted]", cleaned)
     return cleaned[:500]
 
 
@@ -251,7 +258,7 @@ def validate_compose(caption, networks, media_kind, public_image_url, has_instag
     if not networks:
         errors.append("Choose Facebook, Instagram, or both.")
     if "instagram" in networks and not has_instagram:
-        errors.append("Instagram is not connected. Reconnect and pick the Page that has the professional account.")
+        errors.append("Instagram is not connected. Add the Page that has the professional account from Connections.")
     if len(text) > CAPTION_LIMIT:
         errors.append(f"Caption is longer than {CAPTION_LIMIT} characters.")
     if public_image_url and not reachable_https(public_image_url):
@@ -465,14 +472,20 @@ def init_schema(connection):
             user_token TEXT NOT NULL,
             user_token_expires_at TEXT,
             updated_at TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 1
+            active INTEGER NOT NULL DEFAULT 1,
+            fb_user_id TEXT NOT NULL DEFAULT '',
+            fb_user_name TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT 'facebook',
+            refresh_token TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS pending_login (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             user_token TEXT NOT NULL,
             user_token_expires_at TEXT,
             pages_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            fb_user_id TEXT NOT NULL DEFAULT '',
+            fb_user_name TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS post (
             id INTEGER PRIMARY KEY,
@@ -515,6 +528,28 @@ def init_schema(connection):
             views INTEGER,
             interactions INTEGER,
             reach INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS post_stat (
+            id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            network TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            posted_at TEXT NOT NULL DEFAULT '',
+            caption TEXT NOT NULL DEFAULT '',
+            link TEXT NOT NULL DEFAULT '',
+            views INTEGER,
+            reach INTEGER,
+            likes INTEGER,
+            comments INTEGER,
+            saves INTEGER,
+            shares INTEGER,
+            avg_watch_ms INTEGER,
+            watch_ms INTEGER,
+            skip_rate REAL,
+            follows INTEGER,
+            media_kind TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL,
+            UNIQUE(account_id, network, remote_id)
         );
         CREATE TABLE IF NOT EXISTS app_state (
             key TEXT PRIMARY KEY,
@@ -561,10 +596,19 @@ def init_schema(connection):
     ensure_column(connection, "post", "frame_ms", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "post", "cover_ms", "INTEGER")
     ensure_column(connection, "post", "frame_hash", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "post", "trial", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "post", "comment_ask", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "post", "ask_comment", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(connection, "delivery", "likes", "INTEGER")
     ensure_column(connection, "delivery", "comments", "INTEGER")
     ensure_column(connection, "delivery", "views", "INTEGER")
     ensure_column(connection, "connection", "active", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "connection", "fb_user_id", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "connection", "fb_user_name", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "connection", "platform", "TEXT NOT NULL DEFAULT 'facebook'")
+    ensure_column(connection, "connection", "refresh_token", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "pending_login", "fb_user_id", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "pending_login", "fb_user_name", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "post", "account_id", "INTEGER NOT NULL DEFAULT 1")
     ensure_column(connection, "hashtag_set", "account_id", "INTEGER NOT NULL DEFAULT 1")
     ensure_column(connection, "metric_point", "account_id", "INTEGER NOT NULL DEFAULT 1")
@@ -620,29 +664,236 @@ def load_connection(db, account_id=None):
     if account_id is None:
         account_id = selected_account_id(db)
     if account_id is None:
-        return db.execute("SELECT * FROM connection WHERE id = 1").fetchone()
+        return None
     return db.execute("SELECT * FROM connection WHERE id = ?", (account_id,)).fetchone()
 
 
-def save_connection(db, page, user_token, user_expiry, activate=True):
-    """Save one Page from this login. Other Pages stay. The id follows the Page."""
+def row_value(row, key, default=None):
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        if key in row.keys():
+            value = row[key]
+            return default if value is None else value
+    except (AttributeError, IndexError, TypeError):
+        return default
+    return default
+
+
+def login_group(row):
+    """One Facebook person. Rows saved before a person id existed share the original group."""
+    text = str(row_value(row, "fb_user_id", "") or "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", text):
+        return "original"
+    return text
+
+
+EXTERNAL_PLATFORMS = frozenset({"youtube", "linkedin", "x"})
+PLATFORM_LABELS = {"facebook": "Facebook", "youtube": "YouTube", "linkedin": "LinkedIn", "x": "X"}
+
+
+def account_platform(row):
+    """A row saved before this column existed is a Facebook Page."""
+    text = str(row_value(row, "platform", "") or "").strip().lower()
+    if text in EXTERNAL_PLATFORMS:
+        return text
+    return "facebook"
+
+
+def platform_label(platform):
+    return PLATFORM_LABELS.get(platform, "Facebook")
+
+
+NETWORK_CHOICES = ("all", "instagram", "facebook", "youtube", "threads")
+NETWORK_LABELS = {
+    "all": "All",
+    "instagram": "Instagram",
+    "facebook": "Facebook",
+    "youtube": "YouTube",
+    "threads": "Threads",
+}
+
+
+def clean_network(value):
+    text = str(value or "").strip().lower()
+    if text in NETWORK_CHOICES:
+        return text
+    return "all"
+
+
+def account_handle(row):
+    """Instagram username, or a YouTube custom URL, compared without case or @."""
+    return " ".join(str(row_value(row, "ig_username", "") or "").split()).lstrip("@").casefold()
+
+
+def display_handle(row):
+    return " ".join(str(row_value(row, "ig_username", "") or "").split()).lstrip("@")
+
+
+def matching_creator(rows, channel):
+    """The Facebook Page whose Instagram username equals this channel's handle."""
+    if account_platform(channel) != "youtube":
+        return None
+    handle = account_handle(channel)
+    if not handle:
+        return None
+    for row in rows or []:
+        if account_platform(row) == "facebook" and account_handle(row) == handle:
+            return row
+    return None
+
+
+def creator_channel(rows, creator):
+    handle = account_handle(creator)
+    if not handle or account_platform(creator) != "facebook":
+        return None
+    for row in rows or []:
+        if account_platform(row) != "youtube":
+            continue
+        if int(row_value(row, "active", 1) or 0) != 1:
+            continue
+        if account_handle(row) == handle:
+            return row
+    return None
+
+
+def resolve_creator(db):
+    """The Facebook Page on screen, and the row the menu last stored.
+
+    A YouTube channel belongs to the Page whose Instagram username matches the
+    channel handle. LinkedIn, X, and an unmatched channel have no creator.
+    """
+    opened = load_connection(db)
+    if opened is None:
+        return None, None
+    if account_platform(opened) == "facebook":
+        return opened, opened
+    if account_platform(opened) != "youtube":
+        return None, opened
+    creator = matching_creator(list_accounts(db, active_only=True), opened)
+    if creator is None:
+        return None, opened
+    return creator, opened
+
+
+def remember_creator(db, creator, opened):
+    """Keep the menu on the Facebook Page when a matching channel was opened."""
+    if creator is None or opened is None:
+        return False
+    if int(row_value(creator, "id", 0) or 0) == int(row_value(opened, "id", 0) or 0):
+        return False
+    if account_platform(opened) != "youtube":
+        return False
+    state_set(db, "account_id", str(int(creator["id"])))
+    return True
+
+
+def query_network(query):
+    query = query or {}
+    if "network" not in query:
+        return ""
+    return clean_network((query.get("network") or [""])[0])
+
+
+def posted_network(fields):
+    raw = ((fields or {}).get("network") or [""])[0].strip().lower()
+    if raw in NETWORK_CHOICES:
+        return raw
+    return ""
+
+
+def hidden_network(network):
+    if network in NETWORK_CHOICES:
+        return f'<input type="hidden" name="network" value="{network}">'
+    return ""
+
+
+def home_after(fields):
+    raw = posted_network(fields)
+    if raw:
+        return "/?network=" + raw
+    return "/"
+
+
+def adopted_location(page, query):
+    query = query or {}
+    if "network" in query:
+        network = clean_network((query.get("network") or [""])[0])
+    else:
+        network = "youtube"
+    if page == "home":
+        return "/?network=" + network
+    post_id = (query.get("post") or [""])[0]
+    return schedule_href(
+        post_id if str(post_id).isdigit() else None,
+        month=(query.get("view") or [""])[0] == "month",
+        network=network,
+    )
+
+
+def token_checked_key(group):
+    return f"token_checked_on:{group}"
+
+
+def token_notice_key(group):
+    return f"token_notice:{group}"
+
+
+def adopt_legacy_token_check(db):
+    """A check already stored for today stays on the original login."""
+    today = datetime.now(IST).date().isoformat()
+    if state_get(db, "token_checked_on") != today:
+        return
+    if state_get(db, token_checked_key("original")) == today:
+        return
+    state_set(db, token_checked_key("original"), today)
+    legacy = state_get(db, "token_notice") or ""
+    if legacy and not state_get(db, token_notice_key("original")):
+        state_set(db, token_notice_key("original"), legacy)
+
+
+def set_login_notice(db, group, text):
+    stored = text or ""
+    state_set(db, token_notice_key(group), stored)
+    if group == "original":
+        state_set(db, "token_notice", stored)
+
+
+def login_notice(db, row):
+    group = login_group(row)
+    notice = state_get(db, token_notice_key(group)) or ""
+    if notice:
+        return notice
+    if group == "original":
+        return state_get(db, "token_notice") or ""
+    return ""
+
+
+def save_connection(db, page, user_token, user_expiry, activate=True, fb_user_id="", fb_user_name=""):
+    """Save one Page from this login. The token stays on this Page. The id follows the Page."""
     instagram = page.get("instagram_business_account") or {}
     moment = now_iso()
     if activate:
         db.execute("DELETE FROM pending_login")
     existing = db.execute(
-        "SELECT id FROM connection WHERE page_id = ?",
+        "SELECT id, fb_user_id, fb_user_name FROM connection WHERE page_id = ?",
         (str(page["id"]),),
     ).fetchone()
-    fields = (
-        page.get("name") or "",
-        page.get("access_token") or "",
-        instagram.get("id"),
-        instagram.get("username"),
-        user_token,
-        user_expiry,
-        moment,
-    )
+    if str(fb_user_id or "").strip():
+        stored_id = str(fb_user_id).strip()
+        stored_name = " ".join(str(fb_user_name or "").split())[:80]
+    elif existing is not None:
+        stored_id = existing["fb_user_id"] or ""
+        stored_name = existing["fb_user_name"] or ""
+    else:
+        stored_id = ""
+        stored_name = ""
+    page_name = page.get("name") or ""
+    page_token = page.get("access_token") or ""
+    ig_user_id = instagram.get("id")
+    ig_username = instagram.get("username")
     if existing:
         account_id = existing["id"]
         active_sql = ", active = 1" if activate else ""
@@ -650,30 +901,30 @@ def save_connection(db, page, user_token, user_expiry, activate=True):
             f"""
             UPDATE connection SET
                 page_name = ?, page_token = ?, ig_user_id = ?, ig_username = ?,
-                user_token = ?, user_token_expires_at = ?, updated_at = ?{active_sql}
+                user_token = ?, user_token_expires_at = ?, updated_at = ?,
+                fb_user_id = ?, fb_user_name = ?{active_sql}
             WHERE id = ?
             """,
-            (*fields, account_id),
+            (
+                page_name, page_token, ig_user_id, ig_username,
+                user_token, user_expiry, moment, stored_id, stored_name, account_id,
+            ),
         )
     else:
         cursor = db.execute(
             """
             INSERT INTO connection (
                 page_id, page_name, page_token, ig_user_id, ig_username,
-                user_token, user_token_expires_at, updated_at, active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                user_token, user_token_expires_at, updated_at, active,
+                fb_user_id, fb_user_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (str(page["id"]), *fields, 1 if activate else 0),
+            (
+                str(page["id"]), page_name, page_token, ig_user_id, ig_username,
+                user_token, user_expiry, moment, 1 if activate else 0, stored_id, stored_name,
+            ),
         )
         account_id = cursor.lastrowid
-    db.execute(
-        """
-        UPDATE connection
-        SET user_token = ?, user_token_expires_at = ?
-        WHERE id != ?
-        """,
-        (user_token, user_expiry, account_id),
-    )
     if state_get(db, "legacy_account") is None:
         state_set(db, "legacy_account", str(account_id))
     if state_get(db, "account_id") is None:
@@ -692,6 +943,56 @@ def fetch_pages(user_token):
         },
     )
     return payload.get("data") or []
+
+
+def fetch_facebook_user(user_token):
+    """The Facebook person's id and name. The id is stored and is not shown."""
+    payload = graph("me", {"fields": "id,name", "access_token": user_token})
+    user_id = str(payload.get("id") or "").strip()
+    name = " ".join(str(payload.get("name") or "").split())[:80]
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", user_id):
+        raise RuntimeError("Meta did not name this Facebook login.")
+    return user_id, name
+
+
+def pages_for_login(rows, pages, group):
+    """Pages this login may tick. Another login's Pages stay out of the list."""
+    shown = []
+    for page in pages or []:
+        owner = None
+        for row in rows or []:
+            if str(row_value(row, "page_id", "")) == str(page.get("id")):
+                owner = row
+                break
+        if owner is not None and login_group(owner) not in {group, "original"}:
+            continue
+        shown.append(page)
+    return shown
+
+
+def prechecked_page_ids(rows, shown, group):
+    shown_ids = {str(page.get("id")) for page in shown}
+    owned = [row for row in rows or [] if login_group(row) == group]
+    if not owned:
+        return shown_ids
+    ticked = set()
+    for row in owned:
+        if int(row_value(row, "active", 1) or 0) != 1:
+            continue
+        page_id = str(row_value(row, "page_id", ""))
+        if page_id in shown_ids:
+            ticked.add(page_id)
+    return ticked
+
+
+def login_needs_choice(rows, shown, group):
+    """A checkbox list is only for a Page this login does not already own."""
+    owned = {
+        str(row_value(row, "page_id", ""))
+        for row in rows or []
+        if login_group(row) == group
+    }
+    return any(str(page.get("id")) not in owned for page in shown or [])
 
 
 def state_get(db, key):
@@ -736,6 +1037,7 @@ ACCOUNT_KEYS = frozenset({
     "qc_face",
     "qc_quiet",
     "qc_caption",
+    "prepare_networks",
 })
 QC_CHECKS = (
     ("qc_duplicate", "Duplicate reel"),
@@ -834,12 +1136,22 @@ def bind_request_accounts():
         clear_account_bar()
 
 
-def account_label(row):
+def account_label(row, show_person=False):
+    platform = account_platform(row)
     name = (row.get("page_name") if isinstance(row, dict) else row["page_name"]) or "Page"
     username = (row.get("ig_username") if isinstance(row, dict) else row["ig_username"]) or ""
-    if username:
-        return f"{name} · @{username}"
-    return name
+    if platform == "youtube":
+        return f"{name} · YouTube"
+    if platform == "linkedin":
+        return f"{name} · LinkedIn"
+    if platform == "x":
+        return f"@{username} · X" if username else f"{name} · X"
+    label = f"{name} · @{username}" if username else name
+    if show_person:
+        person = " ".join(str(row_value(row, "fb_user_name", "") or "").split())
+        if person:
+            label = f"{label} · {person}"
+    return label
 
 
 def account_switch_html(title):
@@ -850,23 +1162,35 @@ def account_switch_html(title):
         nxt = "/schedule"
     elif title in {"Planning", "Schedule"}:
         nxt = "/schedule"
+    elif title == "Connections":
+        nxt = "/connections"
     else:
         nxt = "/"
     selected = getattr(_ACCOUNT_BAR, "selected_id", None)
-    options = []
+    facebook_rows = [row for row in accounts if account_platform(row) == "facebook"]
+    if not facebook_rows:
+        return ""
+    show_person = len({login_group(row) for row in facebook_rows}) > 1
+    highlight = selected
     for row in accounts:
-        label = account_label(row)
-        chosen = " selected" if row.get("id") == selected else ""
+        if row.get("id") == selected and account_platform(row) == "youtube":
+            creator = matching_creator(facebook_rows, row)
+            highlight = creator.get("id") if creator is not None else None
+            break
+    options = []
+    for row in facebook_rows:
+        label = account_label(row, show_person=show_person)
+        chosen = " selected" if highlight is not None and row.get("id") == highlight else ""
         options.append(
             f'<option value="{int(row["id"])}"{chosen}>{html.escape(label)}</option>'
         )
     return (
         '<form class="account-switch" method="post" action="/account">'
-        '<select name="account_id" aria-label="Account">'
+        '<select name="account_id" aria-label="Account" onchange="this.form.submit()">'
         + "".join(options)
         + "</select>"
         + f'<input type="hidden" name="next" value="{html.escape(nxt)}">'
-        + '<button type="submit">Open</button></form>'
+        + "</form>"
     )
 
 
@@ -1115,7 +1439,9 @@ def mark_delivery(db, post_id, network, status, remote_id=None, container_id=Non
 
 
 def sync_post_status(db, post_id):
-    rows = db.execute("SELECT status, error FROM delivery WHERE post_id = ?", (post_id,)).fetchall()
+    rows = db.execute("SELECT network, status, error FROM delivery WHERE post_id = ?", (post_id,)).fetchall()
+    # A Story is recorded beside the Reel. It does not decide whether the post went out.
+    rows = [row for row in rows if row["network"] in {"facebook", "instagram", "youtube"}]
     statuses = [row["status"] for row in rows]
     errors = [row["error"] for row in rows if row["error"]]
     if statuses and all(status == "published" for status in statuses):
@@ -1203,6 +1529,13 @@ def duplicate_post(db, post_id):
         account_id=owned,
     )
     copy_post_frames(row["id"], new_id, row["frame_ms"] if "frame_ms" in row.keys() else "")
+    question = row["comment_ask"] if "comment_ask" in row.keys() else ""
+    ask_flag = 1 if "ask_comment" in row.keys() and str(row["ask_comment"] or "0") == "1" else 0
+    db.execute(
+        "UPDATE post SET comment_ask = ?, ask_comment = ?, trial = '' WHERE id = ?",
+        (question or "", ask_flag, new_id),
+    )
+    db.commit()
     return new_id
 
 
@@ -1847,6 +2180,100 @@ def mix_into_media(video_path, audio_path, music_volume, video_volume):
     return stored, None
 
 
+def account_has_instagram(db, account_id):
+    """True or False for a saved Page. None when that account row does not exist."""
+    if account_id is None:
+        return None
+    row = db.execute(
+        "SELECT ig_user_id FROM connection WHERE id = ?",
+        (int(account_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    return bool(row["ig_user_id"])
+
+
+def account_has_youtube(db, account_id):
+    """True when this Page has a turned-on YouTube channel with the same handle."""
+    if account_id is None:
+        return False
+    row = load_connection(db, account_id)
+    if row is None:
+        return False
+    return creator_channel(list_accounts(db, active_only=True), row) is not None
+
+
+def network_choice_message(has_youtube=False):
+    if has_youtube:
+        return "Choose Facebook, Instagram, or YouTube."
+    return "Choose Facebook, Instagram, or both."
+
+
+def networks_from_fields(fields, instagram_key, facebook_key, has_instagram, youtube_key="", has_youtube=False):
+    chosen = []
+    if (fields.get(facebook_key) or ["0"])[-1] == "1":
+        chosen.append("facebook")
+    if has_instagram and (fields.get(instagram_key) or ["0"])[-1] == "1":
+        chosen.append("instagram")
+    if has_youtube and youtube_key and (fields.get(youtube_key) or ["0"])[-1] == "1":
+        chosen.append("youtube")
+    return chosen
+
+
+def stored_prepare_networks(db, account_id, has_instagram, has_youtube=False):
+    """Missing means both networks, or Facebook alone when this Page has no Instagram.
+
+    YouTube is not added until this Page saves it. A saved YouTube choice is
+    dropped when no matching channel is turned on.
+    """
+    raw = read_setting(db, "prepare_networks", account_id)
+    if raw is None:
+        if has_instagram is False:
+            return ["facebook"]
+        return ["facebook", "instagram"]
+    chosen = [item for item in raw.split(",") if item in {"facebook", "instagram", "youtube"}]
+    if has_instagram is False:
+        chosen = [item for item in chosen if item != "instagram"]
+    if not has_youtube:
+        chosen = [item for item in chosen if item != "youtube"]
+    return chosen
+
+
+def save_prepare_networks(db, fields, account_id, has_instagram, has_youtube=False):
+    chosen = networks_from_fields(
+        fields, "prepare_instagram", "prepare_facebook", has_instagram, "prepare_youtube", has_youtube,
+    )
+    write_setting(db, "prepare_networks", ",".join(chosen), account_id)
+    return chosen
+
+
+def set_draft_networks(db, post_id, networks, account_id=None):
+    """Change where a draft will go. A queued post stays as it was queued."""
+    if not str(post_id).isdigit():
+        return "Only a draft can change where it posts."
+    row = db.execute("SELECT status, account_id FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if row is None or row["status"] != "draft":
+        return "Only a draft can change where it posts."
+    if account_id is not None and int(row["account_id"] or 1) != int(account_id):
+        return "Only a draft can change where it posts."
+    stored = ",".join(networks)
+    if "instagram" in networks:
+        db.execute(
+            "UPDATE post SET networks = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
+            (stored, now_iso(), int(post_id)),
+        )
+    else:
+        db.execute(
+            """
+            UPDATE post SET networks = ?, trial = '', ask_comment = 0, updated_at = ?
+            WHERE id = ? AND status = 'draft'
+            """,
+            (stored, now_iso(), int(post_id)),
+        )
+    db.commit()
+    return None
+
+
 def make_reel_draft(db, filename, publish_at=None, account_id=None, avoid_tracks=None):
     if account_id is None:
         account_id = selected_account_id(db)
@@ -1898,8 +2325,11 @@ def make_reel_draft(db, filename, publish_at=None, account_id=None, avoid_tracks
             label = f"{label} · {SONG_FALLBACK}"
         if mode == "order":
             advance_track(db, music_root, account_id)
-    networks = ["facebook", "instagram"]
     owner = account_id or 1
+    has_youtube = account_has_youtube(db, owner)
+    networks = stored_prepare_networks(db, owner, account_has_instagram(db, owner), has_youtube)
+    if not networks:
+        return None, network_choice_message(has_youtube)
     post_id = insert_post(
         db,
         "",
@@ -1927,6 +2357,10 @@ def minute_key(moment):
 
 
 def placement_hours(labels, slots):
+    """Saved posting slots are the placement times. Better hours are only a fallback."""
+    saved = [item for item in (slots or []) if re.fullmatch(r"\d{2}:\d{2}", item)]
+    if saved:
+        return sorted(saved)
     found = []
     for label in labels or []:
         match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", str(label))
@@ -1935,8 +2369,6 @@ def placement_hours(labels, slots):
         clock = f"{int(match.group(1)):02d}:{match.group(2)}"
         if clock not in found:
             found.append(clock)
-    if not found:
-        found = [item for item in (slots or []) if re.fullmatch(r"\d{2}:\d{2}", item)]
     return sorted(found) or ["10:00", "18:00"]
 
 
@@ -1964,6 +2396,49 @@ def next_open_times(hours, taken, count, now=None):
             if len(found) >= count:
                 return found
     return found
+
+
+def move_post(db, post_id, day, account_id=None):
+    """Move a draft or queued post onto another day. The clock time stays."""
+    if not str(post_id).isdigit():
+        return "That post can no longer be changed."
+    if account_id is not None and not post_on_account(db, int(post_id), account_id):
+        return "That post can no longer be changed."
+    row = db.execute(
+        "SELECT id, status, publish_at, account_id FROM post WHERE id = ?",
+        (int(post_id),),
+    ).fetchone()
+    if row is None or row["status"] not in {"draft", "queued"}:
+        return "Only a draft or a queued post can be moved."
+    try:
+        target = datetime.strptime(str(day or ""), "%Y-%m-%d").date()
+    except ValueError:
+        return "Pick a day on the calendar."
+    current = parse_iso(row["publish_at"])
+    if current is None:
+        return "That post can no longer be changed."
+    local = current.astimezone(IST)
+    moved = datetime(target.year, target.month, target.day, local.hour, local.minute, tzinfo=IST)
+    if moved <= datetime.now(IST) + timedelta(minutes=1):
+        return "Pick a time that is still ahead."
+    key = minute_key(moved)
+    if key != minute_key(local):
+        owner = int(row["account_id"] or 1)
+        if key in taken_minutes(db, owner):
+            return "That minute is already used."
+        publish_at = moved.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        updated = db.execute(
+            """
+            UPDATE post SET publish_at = ?, updated_at = ?
+            WHERE id = ? AND status IN ('draft', 'queued')
+            """,
+            (publish_at, now_iso(), int(post_id)),
+        )
+        if updated.rowcount != 1:
+            db.rollback()
+            return "Only a draft or a queued post can be moved."
+        db.commit()
+    return None
 
 
 def taken_minutes(db, account_id=None):
@@ -2113,6 +2588,91 @@ def outgoing_caption(post):
 def instagram_caption(post):
     """Instagram caption without the hashtag block. Those go out as the first comment."""
     return combined_text(post_field(post, "hook", ""), post_field(post, "caption", ""))[:CAPTION_LIMIT]
+
+
+def trial_value(post):
+    value = str(post_field(post, "trial", "") or "").strip()
+    if value in {"manual", "performance"}:
+        return value
+    return ""
+
+
+def trial_label(post):
+    value = trial_value(post)
+    if value == "manual":
+        return "Trial"
+    if value == "performance":
+        return "Trial · shares if it does well"
+    return ""
+
+
+def trial_note(post):
+    value = trial_value(post)
+    if value == "manual":
+        text = "Trial on Instagram, until you share it in the app."
+    elif value == "performance":
+        text = "Trial on Instagram. Instagram can share it if it does well."
+    else:
+        return ""
+    if "facebook" in str(post_field(post, "networks", "") or "").split(","):
+        text += " Facebook still publishes a normal Reel."
+    return text
+
+
+def ask_comment_on(post):
+    return str(post_field(post, "ask_comment", 0) or "0") == "1"
+
+
+def clean_comment_ask(raw):
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.replace("#", "").split())[:120]
+
+
+def comment_ask_text(post):
+    return clean_comment_ask(str(post_field(post, "comment_ask", "") or ""))
+
+
+def instagram_publish_caption(post):
+    """Caption sent to Instagram. A comment prompt keeps the question on its own line."""
+    text = instagram_caption(post)
+    if ask_comment_on(post):
+        ask = comment_ask_text(post)
+        if ask and ask.lower() not in text.lower():
+            text = f"{text}\n{ask}".strip() if text else ask
+    return text[:CAPTION_LIMIT]
+
+
+def audience_marks(post):
+    bits = []
+    label = trial_label(post)
+    if label:
+        bits.append(f'<span class="mini">{html.escape(label)}</span>')
+    if ask_comment_on(post):
+        bits.append('<span class="mini">Asks for a comment</span>')
+    return "".join(bits)
+
+
+def trial_already_posted(db, post):
+    """A trial has to be a new video. Match the source name of a Reel already published on this Page."""
+    name = str(post_field(post, "source_name", "") or "").strip()
+    if not name:
+        return False
+    post_id = int(post_field(post, "id", 0) or 0)
+    account_id = post_field(post, "account_id", None)
+    sql = """
+        SELECT 1 FROM post
+        JOIN delivery ON delivery.post_id = post.id
+        WHERE post.source_name = ?
+          AND post.id != ?
+          AND delivery.network = 'instagram'
+          AND delivery.status = 'published'
+    """
+    args = [name, post_id]
+    if account_id:
+        sql += " AND post.account_id = ?"
+        args.append(int(account_id))
+    return db.execute(sql, args).fetchone() is not None
 
 
 def hashtag_comment(post):
@@ -2504,9 +3064,10 @@ def caption_prompt(instruction, liked, spoken=""):
         + liked_line
         + spoken_line
         + "Use the cover image and the short audio clip when they are attached. "
-        'Reply with JSON only: {"hook": "", "caption": "", "tags": ["tag"]}. '
+        'Reply with JSON only: {"hook": "", "caption": "", "tags": ["tag"], "ask": ""}. '
         "hook is one short line. caption is the post text without repeating the hook. "
-        "tags are words without the # sign, at most 8."
+        "tags are words without the # sign, at most 8. "
+        "ask is one short question people can answer in a comment. It is not a hashtag."
     )
 
 
@@ -2599,10 +3160,10 @@ def clip_caption(hook, caption):
     return "", caption_text[:CAPTION_LIMIT]
 
 
-def store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, note):
+def store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, note, comment_ask=""):
     """Save model text onto a draft. Text the user already typed is left alone."""
     current = db.execute(
-        "SELECT hook, caption, tags, cover_ms, frame_ms, status FROM post WHERE id = ?",
+        "SELECT hook, caption, tags, cover_ms, frame_ms, status, comment_ask FROM post WHERE id = ?",
         (post_id,),
     ).fetchone()
     if current is None or current["status"] != "draft":
@@ -2620,6 +3181,10 @@ def store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, n
         hook = ""
     if (current["tags"] or "").strip():
         tags = current["tags"]
+    if (current["comment_ask"] or "").strip():
+        comment_ask = current["comment_ask"]
+    else:
+        comment_ask = clean_comment_ask(comment_ask)
     if current["cover_ms"] is not None:
         cover_ms = current["cover_ms"]
     if not (frame_ms or "").strip() and (current["frame_ms"] or "").strip():
@@ -2628,10 +3193,10 @@ def store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, n
         """
         UPDATE post SET
             hook = ?, caption = ?, tags = ?, cover_ms = ?, frame_ms = ?,
-            prepare_note = ?, updated_at = ?
+            prepare_note = ?, comment_ask = ?, updated_at = ?
         WHERE id = ? AND status = 'draft'
         """,
-        (hook or "", caption or "", tags or "", cover_ms, frame_ms or "", note or "", now_iso(), post_id),
+        (hook or "", caption or "", tags or "", cover_ms, frame_ms or "", note or "", comment_ask or "", now_iso(), post_id),
     )
     if cursor.rowcount != 1:
         db.rollback()
@@ -3315,6 +3880,7 @@ def prepare_draft(db, post_id, asker=None, progress=None):
     hook = ""
     caption = ""
     tags = ""
+    comment_ask = ""
     cover_ms = None
     frame_ms = ""
     tell("Grabbing cover frames.", "frames")
@@ -3367,6 +3933,7 @@ def prepare_draft(db, post_id, asker=None, progress=None):
         hook = " ".join(str(text.get("hook") or "").split())[:180]
         caption = str(text.get("caption") or "").strip()
         tags = ",".join(merge_tags(text.get("tags"), liked))
+        comment_ask = clean_comment_ask(text.get("ask") if isinstance(text, dict) else "")
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
         extra = "Could not write a caption. The draft is still usable."
@@ -3374,6 +3941,7 @@ def prepare_draft(db, post_id, asker=None, progress=None):
         hook = ""
         caption = ""
         tags = ""
+        comment_ask = ""
         tell("Could not write a caption.", "caption")
     if caption_on and (hook or caption):
         tell("Checking the caption.", "match")
@@ -3401,7 +3969,7 @@ def prepare_draft(db, post_id, asker=None, progress=None):
         write_thumb(f"cover:{post_id}", cover_bytes)
     else:
         cover_ms = fresh["cover_ms"]
-    if not store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, note):
+    if not store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, note, comment_ask=comment_ask):
         return "That draft is no longer editable."
     return note or None
 
@@ -3444,6 +4012,7 @@ def queue_drafts(db, ids, now=None, account_id=None):
     moment_now = now or datetime.now(timezone.utc)
     if moment_now.tzinfo is None:
         moment_now = moment_now.replace(tzinfo=timezone.utc)
+    has_youtube = account_has_youtube(db, account_id)
     queued = []
     skipped = []
     seen = set()
@@ -3468,9 +4037,11 @@ def queue_drafts(db, ids, now=None, account_id=None):
         if when is None or when <= moment_now + timedelta(minutes=1):
             skipped.append({"id": post_id, "error": "Set a future time before queueing this draft."})
             continue
-        networks = [item for item in (row["networks"] or "").split(",") if item in {"facebook", "instagram"}]
+        networks = [item for item in (row["networks"] or "").split(",") if item in {"facebook", "instagram", "youtube"}]
+        if not has_youtube:
+            networks = [item for item in networks if item != "youtube"]
         if not networks:
-            skipped.append({"id": post_id, "error": "Choose Facebook, Instagram, or both."})
+            skipped.append({"id": post_id, "error": network_choice_message(has_youtube)})
             continue
         cursor = db.execute(
             "UPDATE post SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'draft'",
@@ -3555,6 +4126,91 @@ def delete_drafts(db, ids, account_id=None):
     for post_id, media_path, frame_ms in cleanup:
         remove_draft_files(db, post_id, media_path, frame_ms)
     return deleted, skipped
+
+
+def mark_sentence(count, action):
+    noun = "draft" if count == 1 else "drafts"
+    if action == "trial_keep":
+        stay = (
+            "It stays a trial until you share it in the Instagram app."
+            if count == 1
+            else "They stay a trial until you share them in the Instagram app."
+        )
+        return f"Marked {count} {noun} as a trial. {stay}"
+    if action == "trial_share":
+        stay = (
+            "Instagram can share it if it does well."
+            if count == 1
+            else "Instagram can share them if they do well."
+        )
+        return f"Marked {count} {noun} as a trial. {stay}"
+    if action == "trial_clear":
+        return f"Cleared the trial on {count} {noun}."
+    if action == "ask_on":
+        return f"Marked {count} {noun} to ask for a comment."
+    if action == "ask_off":
+        return f"Cleared the comment prompt on {count} {noun}."
+    return f"Marked {count} {noun}."
+
+
+def mark_drafts(db, ids, action, account_id=None):
+    """Mark drafts before they are queued. Does not wake the publisher."""
+    marked = []
+    skipped = []
+    seen = set()
+    for raw in ids or []:
+        if not str(raw).isdigit():
+            continue
+        post_id = int(raw)
+        if post_id in seen:
+            continue
+        seen.add(post_id)
+        row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
+        if row is None or row["status"] != "draft":
+            skipped.append({"id": post_id, "error": "Only a draft can be marked."})
+            continue
+        if account_id is not None and int(row["account_id"] or 1) != int(account_id):
+            skipped.append({"id": post_id, "error": "Only a draft can be marked."})
+            continue
+        networks = [item for item in (row["networks"] or "").split(",") if item]
+        if action in {"trial_keep", "trial_share"}:
+            if "instagram" not in networks:
+                skipped.append({"id": post_id, "error": "Choose Instagram before marking a trial."})
+                continue
+            if row["media_kind"] != "video":
+                skipped.append({"id": post_id, "error": "A trial has to be a video."})
+                continue
+            if trial_already_posted(db, row):
+                skipped.append({"id": post_id, "error": "A trial has to be a new video. This one was already posted."})
+                continue
+            value = "manual" if action == "trial_keep" else "performance"
+            cursor = db.execute(
+                "UPDATE post SET trial = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
+                (value, now_iso(), post_id),
+            )
+        elif action == "trial_clear":
+            cursor = db.execute(
+                "UPDATE post SET trial = '', updated_at = ? WHERE id = ? AND status = 'draft'",
+                (now_iso(), post_id),
+            )
+        elif action in {"ask_on", "ask_off"}:
+            if action == "ask_on" and "instagram" not in networks:
+                skipped.append({"id": post_id, "error": "A comment prompt goes to Instagram."})
+                continue
+            flag = 1 if action == "ask_on" else 0
+            cursor = db.execute(
+                "UPDATE post SET ask_comment = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
+                (flag, now_iso(), post_id),
+            )
+        else:
+            skipped.append({"id": post_id, "error": "Only a draft can be marked."})
+            continue
+        if cursor.rowcount != 1:
+            skipped.append({"id": post_id, "error": "Only a draft can be marked."})
+            continue
+        marked.append(post_id)
+    db.commit()
+    return marked, skipped
 
 
 def set_prepare_status(db, payload, account_id=None):
@@ -4098,6 +4754,7 @@ def refresh_delivery_counts(db, account):
         FROM delivery
         JOIN post ON post.id = delivery.post_id
         WHERE delivery.status = 'published' AND delivery.remote_id IS NOT NULL
+          AND delivery.network IN ('facebook', 'instagram')
           AND (? IS NULL OR post.account_id = ?)
         ORDER BY post.publish_at DESC
         LIMIT 8
@@ -4157,6 +4814,7 @@ def comment_targets(db, account_id=None):
         FROM delivery
         JOIN post ON post.id = delivery.post_id
         WHERE delivery.status = 'published' AND delivery.remote_id IS NOT NULL AND delivery.remote_id != ''
+          AND delivery.network IN ('facebook', 'instagram')
           AND (? IS NULL OR post.account_id = ?)
         ORDER BY post.publish_at DESC
         """,
@@ -4520,6 +5178,8 @@ def thankful_reply(comment_text, author="", network=""):
 
 
 def thank_one_account(account, announce_wait=True):
+    if account_platform(account) != "facebook":
+        return 0, False
     account_id = account["id"]
     with db_session() as db:
         if read_setting(db, "comment_thanks", account_id) != "1":
@@ -4609,6 +5269,8 @@ def thank_new_comments():
 
 
 def like_one_account(account):
+    if account_platform(account) != "facebook":
+        return 0
     account_id = account["id"]
     with db_session() as db:
         if read_setting(db, "comment_likes", account_id) != "1":
@@ -4761,6 +5423,7 @@ def updates_version(db):
             (SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) FROM delivery),
             (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_point),
             (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_snapshot),
+            (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM post_stat),
             (SELECT COUNT(*) FROM comment_reply)
         """
     ).fetchone()
@@ -4774,6 +5437,8 @@ def page_shell(title, body):
         active = "compose"
     elif title in {"Schedule", "Planning"}:
         active = "planning"
+    elif title == "Connections":
+        active = "connections"
     else:
         active = ""
 
@@ -4971,6 +5636,37 @@ def page_shell(title, body):
   }}
   .badge.facebook {{ background: var(--fb); }}
   .badge.instagram {{ background: linear-gradient(135deg, #f9ce34, #ee2a7b 55%, #6228d7); }}
+  .badge.youtube {{ background: #ff0033; }}
+  .badge.linkedin {{ background: #0a66c2; }}
+  .badge.x {{ background: #111; }}
+  .network-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.85rem;
+  }}
+  .network-strip a {{
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid #e4e0e8;
+    background: #fff;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 0.35rem 0.8rem;
+    font-weight: 700;
+    font-size: 0.92rem;
+    text-decoration: none;
+  }}
+  .network-strip a.on {{ background: var(--ink); color: #fff; border-color: var(--ink); }}
+  .net-picks {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
+    align-items: center;
+    margin-top: 0.45rem;
+  }}
+  .net-picks label {{ display: inline-flex; gap: 0.35rem; align-items: center; }}
+  .panel.youtube {{ box-shadow: inset 3px 0 0 #ff0033, 0 10px 28px rgba(44, 27, 46, 0.05); }}
   .post-list {{ display: grid; gap: 0.55rem; }}
   .post-card, .plan-card {{
     display: flex;
@@ -5019,6 +5715,12 @@ def page_shell(title, body):
     line-height: 1.1;
   }}
   .stat.views {{ background: #f4fbe3; border-color: #d7ee96; }}
+  .trend svg {{ width: 100%; height: auto; display: block; }}
+  .trend-legend {{ display: flex; gap: 1rem; margin: 0 0 0.4rem; font-size: 0.8rem; font-weight: 700; color: var(--muted); }}
+  .swatch {{ display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 2px; margin-right: 0.3rem; vertical-align: -1px; }}
+  .week-lines {{ list-style: none; padding: 0; margin: 0; display: grid; gap: 0.15rem; }}
+  .week-lines li {{ display: flex; justify-content: space-between; gap: 1rem; padding: 0.4rem 0; border-bottom: 1px solid var(--line); }}
+  .week-lines li.on strong::after {{ content: " · open"; font-weight: 600; color: var(--muted); }}
   .post-card.facebook, .plan-card.facebook {{ border-left-color: var(--fb); }}
   .post-card.instagram, .plan-card.instagram {{ border-left-color: var(--ig); }}
   .plan-card.both {{ border-left-color: #7d5cff; }}
@@ -5102,6 +5804,18 @@ def page_shell(title, body):
   .week-card img {{ width: 100%; height: 84px; object-fit: cover; border-radius: 8px; display: block; margin-bottom: 0.3rem; }}
   .month .week-card img {{ height: 64px; }}
   .week-card strong {{ font-size: 0.75rem; line-height: 1.3; }}
+  .week-card[draggable="true"] {{ cursor: grab; }}
+  .week-card.dragging {{ opacity: 0.45; }}
+  .week-card.draft {{ background: #fbf7ff; }}
+  .week-card.queued {{ background: #fffdf5; }}
+  .week-card.publishing {{ background: #f5f9ff; }}
+  .week-card.published {{ background: #f4fbf7; }}
+  .week-card.failed {{ background: #fff6f5; box-shadow: inset 0 0 0 1px #f3c1cb; }}
+  .week-card a.week-link {{ display: block; color: inherit; text-decoration: none; }}
+  .week-card .status, .week-card .mini {{ display: inline-block; margin: 0.12rem 0.15rem 0.12rem 0; }}
+  .week-card form {{ margin: 0.2rem 0 0.05rem; }}
+  .week-card button {{ padding: 0.22rem 0.55rem; font-size: 0.72rem; border-radius: 999px; }}
+  .day.drop {{ outline: 2px solid #7d5cff; outline-offset: -2px; }}
   .post-card img, .plan-card img {{
     width: 72px; height: 72px; object-fit: cover; border-radius: 12px; flex: none;
   }}
@@ -5191,7 +5905,31 @@ def page_shell(title, body):
   .reel-file {{ display: flex; gap: 0.55rem; align-items: center; min-width: 0; }}
   .reel-file span {{ min-width: 0; overflow-wrap: anywhere; }}
   .planner {{ display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.75fr); gap: 1rem; align-items: start; }}
-  .side-panel {{ position: sticky; top: 0.8rem; }}
+  .plan-board {{
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(260px, 0.72fr);
+    gap: 1rem 1.15rem;
+    align-items: start;
+  }}
+  .plan-calendar {{ grid-column: 1 / -1; min-width: 0; }}
+  .plan-posts {{ grid-column: 1; min-width: 0; }}
+  .plan-rail {{ grid-column: 2; min-width: 0; }}
+  .plan-rail .drafts {{ margin-top: 0.35rem; }}
+  .side-panel {{ position: static; }}
+  .tool-fold {{
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: #fff;
+    margin: 0 0 0.7rem;
+    padding: 0.05rem 0.85rem 0.2rem;
+  }}
+  .tool-fold > summary {{
+    cursor: pointer;
+    font-weight: 800;
+    padding: 0.65rem 0;
+  }}
+  .tool-fold .panel {{ border: 0; box-shadow: none; padding: 0 0 0.55rem; margin: 0; background: transparent; }}
+  .tool-fold .panel > h2 {{ display: none; }}
   .thumb {{ width: 100%; max-height: 320px; object-fit: cover; border-radius: 16px; background: #f6f5f8; display: block; margin-bottom: 0.7rem; box-shadow: 0 12px 28px rgba(44, 27, 46, 0.08); }}
   .reel-frame {{
     width: min(100%, calc(68vh * 9 / 16));
@@ -5287,6 +6025,92 @@ def page_shell(title, body):
   .segment label:has(input:checked) {{ background: var(--ink); color: #fff; border-color: var(--ink); }}
   .net-toggle:has(input:disabled) {{ opacity: 0.45; }}
   .hint {{ color: var(--muted); font-size: 0.86rem; }}
+  .connect-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.3rem 1.5rem;
+    align-items: start;
+  }}
+  .connect-card h2 {{
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.75rem;
+  }}
+  .connect-card .badge {{ width: 1.35rem; height: 1.35rem; font-size: 0.72rem; }}
+  a.connect-btn, button.connect-btn {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 46px;
+    margin-top: 0.35rem;
+    border: 0;
+    border-radius: 8px;
+    color: #fff;
+    font-weight: 700;
+    text-decoration: none;
+    box-shadow: none;
+  }}
+  a.connect-btn.facebook, button.connect-btn.facebook {{ background: var(--fb); }}
+  button.connect-btn.instagram {{ background: linear-gradient(90deg, #f9ce34, #ee2a7b 55%, #6228d7); }}
+  a.connect-btn.youtube, button.connect-btn.youtube {{ background: #ff0033; }}
+  a.connect-btn.linkedin, button.connect-btn.linkedin {{ background: #0a66c2; }}
+  a.connect-btn.x, button.connect-btn.x {{ background: #111; }}
+  button.connect-btn:disabled {{ opacity: 1; cursor: default; }}
+  .account-chip {{
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    border: 1px solid #e6e2ea;
+    border-radius: 12px;
+    padding: 0.55rem 0.6rem;
+    margin: 0 0 0.55rem;
+    background: #fff;
+  }}
+  .account-chip.is-off {{ opacity: 0.62; }}
+  .choose-list {{ display: grid; gap: 0.55rem; margin: 0.8rem 0 1rem; }}
+  label.choose-chip {{ position: relative; cursor: pointer; }}
+  label.choose-chip input {{
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+  }}
+  label.choose-chip .choose-state::before {{
+    content: "Off";
+    display: inline-block;
+    margin-top: 0.35rem;
+    border-radius: 999px;
+    padding: 0.18rem 0.7rem;
+    border: 1px solid #e4e0e8;
+    background: #fff;
+    font-weight: 700;
+    font-size: 0.82rem;
+  }}
+  label.choose-chip:has(input:checked) .choose-state::before {{
+    content: "On";
+    background: var(--ink);
+    color: #fff;
+    border-color: var(--ink);
+  }}
+  label.choose-chip:not(:has(input:checked)) {{ opacity: 0.62; }}
+  .avatar {{
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    flex: none;
+    font-weight: 800;
+    background: #e7f0ff;
+    color: var(--fb);
+  }}
+  .avatar.ig {{ background: #ffe4f0; color: var(--ig); }}
+  .chip-main {{ min-width: 0; flex: 1; }}
+  .chip-main strong, .chip-main .hint {{ display: block; overflow-wrap: anywhere; }}
+  .login-actions {{ display: flex; gap: 0.35rem; align-items: center; flex: none; }}
+  .login-actions form {{ margin: 0; }}
   .phone {{
     position: sticky;
     top: 0.8rem;
@@ -5336,8 +6160,14 @@ def page_shell(title, body):
     .month {{ width: max-content; min-width: 100%; }}
     .week.heat {{ width: 100%; min-width: 0; grid-template-columns: repeat(7, minmax(0, 1fr)); }}
     .plan-card {{ flex-direction: column; align-items: flex-start; }}
-    .planner, .tool-grid {{ grid-template-columns: minmax(0, 1fr); }}
+    .planner, .tool-grid, .plan-board {{ grid-template-columns: minmax(0, 1fr); }}
+    .plan-calendar, .plan-posts, .plan-rail {{ grid-column: 1; }}
+    .plan-calendar {{ grid-row: 1; }}
+    .plan-rail {{ grid-row: 2; }}
+    .plan-posts {{ grid-row: 3; }}
     .thanks-row {{ flex-direction: column; align-items: stretch; }}
+    .connect-grid {{ grid-template-columns: 1fr; }}
+    .account-chip {{ align-items: flex-start; }}
     .post-card > .stats {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
     .side-panel, .phone {{ position: static; }}
   }}
@@ -5349,6 +6179,7 @@ def page_shell(title, body):
   <nav>
     <a class="{nav_class("analytics")}" href="/">Analytics</a>
     <a class="{nav_class("planning")}" href="/schedule">Planning</a>
+    <a class="{nav_class("connections")}" href="/connections">Connections</a>
   </nav>
   {account_menu}
   <a class="create {nav_class("compose")}" href="/compose">+ Create post</a>
@@ -5369,6 +6200,8 @@ def error_page(messages):
 
 
 def login_note(row):
+    if account_platform(row) != "facebook":
+        return ""
     expiry = row["user_token_expires_at"]
     if not expiry:
         return ""
@@ -5417,6 +6250,52 @@ def split_best(posts):
         return None, posts
     rest = [post for index, post in enumerate(posts) if index != best_index]
     return best, rest
+
+
+def display_split(block):
+    """Best post from the saved month. The newest six stay in their original order."""
+    posts = list((block or {}).get("posts") or [])
+    month = (block or {}).get("month")
+    if not month:
+        return split_best(posts)
+    best, _rest = split_best(month)
+    if not best:
+        return None, posts
+    best_id = str(best.get("id") or "")
+    if not best_id:
+        return split_best(posts)
+    for index, post in enumerate(posts):
+        if str(post.get("id") or "") == best_id:
+            return post, posts[:index] + posts[index + 1:]
+    return best, posts
+
+
+def watch_label(ms):
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0:
+        return ""
+    seconds = float(ms) / 1000
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    if seconds < 60:
+        return f"{round(seconds):.0f}s"
+    minutes = int(seconds // 60)
+    rest = int(round(seconds % 60))
+    if rest == 60:
+        minutes += 1
+        rest = 0
+    return f"{minutes}m {rest:02d}s"
+
+
+def skip_label(value):
+    """A rate of 1 or less is a fraction. Anything larger is already a percent."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return ""
+    number = float(value)
+    if number <= 1:
+        number *= 100
+    if number > 100:
+        return ""
+    return f"{number:.0f}%"
 
 
 def stronger_hashtags(posts, limit=6):
@@ -5473,23 +6352,36 @@ def apply_follower_history(payload, points, fetched_at):
         return
     early = (moment - timedelta(days=10)).isoformat()
     late = (moment - timedelta(days=6)).isoformat()
-    for network in ("facebook", "instagram"):
+    for network in ("facebook", "instagram", "youtube"):
         block = payload.get(network) or {}
         if not block:
             continue
         current = block.get("followers")
         deltas = dict(block.get("deltas") or {})
-        if not isinstance(current, int) or isinstance(deltas.get("followers"), int):
-            block["deltas"] = deltas
-            continue
-        earlier = [
-            item for item in points
-            if item.get("network") == network and early <= str(item.get("fetched_at") or "") <= late
-            and isinstance(item.get("followers"), int)
-        ]
-        if earlier:
-            earlier.sort(key=lambda item: item.get("fetched_at") or "")
-            deltas["followers"] = int(current) - int(earlier[-1]["followers"])
+        if isinstance(current, int) and not isinstance(deltas.get("followers"), int):
+            earlier = [
+                item for item in points
+                if item.get("network") == network and early <= str(item.get("fetched_at") or "") <= late
+                and isinstance(item.get("followers"), int)
+            ]
+            if earlier:
+                earlier.sort(key=lambda item: item.get("fetched_at") or "")
+                deltas["followers"] = int(current) - int(earlier[-1]["followers"])
+        if network == "youtube":
+            views = block.get("views")
+            if (
+                isinstance(views, int)
+                and not isinstance(views, bool)
+                and not isinstance(deltas.get("views"), int)
+            ):
+                earlier_views = [
+                    item for item in points
+                    if item.get("network") == "youtube" and early <= str(item.get("fetched_at") or "") <= late
+                    and isinstance(item.get("views"), int) and not isinstance(item.get("views"), bool)
+                ]
+                if earlier_views:
+                    earlier_views.sort(key=lambda item: item.get("fetched_at") or "")
+                    deltas["views"] = int(views) - int(earlier_views[-1]["views"])
         block["deltas"] = deltas
 
 
@@ -5511,6 +6403,17 @@ def render_post_stats(post):
         cells.append(
             f'<div class="stat {key}"><span>{label}</span><strong>{number:,}</strong></div>'
         )
+    extras = (
+        ("Avg watch", watch_label(post.get("avg_watch_ms"))),
+        ("Watch time", watch_label(post.get("watch_ms"))),
+        ("Skip", skip_label(post.get("skip_rate"))),
+    )
+    for label, text in extras:
+        if text:
+            cells.append(f'<div class="stat"><span>{label}</span><strong>{html.escape(text)}</strong></div>')
+    follows = post.get("follows")
+    if isinstance(follows, int) and not isinstance(follows, bool):
+        cells.append(f'<div class="stat"><span>Follows</span><strong>{follows:,}</strong></div>')
     if not cells:
         return ""
     return f'<div class="stats">{"".join(cells)}</div>'
@@ -5536,6 +6439,20 @@ def render_hashtags(tags):
         return ""
     chips = "".join(f'<span class="mini">{html.escape(tag)}</span>' for tag in tags)
     return f"<h3>Hashtags on stronger posts</h3><div class=\"mix\">{chips}</div>"
+
+
+def render_own_hashtags(tags):
+    if not tags:
+        return ""
+    chips = []
+    for tag, score in tags:
+        label = tag if str(tag).startswith("#") else f"#{tag}"
+        chips.append(f'<span class="mini">{html.escape(label)} · {int(score)}</span>')
+    return (
+        "<h3>Your hashtags</h3>"
+        '<p class="hint">Average of likes, comments, saves, and shares on posts this app published in the last 30 days.</p>'
+        f'<div class="mix">{"".join(chips)}</div>'
+    )
 
 
 def reply_parts(replies, comment_id):
@@ -5583,7 +6500,7 @@ def render_posts(posts, network, replies=None):
     for post in posts:
         caption = clip(post.get("caption"), 140) or "(no caption)"
         when = post.get("when") or ""
-        mark = "f" if network == "facebook" else "ig"
+        mark = {"facebook": "f", "instagram": "ig", "youtube": "yt"}.get(network, "ig")
         thumb = thumb_img(post.get("thumb") or "")
         body = (
             f'<div class="post-main">{thumb}<div><div class="post-top"><span class="badge {network}">{mark}</span>'
@@ -5613,7 +6530,7 @@ def network_comment_note(block):
     return ""
 
 
-def render_network(title, block, replies=None):
+def render_network(title, block, replies=None, own_tags=None):
     network = title.lower()
     if not block:
         return f'<section class="panel"><h2>{html.escape(title)}</h2><p class="muted">Not connected.</p></section>'
@@ -5631,7 +6548,7 @@ def render_network(title, block, replies=None):
     comment_note = network_comment_note(block)
     comment_line = f'<p class="hint">{html.escape(comment_note)}</p>' if comment_note else ""
     posts = block.get("posts") or []
-    best, rest = split_best(posts)
+    best, rest = display_split(block)
     best_html = ""
     if best:
         best_html = "<h3>Best recent</h3>" + render_posts([best], network, replies)
@@ -5639,7 +6556,12 @@ def render_network(title, block, replies=None):
         recent_html = "<h3>Recent posts</h3>" + render_posts(rest if best else posts, network, replies)
     else:
         recent_html = ""
-    hashtags = render_hashtags(stronger_hashtags(posts)) if network == "instagram" else ""
+    if network == "instagram" and own_tags:
+        hashtags = render_own_hashtags(own_tags)
+    elif network == "instagram":
+        hashtags = render_hashtags(stronger_hashtags(block.get("month") or posts))
+    else:
+        hashtags = ""
     return f"""
     <section class="panel {network}">
       <div class="panel-head">
@@ -5710,9 +6632,56 @@ def render_thanks(thanks, holds=None):
         <button class="pill" type="submit">Save</button>
       </form>
       <p class="hint">A like goes out on its own for a comment on a post this app published, including older comments. Your own comments are skipped. A complaint is not liked. Turn this off to stop.</p>
-      {render_holds(holds)}
     </section>
     """
+
+
+def holds_panel(holds):
+    inner = render_holds(holds)
+    if not inner:
+        return ""
+    return f'<section class="panel">{inner}</section>'
+
+
+def render_result_strip(payload, network="all", channel=None):
+    tiles = []
+    titles = []
+    if network in {"all", "instagram"}:
+        titles.append("Instagram")
+    if network in {"all", "facebook"}:
+        titles.append("Facebook")
+    for title in titles:
+        block = (payload or {}).get(title.lower()) or {}
+        if not block:
+            continue
+        deltas = block.get("deltas") or {}
+        view_name = str(block.get("views_label") or "views")
+        action_name = str(block.get("interactions_label") or "interactions")
+        tiles.append(kpi(f"{title} followers", block.get("followers"), deltas.get("followers")))
+        tiles.append(kpi(f"{title} {view_name.lower()}", block.get("views"), deltas.get("views")))
+        tiles.append(kpi(f"{title} {action_name.lower()}", block.get("interactions"), deltas.get("interactions")))
+        if block.get("reach") is not None:
+            tiles.append(kpi(f"{title} reach", block.get("reach"), deltas.get("reach")))
+    if network == "all" and channel is not None:
+        youtube = (payload or {}).get("youtube") if isinstance(payload, dict) else None
+        if isinstance(youtube, dict) and (youtube_has_numbers(youtube) or youtube.get("errors")):
+            count = youtube.get("followers")
+            if isinstance(count, bool) or not isinstance(count, int):
+                count = None
+            deltas = youtube.get("deltas") or {}
+            tiles.append(kpi("YouTube subscribers", count, deltas.get("followers")))
+        else:
+            label = " ".join(str(row_value(channel, "page_name", "") or "").split())
+            note = "YouTube numbers are not loaded yet."
+            if label:
+                note = f"{label}. {note}"
+            tiles.append(
+                '<article class="kpi"><span>YouTube subscribers</span><strong>—</strong>'
+                f"<em>{html.escape(note)}</em></article>"
+            )
+    if not tiles:
+        return ""
+    return '<section class="panel result-strip"><h2>Last 30 days</h2>' f'<div class="kpis">{"".join(tiles)}</div></section>'
 
 
 def render_reply_tone(tone):
@@ -5731,34 +6700,514 @@ def render_reply_tone(tone):
     """
 
 
-def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, holds=None, tone=""):
+def sparkline(points, key):
+    usable = []
+    for point in points or []:
+        moment = parse_iso(point.get("fetched_at"))
+        value = point.get(key)
+        if moment is not None and isinstance(value, int) and not isinstance(value, bool):
+            usable.append((moment, value))
+    if len(usable) < 2:
+        return "", ""
+    usable.sort(key=lambda item: item[0])
+    start, end = usable[0][0], usable[-1][0]
+    span = (end - start).total_seconds() or 1
+    low = min(value for _moment, value in usable)
+    high = max(value for _moment, value in usable)
+    height = (high - low) or 1
+    coords = []
+    for moment, value in usable:
+        x = 8 + (moment - start).total_seconds() / span * 624
+        y = 10 + (1 - (value - low) / height) * 80
+        coords.append(f"{x:.1f},{y:.1f}")
+    summary = f"{usable[0][1]:,} to {usable[-1][1]:,}"
+    return " ".join(coords), summary
+
+
+def render_trend(points, network):
+    if network == "all":
+        present = []
+        for name in ("instagram", "facebook"):
+            series = [point for point in points or [] if point.get("network") == name]
+            followers, _text = sparkline(series, "followers")
+            if followers:
+                present.append(name)
+        if len(present) <= 1:
+            return render_trend(points, present[0]) if present else ""
+        lines = []
+        legend = []
+        colors = {"instagram": "#6228d7", "facebook": "#1877f2"}
+        labels = {"instagram": "Instagram", "facebook": "Facebook"}
+        for name in present:
+            series = [point for point in points or [] if point.get("network") == name]
+            followers, follower_text = sparkline(series, "followers")
+            lines.append(
+                f'<polyline fill="none" stroke="{colors[name]}" stroke-width="2.5" points="{followers}" />'
+            )
+            legend.append(
+                f'<span><i class="swatch" style="background:{colors[name]}"></i>'
+                f'{labels[name]} {html.escape(follower_text)}</span>'
+            )
+        return (
+            '<section class="panel"><h2>Last 90 days</h2>'
+            '<p class="hint">Followers at each save. One line for each network with a history.</p>'
+            f'<div class="trend-legend">{"".join(legend)}</div>'
+            '<div class="trend"><svg viewBox="0 0 640 100" role="img" aria-label="Followers over 90 days">'
+            f'{"".join(lines)}</svg></div></section>'
+        )
+    series = [point for point in points or [] if point.get("network") == network]
+    followers, follower_text = sparkline(series, "followers")
+    views, view_text = ("", "") if network == "youtube" else sparkline(series, "views")
+    if not followers and not views:
+        return ""
+    lines = []
+    legend = []
+    follower_label = "Subscribers" if network == "youtube" else "Followers"
+    if followers:
+        lines.append(f'<polyline fill="none" stroke="#6228d7" stroke-width="2.5" points="{followers}" />')
+        legend.append(
+            f'<span><i class="swatch" style="background:#6228d7"></i>'
+            f"{follower_label} {html.escape(follower_text)}</span>"
+        )
+    if views:
+        lines.append(f'<polyline fill="none" stroke="#6b8f1a" stroke-width="2.5" points="{views}" />')
+        legend.append(f'<span><i class="swatch" style="background:#6b8f1a"></i>Views {html.escape(view_text)}</span>')
+    hint = (
+        "Subscribers at each save."
+        if network == "youtube"
+        else "Followers at each save. Views are the 30-day total saved at the same time."
+    )
+    chart_label = "Subscribers over 90 days" if network == "youtube" else "Followers and views over 90 days"
+    return (
+        '<section class="panel"><h2>Last 90 days</h2>'
+        f'<p class="hint">{hint}</p>'
+        f'<div class="trend-legend">{"".join(legend)}</div>'
+        f'<div class="trend"><svg viewBox="0 0 640 100" role="img" aria-label="{chart_label}">'
+        f'{"".join(lines)}</svg></div></section>'
+    )
+
+
+def render_week_lines(lines, open_id):
+    if not lines:
+        return ""
+    rows = []
+    for line in lines:
+        mark = " on" if open_id is not None and int(line.get("id") or 0) == int(open_id) else ""
+        rows.append(
+            f'<li class="{mark.strip()}"><strong>{html.escape(line.get("label") or "Page")}</strong>'
+            f'<span>{html.escape(line.get("text") or "No week yet")}</span></li>'
+        )
+    return (
+        '<section class="panel"><h2>This week</h2>'
+        '<p class="hint">Every connected Page. Followers are the change since about a week ago. Views are the change in the 30-day total.</p>'
+        f'<ul class="week-lines">{"".join(rows)}</ul></section>'
+    )
+
+
+LOGIN_APPS = {
+    "youtube": {
+        "label": "YouTube",
+        "connect": "Connect a YouTube channel",
+        "add": "Add a YouTube channel",
+        "keys": ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
+        "redirect_key": "GOOGLE_REDIRECT_URI",
+        "redirect_default": "https://localhost:8000/auth/youtube/callback",
+        "state_cookie": "yt_state",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scope": (
+            "openid email profile "
+            "https://www.googleapis.com/auth/youtube.readonly "
+            "https://www.googleapis.com/auth/youtube.upload "
+            "https://www.googleapis.com/auth/yt-analytics.readonly"
+        ),
+        "extra": {"access_type": "offline", "prompt": "consent", "include_granted_scopes": "true"},
+    },
+    "linkedin": {
+        "label": "LinkedIn",
+        "connect": "Connect a LinkedIn account",
+        "add": "Add a LinkedIn account",
+        "keys": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
+        "redirect_key": "LINKEDIN_REDIRECT_URI",
+        "redirect_default": "https://localhost:8000/auth/linkedin/callback",
+        "state_cookie": "li_state",
+        "auth_url": "https://www.linkedin.com/oauth/v2/authorization",
+        "token_url": "https://www.linkedin.com/oauth/v2/accessToken",
+        "scope": "openid profile email",
+        "extra": {},
+    },
+    "x": {
+        "label": "X",
+        "connect": "Connect an X account",
+        "add": "Add an X account",
+        "keys": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
+        "redirect_key": "X_REDIRECT_URI",
+        "redirect_default": "https://localhost:8000/auth/x/callback",
+        "state_cookie": "x_state",
+        "verifier_cookie": "x_verifier",
+        "auth_url": "https://twitter.com/i/oauth2/authorize",
+        "token_url": "https://api.twitter.com/2/oauth2/token",
+        "scope": "tweet.read users.read offline.access",
+        "extra": {},
+        "basic": True,
+    },
+}
+
+
+def connection_groups(rows):
+    groups = []
+    index = {}
+    for row in rows or []:
+        group = login_group(row)
+        if group not in index:
+            index[group] = len(groups)
+            groups.append({"group": group, "person": "", "rows": []})
+        bucket = groups[index[group]]
+        person = " ".join(str(row_value(row, "fb_user_name", "") or "").split())
+        if person and not bucket["person"]:
+            bucket["person"] = person
+        bucket["rows"].append(row)
+    return groups
+
+
+def connection_toggle(account_id, action, label):
+    return (
+        f'<form method="post" action="/connections">'
+        f'<input type="hidden" name="account_id" value="{int(account_id)}">'
+        f'<input type="hidden" name="action" value="{html.escape(action)}">'
+        f'<button class="pill" type="submit">{html.escape(label)}</button></form>'
+    )
+
+
+def connection_open(account_id, selected_id, active):
+    if not active:
+        return ""
+    if selected_id is not None and int(selected_id) == int(account_id):
+        return '<span class="pill on">Open</span>'
+    return (
+        '<form method="post" action="/account">'
+        f'<input type="hidden" name="account_id" value="{int(account_id)}">'
+        '<input type="hidden" name="next" value="/connections">'
+        '<button class="pill" type="submit">Open</button></form>'
+    )
+
+
+def connection_initial(name):
+    text = " ".join(str(name or "").split())
+    return html.escape(text[:1].upper() or "P")
+
+
+def external_notice_key(row):
+    return "token_notice:" + str(row_value(row, "page_id", "") or "")
+
+
+def render_external_screen(row, title):
+    """Analytics, Planning, and Create post stay on Facebook until publishing exists."""
+    platform = account_platform(row)
+    label = platform_label(platform)
+    name = " ".join(str(row_value(row, "page_name", "") or "").split()) or label
+    handle = " ".join(str(row_value(row, "ig_username", "") or "").split()).lstrip("@")
+    who = f"@{handle}" if handle else name
+    body = (
+        '<div class="page-head"><div><h1>' + html.escape(title) + "</h1>"
+        f'<p class="muted">{html.escape(who)} · {html.escape(label)}</p></div></div>'
+        '<section class="panel">'
+        f"<p>{html.escape(label)} is connected. Analytics, planning, and publishing for it are not built yet.</p>"
+        "<p>Open a Facebook Page for the planner.</p>"
+        '<p><a class="create" href="/connections">Connections</a></p></section>'
+    )
+    return page_shell(title, body)
+
+
+def external_connection_card(platform, rows, selected_id, notices):
+    spec = LOGIN_APPS[platform]
+    mine = [row for row in rows or [] if account_platform(row) == platform]
+    chips = []
+    for row in mine:
+        account_id = int(row_value(row, "id"))
+        active = int(row_value(row, "active", 1) or 0) == 1
+        name = " ".join(str(row_value(row, "page_name", "") or "").split()) or spec["label"]
+        handle = " ".join(str(row_value(row, "ig_username", "") or "").split()).lstrip("@")
+        if platform == "x" and handle:
+            title = f"@{handle}"
+        else:
+            title = name
+        if platform == "youtube" and handle:
+            detail = f"@{handle}"
+        elif platform == "youtube":
+            detail = "Channel"
+        else:
+            detail = "Account"
+        kind = "Channel" if platform == "youtube" else "Account"
+        notice = (notices or {}).get(f"ext:{account_id}") or ""
+        note = f'<p class="warn">{html.escape(notice)}</p>' if notice else ""
+        toggle = connection_toggle(account_id, "off" if active else "on", "Off" if active else "On")
+        chips.append(
+            f'<article class="account-chip{" is-off" if not active else ""}">'
+            f'<span class="avatar">{connection_initial(title)}</span>'
+            '<div class="chip-main">'
+            f'<span class="hint">{html.escape(kind)}</span>'
+            f"<strong>{html.escape(title)}</strong>"
+            f'<span class="hint">{html.escape(detail)}</span>{note}</div>'
+            f'<div class="login-actions">{toggle}{connection_open(account_id, selected_id, active)}</div></article>'
+        )
+    button = spec["add"] if mine else spec["connect"]
+    hint = "" if mine else '<p class="hint">Not connected yet.</p>'
+    badge = {"youtube": "yt", "linkedin": "in", "x": "x"}[platform]
+    return (
+        '<section class="connect-card">'
+        f'<h2><span class="badge {platform}">{badge}</span>{html.escape(spec["label"])}</h2>'
+        + "".join(chips)
+        + f'<a class="connect-btn {platform}" href="/auth/{platform}/start">{html.escape(button)}</a>'
+        + hint
+        + "</section>"
+    )
+
+
+def render_connections(rows, selected_id, notices):
+    facebook_rows = [row for row in rows or [] if account_platform(row) == "facebook"]
+    groups = connection_groups(facebook_rows)
+    facebook_blocks = []
+    instagram_chips = []
+    for group in groups:
+        heading = group["person"] or "Facebook login"
+        notice = (notices or {}).get(group["group"]) or ""
+        note = f'<p class="warn">{html.escape(notice)}</p>' if notice else ""
+        chips = []
+        for row in group["rows"]:
+            account_id = int(row_value(row, "id"))
+            username = str(row_value(row, "ig_username", "") or "").strip()
+            name = str(row_value(row, "page_name", "") or "").strip() or "Page"
+            active = int(row_value(row, "active", 1) or 0) == 1
+            instagram = f"Instagram @{username}" if username else "No linked Instagram"
+            toggle = connection_toggle(account_id, "off" if active else "on", "Off" if active else "On")
+            label = f"Page · {heading}" if group["person"] else "Page"
+            chips.append(
+                f'<article class="account-chip{" is-off" if not active else ""}">'
+                f'<span class="avatar">{connection_initial(name)}</span>'
+                '<div class="chip-main">'
+                f'<span class="hint">{html.escape(label)}</span>'
+                f'<strong>{html.escape(name)}</strong>'
+                f'<span class="hint">{html.escape(instagram)}</span></div>'
+                f'<div class="login-actions">{toggle}{connection_open(account_id, selected_id, active)}</div></article>'
+            )
+            if username:
+                instagram_chips.append(
+                    f'<article class="account-chip{" is-off" if not active else ""}">'
+                    f'<span class="avatar ig">{connection_initial(username)}</span>'
+                    '<div class="chip-main"><span class="hint">Professional</span>'
+                    f'<strong>@{html.escape(username)}</strong>'
+                    f'<span class="hint">{html.escape(name)}</span></div>'
+                    f'<div class="login-actions">{connection_open(account_id, selected_id, active)}</div></article>'
+                )
+        facebook_blocks.append(f"<h3>{html.escape(heading)}</h3>{note}" + "".join(chips))
+    if instagram_chips:
+        instagram = "".join(instagram_chips) + '<p class="hint">Comes with the Facebook Page.</p>'
+    else:
+        instagram = (
+            '<button class="connect-btn instagram" type="button" disabled>Comes with a Facebook Page</button>'
+            '<p class="hint">Not connected yet.</p>'
+        )
+    return (
+        '<div class="page-head"><div><h1>Connections</h1>'
+        '<p class="hint">One account stays open. On keeps an account in the menu. '
+        'Off leaves its posts and login on this computer.</p></div></div>'
+        '<div class="connect-grid">'
+        '<section class="connect-card"><h2><span class="badge facebook">f</span>Facebook</h2>'
+        + "".join(facebook_blocks)
+        + '<a class="connect-btn facebook" href="/auth/meta/start">Add a Facebook login</a></section>'
+        '<section class="connect-card"><h2><span class="badge instagram">ig</span>Instagram</h2>'
+        f"{instagram}</section>"
+        + "".join(external_connection_card(platform, rows, selected_id, notices) for platform in ("youtube", "linkedin", "x"))
+        + "</div>"
+    )
+
+
+def network_strip(current, page, post_id=None, month=False):
+    shown = current if current in NETWORK_CHOICES else "all"
+    links = []
+    for name in NETWORK_CHOICES:
+        if page == "home":
+            href = "/?network=" + name
+        else:
+            href = schedule_href(
+                post_id if str(post_id or "").isdigit() else None,
+                month=month,
+                network=name,
+            )
+        mark = " on" if name == shown else ""
+        links.append(f'<a class="{mark.strip()}" href="{html.escape(href)}">{NETWORK_LABELS[name]}</a>')
+    return '<nav class="network-strip" aria-label="Network">' + "".join(links) + "</nav>"
+
+
+def youtube_has_numbers(block):
+    if not isinstance(block, dict):
+        return False
+    for key in ("followers", "views", "video_count"):
+        value = block.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return True
+    return bool(block.get("posts"))
+
+
+def render_youtube_panel(channel, block=None):
+    if channel is None:
+        return '<section class="panel"><h2>YouTube</h2><p>YouTube is not connected yet.</p></section>'
+    name = " ".join(str(row_value(channel, "page_name", "") or "").split()) or "YouTube"
+    handle = display_handle(channel)
+    who = f"{name} · @{handle}" if handle else name
+    loaded = isinstance(block, dict) and (youtube_has_numbers(block) or block.get("errors"))
+    if not loaded:
+        return (
+            '<section class="panel youtube">'
+            '<div class="panel-head"><span class="badge youtube">yt</span><h2>YouTube</h2></div>'
+            f"<p>{html.escape(who)}</p>"
+            "<p>YouTube numbers are not loaded yet.</p>"
+            '<div class="kpis">'
+            '<article class="kpi"><span>Subscribers</span><strong>—</strong></article>'
+            '<article class="kpi"><span>Views</span><strong>—</strong></article>'
+            "</div></section>"
+        )
+    deltas = block.get("deltas") or {}
+    followers = block.get("followers")
+    views = block.get("views")
+    videos = block.get("video_count")
+    if isinstance(followers, bool) or not isinstance(followers, int):
+        followers = None
+    if isinstance(views, bool) or not isinstance(views, int):
+        views = None
+    if isinstance(videos, bool) or not isinstance(videos, int):
+        videos = None
+    tiles = [
+        kpi("Subscribers", followers, deltas.get("followers")),
+        kpi("Channel views", views, deltas.get("views")),
+        kpi("Videos", videos),
+    ]
+    hints = ['<p class="hint">Channel views are the lifetime total, not the last 30 days.</p>']
+    if block.get("hidden"):
+        hints.append('<p class="hint">YouTube hides this subscriber count on the public channel.</p>')
+    if block.get("note"):
+        hints.append(f'<p class="muted">{html.escape(str(block["note"]))}</p>')
+    errors = "".join(
+        f'<p class="error">{html.escape(str(item))}</p>' for item in (block.get("errors") or [])
+    )
+    views_30 = block.get("views_30")
+    if isinstance(views_30, int) and not isinstance(views_30, bool):
+        tiles.append(kpi("Views, 30 days", views_30))
+    if block.get("analytics_note"):
+        hints.append(f'<p class="hint">{html.escape(str(block["analytics_note"]))}</p>')
+    posts = block.get("posts") or []
+    best, rest = split_best(posts)
+    recent = ""
+    if best:
+        recent += "<h3>Best recent</h3>" + render_posts([best], "youtube")
+    if rest:
+        recent += "<h3>Recent videos</h3>" + render_posts(rest, "youtube")
+    elif posts and not best:
+        recent = "<h3>Recent videos</h3>" + render_posts(posts, "youtube")
+    return (
+        '<section class="panel youtube">'
+        '<div class="panel-head"><span class="badge youtube">yt</span><h2>YouTube</h2></div>'
+        f"<p>{html.escape(who)}</p>"
+        f'<div class="kpis">{"".join(tiles)}</div>'
+        + "".join(hints)
+        + recent
+        + errors
+        + "</section>"
+    )
+
+
+def render_threads_panel():
+    return '<section class="panel"><h2>Threads</h2><p>Threads is not connected yet.</p></section>'
+
+
+def render_schedule_limit(network):
+    if network == "youtube":
+        text = "Scheduling a YouTube video is not available yet."
+    elif network == "threads":
+        text = "Scheduling a Threads post is not available yet."
+    else:
+        return ""
+    return f'<section class="panel"><p>{html.escape(text)}</p></section>'
+
+
+def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, holds=None, tone="", weeks=None, reel_hours=None, own_tags=None, network="", channel=None):
+    shown = network if network in NETWORK_CHOICES else "all"
     instagram = f"@{row['ig_username']}" if row["ig_username"] else "No linked Instagram"
+    refresh = ""
+    if shown in {"all", "instagram", "facebook"} or (shown == "youtube" and channel is not None):
+        refresh = (
+            '<form method="post" action="/analytics/refresh">'
+            f"{hidden_network(network)}"
+            '<button class="pill" type="submit">Refresh</button></form>'
+        )
     body = f"""
     <div class="page-head">
       <div>
         <h1>Analytics</h1>
         <p class="muted">{html.escape(row["page_name"])} · {html.escape(instagram)} · saved {html.escape(format_ist(row["updated_at"]))}</p>
+        {network_strip(shown, "home")}
       </div>
       <div class="head-actions">
-        <form method="post" action="/analytics/refresh"><button class="pill" type="submit">Refresh</button></form>
-        <a class="pill" href="/auth/meta/start">Reconnect</a>
+        {refresh}
       </div>
     </div>
     """
+    if shown == "threads":
+        return page_shell("Analytics", body + render_threads_panel())
+    if shown == "youtube":
+        youtube_block = None
+        if snapshot is not None:
+            try:
+                loaded = json.loads(snapshot["payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, dict):
+                apply_follower_history(loaded, history or [], snapshot["fetched_at"])
+                youtube_block = loaded.get("youtube")
+                if isinstance(youtube_block, dict):
+                    body += f'<p class="muted">Updated {html.escape(format_ist(snapshot["fetched_at"]))}.</p>'
+        body += render_youtube_panel(channel, youtube_block)
+        if youtube_has_numbers(youtube_block):
+            body += render_trend(history, "youtube")
+        return page_shell("Analytics", body)
     body += login_note(row)
     if notice:
         body += f'<p class="warn">{html.escape(notice)}</p>'
-    body += render_thanks(thanks, holds)
-    body += render_reply_tone(tone)
+    waiting = holds_panel(holds)
     if snapshot is None:
+        if shown == "all" and channel is not None:
+            body += render_result_strip({}, "all", channel)
+        body += waiting
         body += '<section class="panel"><p>Analytics have not been loaded yet. Refresh to pull the last 30 days.</p></section>'
+        body += render_thanks(thanks)
+        body += render_reply_tone(tone)
         return page_shell("Analytics", body)
     payload = json.loads(snapshot["payload_json"])
     apply_follower_history(payload, history or [], snapshot["fetched_at"])
     body += f'<p class="muted">Updated {html.escape(format_ist(snapshot["fetched_at"]))}. Facebook view counts often lag by a day or two.</p>'
-    body += render_network("Instagram", payload.get("instagram"), replies)
-    labels, weekdays = best_time_summary((payload.get("instagram") or {}).get("posts") or [])
-    if labels:
+    body += render_result_strip(payload, shown, channel)
+    body += waiting
+    if shown == "all":
+        body += render_week_lines(weeks, row.get("id") if isinstance(row, dict) else row["id"] if "id" in row.keys() else None)
+        body += render_trend(history, "all")
+    elif shown in {"instagram", "facebook"}:
+        body += render_trend(history, shown)
+    body += render_reply_tone(tone)
+    body += render_thanks(thanks)
+    instagram_block = payload.get("instagram") or {}
+    if shown in {"all", "instagram"} and (reel_hours and reel_hours[0]):
+        labels, weekdays = reel_hours
+        hour_hint = "Taken from views on reels saved over the last 30 days. A highlighted day is one of those hours."
+    elif shown in {"all", "instagram"}:
+        labels, weekdays = best_time_summary(instagram_block.get("posts") or [])
+        hour_hint = "Taken from likes and comments on the recent posts. A highlighted day is one of those better hours."
+    else:
+        labels, weekdays, hour_hint = [], set(), ""
+    online = (instagram_block.get("online_hours") or []) if shown in {"all", "instagram"} else []
+    if online:
+        hour_hint += " Followers online is the clock hours Meta reports, without a weekday."
+    if shown in {"all", "instagram"} and (labels or online):
         names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
         cells = []
         for index, name in enumerate(names):
@@ -5770,11 +7219,21 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
         body += (
             '<section class="panel"><h2>Better recent Instagram times</h2>'
             f"{weekly}"
-            '<p class="hint">Taken from likes and comments on the recent posts above. A highlighted day is one of those better hours.</p>'
+            f'<p class="hint">{html.escape(hour_hint)}</p>'
             f'<div class="week heat" style="margin-bottom:0.8rem">{"".join(cells)}</div>'
-            f'<div class="mix">{chips}</div></section>'
+            f'<div class="mix">{chips}</div>'
+            + (
+                '<p class="hint">Followers online</p><div class="mix">'
+                + "".join(f'<span class="mini">Online {html.escape(hour)}</span>' for hour in online)
+                + "</div>"
+                if online else ""
+            )
+            + "</section>"
         )
-    body += render_network("Facebook", payload.get("facebook"), replies)
+    if shown in {"all", "instagram"}:
+        body += render_network("Instagram", payload.get("instagram"), replies, own_tags)
+    if shown in {"all", "facebook"}:
+        body += render_network("Facebook", payload.get("facebook"), replies)
     shared = payload.get("errors") or []
     if shared:
         body += error_page(shared)
@@ -5785,7 +7244,7 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
     if row is None:
         return page_shell(
             "Create post",
-            '<section class="panel"><p>Connect Meta before composing.</p><p><a class="create" href="/auth/meta/start">Connect Meta</a></p></section>',
+            '<section class="panel"><p>Add a Facebook login on Connections before composing.</p><p><a class="create" href="/connections">Connections</a></p></section>',
         )
     if form is None:
         form = {}
@@ -6241,24 +7700,24 @@ def prepare_intro(mode, music_mix=False):
         return (
             "Takes the next videos in the reel folder that are not already drafted. "
             "Each reel keeps the audio it already has. "
-            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+            "Times use the saved posting slots. Drafts stay drafts."
         )
     if mode == "random":
         return (
             "Takes videos at random from the reel folder, skipping ones that already have a draft. "
             "Each one gets a random song from the music folder. "
-            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+            "Times use the saved posting slots. Drafts stay drafts."
         )
     if mode == "match":
         return (
             "Takes the next videos in the reel folder that are not already drafted. "
             "Gemma picks the song that fits each reel. If that model is not answering, a random song is used. "
-            "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+            "Times use the saved posting slots. Drafts stay drafts."
         )
     return (
         "Takes the next videos in the reel folder that are not already drafted. "
         "A music folder mixes the next song. "
-        "Times use the better Instagram hours when those exist, otherwise the posting slots. Drafts stay drafts."
+        "Times use the saved posting slots. Drafts stay drafts."
     )
 
 
@@ -6312,7 +7771,36 @@ def qc_boxes(checks, disabled=False):
     return '<div class="qc-list">' + "".join(parts) + "</div>"
 
 
-def render_prepare_tools(caption_prompt, status, mode="order", caption_notice="", music_mix=False, checks=None):
+def prepare_network_picks(prepare_networks, has_instagram, has_youtube=False):
+    """Checked networks for the next drafts. An explicit empty list stays empty."""
+    if prepare_networks is None:
+        picked = ["facebook", "instagram"] if has_instagram else ["facebook"]
+    else:
+        picked = [item for item in prepare_networks if item in {"facebook", "instagram", "youtube"}]
+        if not has_instagram:
+            picked = [item for item in picked if item != "instagram"]
+        if not has_youtube:
+            picked = [item for item in picked if item != "youtube"]
+    facebook = " checked" if "facebook" in picked else ""
+    instagram = " checked" if has_instagram and "instagram" in picked else ""
+    instagram_off = "" if has_instagram else " disabled"
+    youtube = ""
+    hint = "New reels go to the networks checked here. Prepare saves this for this Page."
+    if has_youtube:
+        checked = " checked" if "youtube" in picked else ""
+        youtube = f'<label><input type="checkbox" name="prepare_youtube" value="1"{checked}> YouTube</label>'
+        hint += " YouTube uploads the video when its time arrives."
+    return (
+        f'<p class="hint">{html.escape(hint)}</p>'
+        '<div class="net-picks">'
+        f'<label><input type="checkbox" name="prepare_facebook" value="1"{facebook}> Facebook</label>'
+        f'<label><input type="checkbox" name="prepare_instagram" value="1"{instagram}{instagram_off}> Instagram</label>'
+        f"{youtube}"
+        "</div>"
+    )
+
+
+def render_prepare_tools(caption_prompt, status, mode="order", caption_notice="", music_mix=False, checks=None, network="", prepare_networks=None, has_instagram=True, has_youtube=False):
     stage = str((status or {}).get("stage") or "")
     running = stage in {"fill", "prepare", "recheck"}
     boxes = qc_boxes(checks, disabled=running)
@@ -6323,6 +7811,8 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
     else:
         action = f"""
         <form method="post" action="/planner/settings">
+          {hidden_network(network)}
+          {prepare_network_picks(prepare_networks, has_instagram, has_youtube)}
           <p class="hint">Checked checks run for this Page. Unchecked checks are skipped.</p>
           {boxes}
           <div class="segment">
@@ -6341,12 +7831,14 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
       <p class="hint">{html.escape(prepare_intro(mode, music_mix))}</p>
       {action}
     </section>
+    <!-- tool-split -->
     <section class="panel">
       <h2>Caption prompt</h2>
       <p class="hint">This prompt tells Prepare what kind of caption to write. Leave it empty for a short Reel caption. The cover, spoken words, and liked hashtags are still included. It is saved for this Page and is not posted.</p>
       {notice}
       <form method="post" action="/planner/settings">
         <input type="hidden" name="action" value="caption_prompt">
+        {hidden_network(network)}
         <label class="field">Prompt
           <textarea class="caption-prompt" name="caption_prompt" maxlength="800" placeholder="One short line, then a sentence about what is on screen. Sound like a text to a friend.">{prompt}</textarea>
         </label>
@@ -6355,13 +7847,14 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
       <form method="post" action="/planner/settings">
         <input type="hidden" name="action" value="caption_prompt">
         <input type="hidden" name="clear" value="1">
+        {hidden_network(network)}
         <button class="quiet" type="submit">Clear prompt</button>
       </form>
     </section>
     """
 
 
-def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", use="", path="", notice=""):
+def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", use="", path="", notice="", network=""):
     parts = []
     if str(post_id or "").isdigit():
         parts.append(f"post={int(post_id)}")
@@ -6379,12 +7872,14 @@ def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", u
         parts.append("use=" + use)
     if path:
         parts.append("path=" + quote(str(path), safe="/"))
+    if network in NETWORK_CHOICES:
+        parts.append("network=" + network)
     if not parts:
         return "/schedule"
     return "/schedule?" + "&".join(parts)
 
 
-def render_browser(kind, listing, selected_id, select_all, month, saved_folder):
+def render_browser(kind, listing, selected_id, select_all, month, saved_folder, network=""):
     if not listing:
         return ""
     current = listing["current"]
@@ -6395,10 +7890,10 @@ def render_browser(kind, listing, selected_id, select_all, month, saved_folder):
             saved = str(root)
     rows = []
     if listing["parent"]:
-        href = schedule_href(selected_id, select_all, month, pick=kind, at=listing["parent"])
+        href = schedule_href(selected_id, select_all, month, pick=kind, at=listing["parent"], network=network)
         rows.append(f'<a href="{html.escape(href)}">Up</a>')
     for name, path in listing["folders"]:
-        href = schedule_href(selected_id, select_all, month, pick=kind, at=path)
+        href = schedule_href(selected_id, select_all, month, pick=kind, at=path, network=network)
         rows.append(f'<a href="{html.escape(href)}">{html.escape(name)}</a>')
     file_rows = []
     same_folder = kind == "reel" and saved and current == saved
@@ -6409,13 +7904,14 @@ def render_browser(kind, listing, selected_id, select_all, month, saved_folder):
                 + html.escape(name)
                 + '</span><form method="post" action="/planner/settings">'
                 + '<input type="hidden" name="action" value="draft_reel">'
+                + hidden_network(network)
                 + f'<input type="hidden" name="filename" value="{html.escape(name)}">'
                 + '<button class="pill" type="submit">Make draft</button></form></div>'
             )
         else:
             file_rows.append(f'<p class="hint">{html.escape(name)}</p>')
-    use_href = schedule_href(selected_id, select_all, month, use=kind, path=current)
-    close_href = schedule_href(selected_id, select_all, month)
+    use_href = schedule_href(selected_id, select_all, month, use=kind, path=current, network=network)
+    close_href = schedule_href(selected_id, select_all, month, network=network)
     error = f'<p class="error">{html.escape(listing["error"])}</p>' if listing["error"] else ""
     empty = ""
     if not listing["folders"] and not listing["files"]:
@@ -6472,9 +7968,42 @@ def draft_is_ready(row):
     return not any(mark in note for mark in NOT_READY_MARKS)
 
 
-def render_draft_strip(drafts, running, select_all=False, selected_id=None, month=False):
+def draft_network_controls(row, has_instagram, month=False, network="", form_id=None, has_youtube=False):
+    """Network checks for one draft. The form stays outside the queue form."""
+    if row["status"] != "draft":
+        return "", ""
+    post_id = int(row["id"])
+    form_id = form_id or f"networks-{post_id}"
+    names = [item for item in (row["networks"] or "").split(",") if item]
+    view = '<input type="hidden" name="view" value="month">' if month else ""
+    view += hidden_network(network)
+    facebook = " checked" if "facebook" in names else ""
+    instagram = " checked" if has_instagram and "instagram" in names else ""
+    instagram_off = "" if has_instagram else " disabled"
+    youtube = ""
+    if has_youtube:
+        checked = " checked" if "youtube" in names else ""
+        youtube = f'<label><input type="checkbox" name="youtube" value="1" form="{form_id}"{checked}> YouTube</label>'
+    picks = (
+        '<div class="net-picks">'
+        f'<label><input type="checkbox" name="facebook" value="1" form="{form_id}"{facebook}> Facebook</label>'
+        f'<label><input type="checkbox" name="instagram" value="1" form="{form_id}"{instagram}{instagram_off}> Instagram</label>'
+        f"{youtube}"
+        f'<button class="quiet" type="submit" form="{form_id}">Save</button>'
+        "</div>"
+    )
+    form = (
+        f'<form id="{form_id}" method="post" action="/planner/settings">'
+        f'<input type="hidden" name="action" value="networks">{view}'
+        f'<input type="hidden" name="post_id" value="{post_id}"></form>'
+    )
+    return picks, form
+
+
+def render_draft_strip(drafts, running, select_all=False, selected_id=None, month=False, network="", has_instagram=True, has_youtube=False):
     cards = []
     delete_forms = []
+    network_forms = []
     for post in drafts:
         row = post["row"]
         music = row["audio_label"] if "audio_label" in row.keys() else ""
@@ -6491,19 +8020,27 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
         post_id = int(row["id"])
         delete = ""
         view_field = '<input type="hidden" name="view" value="month">' if month else ""
+        net_field = hidden_network(network)
         if not running:
             delete = f'<button class="danger card-delete" type="submit" form="delete-draft-{post_id}">Delete</button>'
             delete_forms.append(
                 f'<form id="delete-draft-{post_id}" method="post" action="/planner/settings">'
-                f'<input type="hidden" name="action" value="delete">{view_field}'
+                f'<input type="hidden" name="action" value="delete">{view_field}{net_field}'
                 f'<input type="hidden" name="post_id" value="{post_id}"></form>'
             )
         ready = '<span class="status published">Ready</span>' if draft_is_ready(row) else ""
+        names = [item for item in (row["networks"] or "").split(",") if item]
+        ask = comment_ask_text(row)
+        if ask and "instagram" in names:
+            bits += f'<span class="hint">{html.escape(clip(ask, 80))}</span>'
+        picks, network_form = draft_network_controls(row, has_instagram, month, network, has_youtube=has_youtube)
+        if network_form:
+            network_forms.append(network_form)
         cards.append(
             '<div class="check-row">'
             f'<input type="checkbox" name="post_id" value="{post_id}"{checked}>'
-            f'<div class="draft-card"><a class="idea-card" href="{schedule_href(post_id, select_all, month)}">{plan_thumb(post)}'
-            f'<span class="status draft">Draft</span>{ready}<strong>{html.escape(caption)}</strong>{bits}</a>{delete}</div>'
+            f'<div class="draft-card"><a class="idea-card" href="{schedule_href(post_id, select_all, month, network=network)}">{plan_thumb(post)}'
+            f'<span class="status draft">Draft</span>{ready}{audience_marks(row)}<strong>{html.escape(caption)}</strong>{bits}</a>{picks}{delete}</div>'
             "</div>"
         )
     inner = "".join(cards) if cards else '<p class="hint">No drafts yet. Save a draft from Create post, or prepare the next reels.</p>'
@@ -6512,8 +8049,8 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
         chosen = "pill on" if select_all else "pill"
         tools = (
             '<div class="draft-tools">'
-            f'<a class="{chosen}" href="{schedule_href(selected_id, True, month)}">Select all</a>'
-            f'<a class="pill" href="{schedule_href(selected_id, False, month)}">Clear selection</a>'
+            f'<a class="{chosen}" href="{schedule_href(selected_id, True, month, network=network)}">Select all</a>'
+            f'<a class="pill" href="{schedule_href(selected_id, False, month, network=network)}">Clear selection</a>'
             "</div>"
         )
     if running:
@@ -6523,21 +8060,104 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
             '<div class="draft-actions">'
             '<button type="submit" name="action" value="queue">Queue checked drafts</button>'
             '<button class="danger" type="submit" name="action" value="delete">Delete checked drafts</button>'
+            '<button class="pill" type="submit" name="action" value="trial_keep">Trial, keep it</button>'
+            '<button class="pill" type="submit" name="action" value="trial_share">Trial, share if it does well</button>'
+            '<button class="pill" type="submit" name="action" value="trial_clear">Not a trial</button>'
+            '<button class="pill" type="submit" name="action" value="ask_on">Ask for a comment</button>'
+            '<button class="pill" type="submit" name="action" value="ask_off">Don\'t ask</button>'
             "</div>"
         )
     return f"""
     {tools}
     <form method="post" action="/planner/settings">
       {'<input type="hidden" name="view" value="month">' if month else ''}
+      {hidden_network(network)}
       <div class="idea-strip">{inner}</div>
-      <p class="hint">Checked drafts are queued at their saved times, or deleted. Unchecked drafts stay drafts. A past time has to be moved forward before it can be queued.</p>
+      <p class="hint">Checked drafts are queued, deleted, or marked. A trial is shown to people who do not follow you. Keep it until you share it in the app, or let Instagram share it if it does well. A trial has to be a new video. Facebook still publishes a normal Reel. An Instagram Reel also goes out as a Story when the video is 3 to 60 seconds and 100 MB or smaller. A trial Reel does not. Ask for a comment turns the Instagram caption into a prompt. Prepare writes one short question onto that caption. A past time still has to be moved forward before it can be queued.</p>
       {button}
     </form>
     {"".join(delete_forms)}
+    {"".join(network_forms)}
     """
 
 
-def render_week(posts, good_weekdays=None, select_all=False, weeks=1):
+DRAG_SCRIPT = """<script data-poll="drag">
+(function () {
+  var card = null;
+  function clearDays() {
+    var marked = document.querySelectorAll(".day.drop");
+    for (var i = 0; i < marked.length; i++) marked[i].classList.remove("drop");
+  }
+  document.addEventListener("dragstart", function (event) {
+    var node = event.target.closest ? event.target.closest("[data-post]") : null;
+    if (!node) return;
+    card = node;
+    event.dataTransfer.setData("text/plain", node.getAttribute("data-post") || "");
+    event.dataTransfer.effectAllowed = "move";
+    node.classList.add("dragging");
+  });
+  document.addEventListener("dragend", function () {
+    if (card) card.classList.remove("dragging");
+    card = null;
+    clearDays();
+  });
+  document.addEventListener("dragover", function (event) {
+    var day = event.target.closest ? event.target.closest("[data-day]") : null;
+    if (!day || !card) return;
+    event.preventDefault();
+    clearDays();
+    day.classList.add("drop");
+  });
+  document.addEventListener("drop", function (event) {
+    var day = event.target.closest ? event.target.closest("[data-day]") : null;
+    if (!day || !card) return;
+    event.preventDefault();
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action = "/planner/settings";
+    function field(name, value) {
+      var input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      form.appendChild(input);
+    }
+    field("action", "move");
+    field("post_id", card.getAttribute("data-post") || "");
+    field("day", day.getAttribute("data-day") || "");
+    if (location.search.indexOf("view=month") !== -1) field("view", "month");
+    var bits = location.search.split("&");
+    for (var n = 0; n < bits.length; n++) {
+      var bit = bits[n].charAt(0) === "?" ? bits[n].slice(1) : bits[n];
+      if (bit.indexOf("network=") === 0) {
+        var chosen = bit.slice(8);
+        if (chosen === "all" || chosen === "instagram" || chosen === "facebook" || chosen === "youtube" || chosen === "threads") field("network", chosen);
+      }
+    }
+    document.body.appendChild(form);
+    form.submit();
+  });
+})();
+</script>"""
+
+
+def network_badges(row):
+    names = [item for item in (row["networks"] or "").split(",") if item]
+    bits = []
+    for name, mark in (("instagram", "ig"), ("facebook", "f"), ("youtube", "yt")):
+        if name in names:
+            bits.append(f'<span class="badge {name}">{mark}</span>')
+    return "".join(bits)
+
+
+def post_on_network(post, network):
+    if network not in {"instagram", "facebook", "youtube", "threads"}:
+        return True
+    names = [item for item in (post["row"]["networks"] or "").split(",") if item]
+    return network in names
+
+
+def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network=""):
     now = datetime.now(IST)
     start = planner_monday(now)
     weeks = 4 if weeks == 4 else 1
@@ -6575,13 +8195,38 @@ def render_week(posts, good_weekdays=None, select_all=False, weeks=1):
                 title = clip(hook, 42) or clip(post["row"]["caption"], 42) or song or post["row"]["media_kind"] or "Post"
                 thumb = plan_thumb(post)
                 song_html = f'<span>{html.escape(song)}</span>' if song else ""
-                label = f'{thumb}<span>{html.escape(moment.strftime("%H:%M"))}</span>{song_html}<strong>{html.escape(title)}</strong>'
-                cards.append(f'<a class="week-card {post["accent"]}" href="{schedule_href(post["row"]["id"], select_all, month)}">{label}</a>')
-            day_link = f'/compose?day={day.date().isoformat()}'
+                safe_status = status if status in {"draft", "queued", "publishing", "published", "failed"} else "queued"
+                state = f'<span class="status {safe_status}">{html.escape(safe_status)}</span>'
+                label = (
+                    f'{thumb}<span>{html.escape(moment.strftime("%H:%M"))}</span>{song_html}'
+                    f'{state}{network_badges(post["row"])}<strong>{html.escape(title)}</strong>{audience_marks(post["row"])}'
+                )
+                drag = ""
+                if status in {"draft", "queued"}:
+                    drag = f' draggable="true" data-post="{int(post["row"]["id"])}"'
+                retry = ""
+                if status == "failed":
+                    view = '<input type="hidden" name="view" value="month">' if month else ""
+                    retry = (
+                        '<form method="post" action="/posts/action">'
+                        f'<input type="hidden" name="post_id" value="{int(post["row"]["id"])}">'
+                        f'{view}{hidden_network(network)}<input type="hidden" name="action" value="retry">'
+                        '<button type="submit">Retry</button></form>'
+                    )
+                cards.append(
+                    f'<div class="week-card {safe_status} {post["accent"]}"{drag}>'
+                    f'<a class="week-link" href="{schedule_href(post["row"]["id"], select_all, month, network=network)}">{label}</a>'
+                    f'{retry}</div>'
+                )
+            day_name = f'{day.strftime("%a").upper()} <b>{day.strftime("%d")}</b>'
+            if network in {"youtube", "threads"}:
+                day_head = f'<span>{day_name}</span>'
+            else:
+                day_head = f'<a href="/compose?day={day.date().isoformat()}">{day_name}</a>'
             month_label = f'<span class="day-month">{html.escape(day.strftime("%b"))}</span>' if month and offset == 0 else ""
             today_mark = '<span class="today-mark">Today</span>' if day.date() == now.date() else ""
             columns.append(
-                f'<div class="{classes}"><div class="day-name"><a href="{day_link}">{day.strftime("%a").upper()} <b>{day.strftime("%d")}</b></a>{month_label}{today_mark}</div>{"".join(cards)}</div>'
+                f'<div class="{classes}" data-day="{day.date().isoformat()}"><div class="day-name">{day_head}{month_label}{today_mark}</div>{"".join(cards)}</div>'
             )
         rows.append('<div class="week">' + "".join(columns) + "</div>")
     if month:
@@ -6592,7 +8237,10 @@ def render_week(posts, good_weekdays=None, select_all=False, weeks=1):
 def result_bits(post):
     bits = []
     for item in post["siblings"]:
-        label = " ".join(part for part in (item["network"], item["delivery_status"]) if part)
+        network = item["network"]
+        if network == "instagram_story":
+            network = "Instagram story"
+        label = " ".join(part for part in (network, item["delivery_status"]) if part)
         if item["delivery_error"]:
             label += f": {item['delivery_error']}"
         counts = []
@@ -6609,9 +8257,10 @@ def result_bits(post):
     return "".join(bits)
 
 
-def post_actions(row, month=False):
+def post_actions(row, month=False, network=""):
     actions = []
     view = '<input type="hidden" name="view" value="month">' if month else ""
+    view += hidden_network(network)
     if row["status"] == "draft":
         actions.append(f'<a class="pill" href="/compose?id={row["id"]}">Edit</a>')
         actions.append(
@@ -6648,7 +8297,7 @@ def week_mix(posts, weeks=1):
     return counts
 
 
-def render_side_panel(posts, selected_id, month=False):
+def render_side_panel(posts, selected_id, month=False, network="", has_instagram=True, has_youtube=False):
     chosen = next((post for post in posts if str(post["row"]["id"]) == str(selected_id)), None)
     if chosen is None:
         return '<aside class="panel side-panel"><h2>Post</h2><p class="hint">Select a post on the calendar. Click a day name to start a post on that day.</p></aside>'
@@ -6661,44 +8310,75 @@ def render_side_panel(posts, selected_id, month=False):
     hook_line = f"<strong>{html.escape(hook)}</strong>" if hook else ""
     note = row["prepare_note"] if "prepare_note" in row.keys() else ""
     note_line = f'<p class="hint">{html.escape(note)}</p>' if note else ""
+    audience = trial_note(row)
+    audience_line = f'<p class="hint">{html.escape(audience)}</p>' if audience else ""
+    names = [item for item in (row["networks"] or "").split(",") if item]
+    ask = comment_ask_text(row)
+    ask_line = f'<p class="hint">{html.escape(ask)}</p>' if ask and "instagram" in names else ""
     caption = html.escape(row["caption"] or row["media_kind"] or "Attachment")
+    picks, network_form = draft_network_controls(
+        row, has_instagram, month, network, form_id=f"networks-side-{int(row['id'])}", has_youtube=has_youtube,
+    )
     return f"""
     <aside class="panel side-panel">
       <div class="plan-main">
         <span class="status {html.escape(row["status"])}">{html.escape(row["status"])}</span>
         {('<span class="status published">Ready</span>' if draft_is_ready(row) else '')}
+        {network_badges(row)}
+        {audience_marks(row)}
         <span class="muted">{html.escape(when)}</span>
       </div>
       {plan_thumb(chosen, large=True)}
       {frame_forms(row)}
       {hook_line}
       <strong>{caption}</strong>
+      {audience_line}
+      {ask_line}
       <p class="mix">{result_bits(chosen)}</p>
       {music_line}
       {note_line}
       <p class="hint">{tags}</p>
-      <div class="plan-actions">{post_actions(row, month)}</div>
+      {picks}
+      <div class="plan-actions">{post_actions(row, month, network)}</div>
+      {network_form}
     </aside>
     """
 
 
-def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, caption_prompt="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", caption_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None):
-    posts = unique_posts(rows)
+def tool_fold(title, inner, opened=False):
+    flag = " open" if opened else ""
+    return f'<details class="tool-fold"{flag}><summary>{html.escape(title)}</summary>{inner}</details>'
+
+
+def planner_is_limited(network, has_youtube=False):
+    """Threads stays closed. YouTube opens only when a matching channel is on."""
+    return network == "threads" or (network == "youtube" and not has_youtube)
+
+
+def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, caption_prompt="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", caption_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None, network="", prepare_networks=None, has_instagram=True, has_youtube=False):
+    shown = network if network in NETWORK_CHOICES else "all"
+    link_network = network if network in NETWORK_CHOICES else ""
+    limited = planner_is_limited(shown, has_youtube)
+    net = hidden_network(link_network)
+    posts = [post for post in unique_posts(rows) if post_on_network(post, shown)]
     drafts = [post for post in posts if post["row"]["status"] == "draft"]
     running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare"}
-    ideas = render_draft_strip(drafts, running, select_all=select_all, selected_id=selected_id, month=month)
+    ideas = render_draft_strip(drafts, running, select_all=select_all, selected_id=selected_id, month=month, network=link_network, has_instagram=has_instagram, has_youtube=has_youtube)
     banner = prepare_banner(prepare_status)
     if queue_notice:
         banner += f'<p class="warn">{html.escape(queue_notice)}</p>'
     if browse_notice:
         banner += f'<p class="error">{html.escape(browse_notice)}</p>'
-    prepare_tools = render_prepare_tools(caption_prompt, prepare_status, music_mode, caption_notice, music_mix, checks)
+    prepare_tools = render_prepare_tools(
+        caption_prompt, prepare_status, music_mode, caption_notice, music_mix, checks,
+        network=link_network, prepare_networks=prepare_networks, has_instagram=has_instagram, has_youtube=has_youtube,
+    )
     mix = week_mix(posts, 4 if month else 1)
     mix_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in sorted(mix.items()))
     empty_mix = "Tag a post to see the mix for this month." if month else "Tag a post to see the mix for this week."
     mix_row = f'<div class="mix">{mix_bits}</div>' if mix_bits else f'<p class="hint">{empty_mix}</p>'
     good_line = ""
-    if good_labels:
+    if good_labels and not limited:
         good_line = '<p class="hint">Recent Instagram posts did better around ' + html.escape(", ".join(good_labels)) + ".</p>"
     cards = []
     for post in posts:
@@ -6708,11 +8388,13 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         caption = clip(row["caption"], 120) or row["media_kind"] or "Attachment"
         cards.append(
             f"""
-            <a class="plan-card {post["accent"]}" href="{schedule_href(row["id"], select_all, month)}">
+            <a class="plan-card {post["accent"]}" href="{schedule_href(row["id"], select_all, month, network=link_network)}">
               {plan_thumb(post)}
               <div>
                 <div class="plan-main">
                   <span class="status {html.escape(row["status"])}">{html.escape(row["status"])}</span>
+                  {network_badges(row)}
+                  {audience_marks(row)}
                   <span class="muted">{html.escape(format_ist(row["publish_at"]))}</span>
                   {result_bits(post)}
                 </div>
@@ -6727,7 +8409,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     for item in hashtags or []:
         hash_rows.append(
             f'<div class="reel-row"><span><strong>{html.escape(item["name"])}</strong><br><span class="hint">{html.escape(clip(item["body"], 80))}</span></span>'
-            f'<form method="post" action="/hashtags"><input type="hidden" name="action" value="delete"><input type="hidden" name="set_id" value="{int(item["id"])}"><button class="quiet" type="submit">Delete</button></form></div>'
+            f'<form method="post" action="/hashtags"><input type="hidden" name="action" value="delete">{net}<input type="hidden" name="set_id" value="{int(item["id"])}"><button class="quiet" type="submit">Delete</button></form></div>'
         )
     reel_root, _reel_root_error = safe_reel_root(reel_inbox) if reel_inbox else (None, None)
     reel_rows = []
@@ -6735,7 +8417,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         thumb = reel_thumb(reel_root, name) if reel_root else ""
         reel_rows.append(
             f'<div class="reel-row"><span class="reel-file">{thumb}<span>{html.escape(name)}</span></span>'
-            f'<form method="post" action="/planner/settings"><input type="hidden" name="action" value="draft_reel"><input type="hidden" name="filename" value="{html.escape(name)}"><button class="pill" type="submit">Make draft</button></form></div>'
+            f'<form method="post" action="/planner/settings"><input type="hidden" name="action" value="draft_reel">{net}<input type="hidden" name="filename" value="{html.escape(name)}"><button class="pill" type="submit">Make draft</button></form></div>'
         )
     reel_note = f'<p class="error">{html.escape(reel_error)}</p>' if reel_error else ""
     mix_checked = " checked" if music_mix else ""
@@ -6746,6 +8428,7 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         kept += '<input type="hidden" name="select" value="all">'
     if month:
         kept += '<input type="hidden" name="view" value="month">'
+    kept += net
     browse_forms = (
         f'<form id="reel-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="reel">{kept}</form>'
         f'<form id="music-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="music">{kept}</form>'
@@ -6757,54 +8440,22 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         select_all,
         month,
         saved_reel if pick == "reel" else saved_music,
+        link_network,
     ) if pick in {"reel", "music"} and listing else ""
     reel_browser = browser if pick == "reel" else ""
     music_browser = browser if pick == "music" else ""
     reel_list = "" if pick == "reel" else ("".join(reel_rows) or '<p class="hint">No videos listed.</p>')
     choice_hint = music_choice_hint(music_mode) if music_mix else "Saved for when mixing is on."
-    body = f"""
-    <div class="page-head">
-      <div>
-        <h1>Planning</h1>
-        <p class="muted">Click a day name to schedule then. Click a post to open it. India time. The queue checks about every 30 seconds.</p>
-      </div>
-    </div>
-    {banner}
-    <div class="view-head">
-      <div>
-        <h2>{"This month" if month else "This week"}</h2>
-        {f'<p class="hint">{html.escape(planner_monday().strftime("%d %b"))} – {html.escape((planner_monday() + timedelta(days=27)).strftime("%d %b"))}</p>' if month else ''}
-      </div>
-      <div class="draft-tools">
-        <a class="{"pill" if month else "pill on"}" href="{schedule_href(selected_id, select_all, False)}">Week</a>
-        <a class="{"pill on" if month else "pill"}" href="{schedule_href(selected_id, select_all, True)}">Month</a>
-      </div>
-    </div>
-    {mix_row}
-    {good_line}
-    {render_week(posts, good_weekdays, select_all, 4 if month else 1)}
-    <section class="drafts">
-      <h2>Drafts</h2>
-      {ideas}
-    </section>
-    <div class="planner">
-      <section>
-        <h2 class="section-label">All posts</h2>
-        {list_html}
-      </section>
-      {render_side_panel(posts, selected_id, month)}
-    </div>
-    <section class="library">
-      <h2>Library</h2>
-      <p class="hint">Slots, hashtags, the reel folder, music, and the caption prompt. Preparing still only makes drafts.</p>
-      {browse_forms}
-      <div class="tool-grid">
-      {prepare_tools}
+    prepare_html, prompt_html = prepare_tools.split("<!-- tool-split -->", 1)
+    stage = str((prepare_status or {}).get("stage") or "")
+    slots_html = f"""
       <section class="panel">
         <h2>Posting slots</h2>
-        <p class="hint">India times. Create post can use the next open slot.</p>
+        <p class="hint">India times. Prepare uses these saved times. Create post can use the next open slot.</p>
+        {good_line}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="slots">
+          {net}
           <label class="field">Times
             <input type="text" name="slots" placeholder="10:00, 18:00" value="{slot_value}">
           </label>
@@ -6812,12 +8463,15 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
           <a class="pill" href="/compose?slot=next">Next slot</a>
         </form>
       </section>
+    """
+    hash_html = f"""
       <section class="panel">
         <h2>Hashtag sets</h2>
         <p class="hint">Saved lines you can insert while writing a caption.</p>
         {''.join(hash_rows) or '<p class="hint">No sets yet.</p>'}
         <form method="post" action="/hashtags">
           <input type="hidden" name="action" value="save">
+          {net}
           <label class="field">Name
             <input type="text" name="name" maxlength="40">
           </label>
@@ -6827,12 +8481,15 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
           <button class="pill" type="submit">Save set</button>
         </form>
       </section>
+    """
+    reel_html = f"""
       <section class="panel">
         <h2>Reel folder</h2>
         <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. The chosen folder fills the box and is stored when you press Save folder. Making a draft copies the video. A song is mixed in only when Mix a song into each reel is on for this Page. Nothing is published until you schedule it.</p>
         {reel_note}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="inbox">
+          {net}
           <div class="path-line">
             <label class="field">Folder
               <input type="text" name="reel_inbox" value="{html.escape(reel_inbox or "")}">
@@ -6844,12 +8501,15 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         {reel_browser}
         {reel_list}
       </section>
+    """
+    music_html = f"""
       <section class="panel">
         <h2>Music</h2>
         <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. Save music stores the folder. When mixing is on, Prepare mixes one song into each reel and saves that copy for Instagram and Facebook.</p>
         {f'<p class="error">{html.escape(music_error)}</p>' if music_error else ''}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="music">
+          {net}
           <label class="field"><input type="checkbox" name="music_mix" value="1"{mix_checked}> Mix a song into each reel</label>
           {music_choice_html(music_mode)}
           <p class="hint">{html.escape(choice_hint)}</p>
@@ -6872,10 +8532,62 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         {music_browser}
         {music_folder_hint(music_mode, music_dir, music_next, music_count, music_mix)}
       </section>
-      </div>
-    </section>
     """
-    return page_shell("Planning", body)
+    folds = "".join((
+        tool_fold("Prepare drafts", prepare_html, stage in {"fill", "prepare", "recheck"}),
+        tool_fold("Caption prompt", prompt_html, bool(caption_notice)),
+        tool_fold("Posting slots", slots_html, False),
+        tool_fold("Hashtag sets", hash_html, False),
+        tool_fold("Reel folder", reel_html, pick == "reel" or bool(reel_error)),
+        tool_fold("Music", music_html, pick == "music" or bool(music_error)),
+    ))
+    calendar = (
+        '<div class="calendar-block">'
+        + render_week(posts, good_weekdays, select_all, 4 if month else 1, link_network)
+        + "</div><!-- /calendar -->"
+    )
+    body = f"""
+    <div class="page-head">
+      <div>
+        <h1>Planning</h1>
+        <p class="muted">Click a day name to schedule then. Click a post to open it. Drag a draft or a queued post onto another day. Its clock time stays. India time. The queue checks about every 30 seconds.</p>
+        {network_strip(shown, "plan", selected_id, month)}
+      </div>
+    </div>
+    {banner}
+    {render_schedule_limit(shown) if limited else ""}
+    <div class="plan-board">
+      <div class="plan-calendar">
+        <div class="view-head">
+          <div>
+            <h2>{"This month" if month else "This week"}</h2>
+            {f'<p class="hint">{html.escape(planner_monday().strftime("%d %b"))} – {html.escape((planner_monday() + timedelta(days=27)).strftime("%d %b"))}</p>' if month else ''}
+          </div>
+          <div class="draft-tools">
+            <a class="{"pill" if month else "pill on"}" href="{schedule_href(selected_id, select_all, False, network=link_network)}">Week</a>
+            <a class="{"pill on" if month else "pill"}" href="{schedule_href(selected_id, select_all, True, network=link_network)}">Month</a>
+          </div>
+        </div>
+        {mix_row}
+        {good_line}
+        {calendar}
+      </div>
+      <section class="plan-posts">
+        <h2 class="section-label">All posts</h2>
+        {list_html}
+      </section>
+      <div class="plan-rail">
+        {render_side_panel(posts, selected_id, month, link_network, has_instagram, has_youtube)}
+        {"" if limited else f'''<section class="drafts">
+          <h2>Drafts</h2>
+          {ideas}
+        </section>
+        {browse_forms}
+        {folds}'''}
+      </div>
+    </div>
+    """
+    return page_shell("Planning", body + DRAG_SCRIPT)
 
 
 def parse_request_body(content_type, raw):
@@ -6933,17 +8645,28 @@ def delete_media(stored_name, db=None, except_id=None):
 
 def insight_number(metric):
     total = metric.get("total_value")
-    if isinstance(total, dict) and isinstance(total.get("value"), (int, float)):
+    if isinstance(total, dict) and isinstance(total.get("value"), (int, float)) and not isinstance(total.get("value"), bool):
         return int(total["value"])
     values = metric.get("values") or []
     amount = 0
     seen = False
     for item in values:
         value = item.get("value")
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             amount += int(value)
             seen = True
     return amount if seen else None
+
+
+def insight_float(metric):
+    total = metric.get("total_value")
+    if isinstance(total, dict) and isinstance(total.get("value"), (int, float)) and not isinstance(total.get("value"), bool):
+        return float(total["value"])
+    for item in metric.get("values") or []:
+        value = item.get("value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
 
 
 def graph_optional(path, params):
@@ -7136,41 +8859,91 @@ def reel_thumb(root, filename):
     return thumb_img(video_still(path, key, parent) or "")
 
 
+POST_WINDOW_DAYS = 30
+POST_FETCH_CAP = 40
+
+
+def window_items(path, token, field_sets, time_key):
+    """Newest posts inside 30 days, at most 40. An older post ends the walk."""
+    last_error = None
+    cutoff = datetime.now(timezone.utc) - timedelta(days=POST_WINDOW_DAYS)
+    for fields in field_sets:
+        params = {"fields": fields, "limit": "25", "access_token": token}
+        payload, error = graph_optional(path, params)
+        if payload is None:
+            last_error = error
+            continue
+        collected = []
+        seen = set()
+        while True:
+            stop = False
+            before = len(collected)
+            for item in payload.get("data") or []:
+                moment = parse_iso(item.get(time_key)) if item.get(time_key) else None
+                if moment is not None and moment < cutoff:
+                    stop = True
+                    break
+                ident = str(item.get("id") or "")
+                if ident and ident in seen:
+                    continue
+                if ident:
+                    seen.add(ident)
+                collected.append(item)
+                if len(collected) >= POST_FETCH_CAP:
+                    stop = True
+                    break
+            if stop or len(collected) == before:
+                return collected, None
+            after = ((payload.get("paging") or {}).get("cursors") or {}).get("after")
+            if not after or after == params.get("after") or not (payload.get("data") or []):
+                return collected, None
+            params = {"fields": fields, "limit": "25", "after": after, "access_token": token}
+            payload, error = graph_optional(path, params)
+            if payload is None:
+                return collected, None
+    return [], last_error
+
+
+def posted_stamp(value):
+    moment = parse_iso(value) if value else None
+    if moment is None:
+        return ""
+    return moment.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
 def recent_facebook_posts(page_id, token):
     fields = "id,message,created_time,permalink_url,full_picture,picture"
-    payload, error = graph_optional(
+    items, error = window_items(
         f"{page_id}/published_posts",
-        {"fields": fields + ",shares,reactions.summary(true),comments.summary(true)", "limit": "6", "access_token": token},
+        token,
+        (
+            fields + ",shares,reactions.summary(true),comments.summary(true)",
+            fields,
+            "id,message,created_time,permalink_url",
+        ),
+        "created_time",
     )
-    if payload is None:
-        payload, error = graph_optional(
-            f"{page_id}/published_posts",
-            {"fields": fields, "limit": "6", "access_token": token},
-        )
-    if payload is None:
-        payload, error = graph_optional(
-            f"{page_id}/published_posts",
-            {"fields": "id,message,created_time,permalink_url", "limit": "6", "access_token": token},
-        )
-    if payload is None:
+    if error and not items:
         return [], error
     posts = []
-    for item in payload.get("data") or []:
+    for item in items:
         reactions = ((item.get("reactions") or {}).get("summary") or {}).get("total_count")
         comments = ((item.get("comments") or {}).get("summary") or {}).get("total_count")
         thumb = None
         if item.get("id"):
             key = f"facebook:{item['id']}"
             thumb = cache_picture(item.get("full_picture"), key) or cache_picture(item.get("picture"), key)
+        share_count = (item.get("shares") or {}).get("count") if isinstance(item.get("shares"), dict) else None
         posts.append(
             {
                 "id": item.get("id") or "",
                 "caption": item.get("message") or "",
+                "at": posted_stamp(item.get("created_time")),
                 "when": format_ist(item.get("created_time")),
                 "link": item.get("permalink_url"),
                 "likes": reactions,
                 "comments": comments,
-                "shares": (item.get("shares") or {}).get("count") if isinstance((item.get("shares") or {}).get("count"), int) else None,
+                "shares": share_count if isinstance(share_count, int) else None,
                 "thumb": thumb,
             }
         )
@@ -7178,32 +8951,35 @@ def recent_facebook_posts(page_id, token):
 
 
 def recent_instagram_posts(ig_id, token):
-    base = "id,caption,media_type,timestamp,like_count,comments_count,permalink"
-    payload, error = graph_optional(
+    base = "id,caption,media_type,media_product_type,timestamp,like_count,comments_count,permalink"
+    items, error = window_items(
         f"{ig_id}/media",
-        {"fields": base + ",thumbnail_url,media_url", "limit": "6", "access_token": token},
+        token,
+        (base + ",thumbnail_url,media_url", "id,caption,media_type,timestamp,like_count,comments_count,permalink"),
+        "timestamp",
     )
-    if payload is None:
-        payload, error = graph_optional(
-            f"{ig_id}/media",
-            {"fields": base, "limit": "6", "access_token": token},
-        )
-    if payload is None:
+    if error and not items:
         return [], error
     posts = []
-    for item in payload.get("data") or []:
-        if item.get("media_type") in {"VIDEO", "REELS"}:
+    for item in items:
+        product = (item.get("media_product_type") or "").upper()
+        media_type = (item.get("media_type") or "").upper()
+        if product == "REELS" or media_type in {"VIDEO", "REELS"}:
             picture = item.get("thumbnail_url")
+            media_kind = "reel"
         else:
             picture = item.get("media_url") or item.get("thumbnail_url")
+            media_kind = "image" if media_type in {"IMAGE", "CAROUSEL_ALBUM"} else ""
         posts.append(
             {
                 "id": item.get("id") or "",
                 "caption": item.get("caption") or item.get("media_type") or "",
+                "at": posted_stamp(item.get("timestamp")),
                 "when": format_ist(item.get("timestamp")),
                 "link": item.get("permalink"),
                 "likes": item.get("like_count"),
                 "comments": item.get("comments_count"),
+                "media_kind": media_kind,
                 "thumb": cache_picture(picture, f"instagram:{item['id']}") if item.get("id") else None,
             }
         )
@@ -7272,6 +9048,28 @@ def attach_post_results(posts, network, token):
                 post["views"] = viewed["views"]
             elif "plays" in viewed:
                 post["views"] = viewed["plays"]
+            if post.get("media_kind") == "reel":
+                timing = media_numbers(
+                    f"{remote_id}/insights",
+                    token,
+                    "ig_reels_avg_watch_time,ig_reels_video_view_total_time,follows",
+                )
+                if "ig_reels_avg_watch_time" in timing:
+                    post["avg_watch_ms"] = timing["ig_reels_avg_watch_time"]
+                if "ig_reels_video_view_total_time" in timing:
+                    post["watch_ms"] = timing["ig_reels_video_view_total_time"]
+                if "follows" in timing:
+                    post["follows"] = timing["follows"]
+                for params in (
+                    {"metric": "reels_skip_rate", "access_token": token},
+                    {"metric": "reels_skip_rate", "period": "lifetime", "metric_type": "total_value", "access_token": token},
+                ):
+                    payload, _error = graph_optional(f"{remote_id}/insights", params)
+                    data = (payload or {}).get("data") or []
+                    rate = insight_float(data[0]) if data else None
+                    if rate is not None:
+                        post["skip_rate"] = rate
+                        break
             continue
         if post.get("shares") is None:
             payload, _error = graph_optional(remote_id, {"fields": "shares", "access_token": token})
@@ -7405,7 +9203,48 @@ def read_audience(path, token, facebook=False):
     return audience
 
 
+def read_online_hours(path, token):
+    payload, _error = graph_optional(
+        path,
+        {"metric": "online_followers", "period": "lifetime", "access_token": token},
+    )
+    counts = {}
+    for item in (payload or {}).get("data") or []:
+        values = item.get("values") or []
+        raw = values[-1].get("value") if values else None
+        if not isinstance(raw, dict):
+            continue
+        for hour, count in raw.items():
+            if str(hour).isdigit() and isinstance(count, (int, float)) and not isinstance(count, bool):
+                counts[int(hour) % 24] = int(count)
+    if not counts or max(counts.values()) <= 0:
+        return []
+    ranked = sorted(counts.items(), key=lambda item: item[1], reverse=True)[:3]
+    return [f"{hour:02d}:00" for hour, _count in ranked]
+
+
+def take_recent(block, posts, error, token, network, page_id, ig_username):
+    block["posts"] = []
+    if error:
+        block["errors"].append(error)
+        return
+    if posts:
+        block["month"] = posts
+    shown = list(posts[:6])
+    block["posts"] = shown
+    attach_post_results(posts, network, token)
+    targets = list(shown)
+    best, _rest = split_best(posts)
+    if best is not None and all(best is not item for item in shown):
+        targets.append(best)
+    note = attach_comment_threads(targets, network, token, page_id, ig_username)
+    if note:
+        block["comment_note"] = note
+
+
 def fetch_analytics(row):
+    if account_platform(row) != "facebook":
+        raise RuntimeError(f"{platform_label(account_platform(row))} analytics are not built yet.")
     until = int(time.time())
     since = until - 29 * 24 * 3600
     facebook = {"errors": [], "views_label": "Views", "interactions_label": "Interactions"}
@@ -7435,14 +9274,7 @@ def fetch_analytics(row):
     if audience:
         facebook["audience"] = audience
     posts, error = recent_facebook_posts(row["page_id"], row["page_token"])
-    facebook["posts"] = posts
-    if error:
-        facebook["errors"].append(error)
-    else:
-        attach_post_results(posts, "facebook", row["page_token"])
-        note = attach_comment_threads(posts, "facebook", row["page_token"], row["page_id"], row.get("ig_username"))
-        if note:
-            facebook["comment_note"] = note
+    take_recent(facebook, posts, error, row["page_token"], "facebook", row["page_id"], row.get("ig_username"))
     # Page insight totals are withheld until the Page has 100 likes. An empty result is not an error.
     followers = facebook.get("followers")
     if isinstance(followers, int) and followers < 100 and facebook.get("views") is None and facebook.get("interactions") is None:
@@ -7485,16 +9317,82 @@ def fetch_analytics(row):
         audience = read_audience(f"{row['ig_user_id']}/insights", row["page_token"])
         if audience:
             instagram["audience"] = audience
+        online = read_online_hours(f"{row['ig_user_id']}/insights", row["page_token"])
+        if online:
+            instagram["online_hours"] = online
         posts, error = recent_instagram_posts(row["ig_user_id"], row["page_token"])
-        instagram["posts"] = posts
-        if error:
-            instagram["errors"].append(error)
-        else:
-            attach_post_results(posts, "instagram", row["page_token"])
-            note = attach_comment_threads(posts, "instagram", row["page_token"], row["page_id"], row.get("ig_username"))
-            if note:
-                instagram["comment_note"] = note
+        take_recent(instagram, posts, error, row["page_token"], "instagram", row["page_id"], row.get("ig_username"))
     return {"facebook": facebook, "instagram": instagram, "errors": []}
+
+
+def stat_value(post, key):
+    value = post.get(key)
+    if isinstance(value, bool) or value is None:
+        return None
+    if key == "skip_rate" and isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    return None
+
+
+def record_post_stats(db, payload, account_id):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).replace(microsecond=0).isoformat()
+    db.execute("DELETE FROM post_stat WHERE posted_at != '' AND posted_at < ?", (cutoff,))
+    moment = now_iso()
+    for network in ("facebook", "instagram"):
+        block = payload.get(network) or {}
+        for post in (block.get("month") or block.get("posts") or []):
+            remote_id = str(post.get("id") or "")
+            if not remote_id:
+                continue
+            values = (
+                int(account_id),
+                network,
+                remote_id,
+                str(post.get("at") or ""),
+                clip(post.get("caption"), 180),
+                str(post.get("link") or "")[:300],
+                stat_value(post, "views"),
+                stat_value(post, "reach"),
+                stat_value(post, "likes"),
+                stat_value(post, "comments"),
+                stat_value(post, "saves"),
+                stat_value(post, "shares"),
+                stat_value(post, "avg_watch_ms"),
+                stat_value(post, "watch_ms"),
+                stat_value(post, "skip_rate"),
+                stat_value(post, "follows"),
+                str(post.get("media_kind") or ""),
+                moment,
+            )
+            db.execute(
+                """
+                INSERT INTO post_stat (
+                    account_id, network, remote_id, posted_at, caption, link,
+                    views, reach, likes, comments, saves, shares,
+                    avg_watch_ms, watch_ms, skip_rate, follows, media_kind, fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, network, remote_id) DO UPDATE SET
+                    posted_at = CASE WHEN excluded.posted_at != '' THEN excluded.posted_at ELSE post_stat.posted_at END,
+                    caption = CASE WHEN excluded.caption != '' THEN excluded.caption ELSE post_stat.caption END,
+                    link = CASE WHEN excluded.link != '' THEN excluded.link ELSE post_stat.link END,
+                    views = COALESCE(excluded.views, post_stat.views),
+                    reach = COALESCE(excluded.reach, post_stat.reach),
+                    likes = COALESCE(excluded.likes, post_stat.likes),
+                    comments = COALESCE(excluded.comments, post_stat.comments),
+                    saves = COALESCE(excluded.saves, post_stat.saves),
+                    shares = COALESCE(excluded.shares, post_stat.shares),
+                    avg_watch_ms = COALESCE(excluded.avg_watch_ms, post_stat.avg_watch_ms),
+                    watch_ms = COALESCE(excluded.watch_ms, post_stat.watch_ms),
+                    skip_rate = COALESCE(excluded.skip_rate, post_stat.skip_rate),
+                    follows = COALESCE(excluded.follows, post_stat.follows),
+                    media_kind = CASE WHEN excluded.media_kind != '' THEN excluded.media_kind ELSE post_stat.media_kind END,
+                    fetched_at = excluded.fetched_at
+                """,
+                values,
+            )
 
 
 def store_analytics(db, payload, account_id=None):
@@ -7511,6 +9409,7 @@ def store_analytics(db, payload, account_id=None):
         (int(account_id), json.dumps(payload), now_iso()),
     )
     record_metric_points(db, payload, account_id)
+    record_post_stats(db, payload, account_id)
     db.commit()
 
 
@@ -7520,7 +9419,7 @@ def record_metric_points(db, payload, account_id=None):
     moment = now_iso()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).replace(microsecond=0).isoformat()
     db.execute("DELETE FROM metric_point WHERE fetched_at < ?", (cutoff,))
-    for network in ("facebook", "instagram"):
+    for network in ("facebook", "instagram", "youtube"):
         block = payload.get(network) or {}
         if not block:
             continue
@@ -7536,6 +9435,146 @@ def record_metric_points(db, payload, account_id=None):
         )
 
 
+def signed_change(latest, prior, label):
+    if not isinstance(latest, int) or isinstance(latest, bool):
+        return ""
+    if not isinstance(prior, int) or isinstance(prior, bool):
+        return ""
+    return f"{latest - prior:+,} {label}"
+
+
+def account_week_lines(db):
+    lines = []
+    for account in list_accounts(db):
+        if account_platform(account) != "facebook":
+            continue
+        network = "instagram" if account["ig_user_id"] else "facebook"
+        rows = db.execute(
+            """
+            SELECT fetched_at, followers, views FROM metric_point
+            WHERE account_id = ? AND network = ?
+            ORDER BY fetched_at
+            """,
+            (int(account["id"]), network),
+        ).fetchall()
+        text = "No week yet"
+        if rows:
+            latest = rows[-1]
+            moment = parse_iso(latest["fetched_at"])
+            if moment is not None:
+                early = (moment - timedelta(days=10)).isoformat()
+                late = (moment - timedelta(days=6)).isoformat()
+                earlier = [row for row in rows if early <= row["fetched_at"] <= late]
+                if earlier:
+                    prior = earlier[-1]
+                    bits = [
+                        signed_change(latest["followers"], prior["followers"], "followers"),
+                        signed_change(latest["views"], prior["views"], "views"),
+                    ]
+                    bits = [bit for bit in bits if bit]
+                    if bits:
+                        text = " · ".join(bits)
+        lines.append({"id": account["id"], "label": account_label(account), "text": text})
+    return lines
+
+
+def own_hashtag_ranks(db, account_id, limit=6):
+    since = (datetime.now(timezone.utc) - timedelta(days=POST_WINDOW_DAYS)).replace(microsecond=0).isoformat()
+    rows = db.execute(
+        """
+        SELECT post.id AS post_id, post.tags AS tags, delivery.network AS network,
+               post_stat.likes AS likes, post_stat.comments AS comments,
+               post_stat.saves AS saves, post_stat.shares AS shares
+        FROM post
+        JOIN delivery ON delivery.post_id = post.id
+        JOIN post_stat ON post_stat.account_id = post.account_id
+            AND post_stat.network = delivery.network
+            AND post_stat.remote_id = delivery.remote_id
+        WHERE post.account_id = ?
+          AND delivery.status = 'published'
+          AND post.tags != ''
+          AND (post_stat.posted_at = '' OR post_stat.posted_at >= ?)
+        """,
+        (int(account_id), since),
+    ).fetchall()
+    chosen = {}
+    for row in rows:
+        current = chosen.get(row["post_id"])
+        if current is None or (row["network"] == "instagram" and current["network"] != "instagram"):
+            chosen[row["post_id"]] = row
+    buckets = {}
+    for row in chosen.values():
+        score = post_score(dict(row))
+        for tag in clean_tags(row["tags"]):
+            buckets.setdefault(tag, []).append(score)
+    ranked = sorted(
+        buckets.items(),
+        key=lambda item: (sum(item[1]) / len(item[1]), len(item[1])),
+        reverse=True,
+    )
+    return [(tag, int(round(sum(scores) / len(scores)))) for tag, scores in ranked[:limit]]
+
+
+def stored_month(db, account_id, network):
+    since = (datetime.now(timezone.utc) - timedelta(days=POST_WINDOW_DAYS)).replace(microsecond=0).isoformat()
+    rows = db.execute(
+        """
+        SELECT remote_id, posted_at, caption, link, views, reach, likes, comments, saves, shares,
+               avg_watch_ms, watch_ms, skip_rate, follows, media_kind
+        FROM post_stat
+        WHERE account_id = ? AND network = ? AND (posted_at = '' OR posted_at >= ?)
+        ORDER BY posted_at DESC
+        """,
+        (int(account_id), network, since),
+    ).fetchall()
+    posts = []
+    for row in rows:
+        post = {
+            "id": row["remote_id"],
+            "caption": row["caption"],
+            "at": row["posted_at"],
+            "when": format_ist(row["posted_at"]) if row["posted_at"] else "",
+            "link": row["link"],
+            "views": row["views"],
+            "reach": row["reach"],
+            "likes": row["likes"],
+            "comments": row["comments"],
+            "saves": row["saves"],
+            "shares": row["shares"],
+            "avg_watch_ms": row["avg_watch_ms"],
+            "watch_ms": row["watch_ms"],
+            "skip_rate": row["skip_rate"],
+            "follows": row["follows"],
+            "media_kind": row["media_kind"],
+        }
+        posts.append({key: value for key, value in post.items() if value is not None})
+    return posts
+
+
+def stored_reel_hours(db, account_id):
+    since = (datetime.now(timezone.utc) - timedelta(days=POST_WINDOW_DAYS)).replace(microsecond=0).isoformat()
+    rows = db.execute(
+        """
+        SELECT posted_at, views, likes, comments FROM post_stat
+        WHERE account_id = ? AND network = 'instagram' AND media_kind = 'reel' AND posted_at >= ?
+        """,
+        (int(account_id), since),
+    ).fetchall()
+    posts = []
+    for row in rows:
+        moment = parse_iso(row["posted_at"])
+        if moment is None:
+            continue
+        local = moment.astimezone(IST)
+        views = row["views"] if isinstance(row["views"], int) else None
+        score = views if views is not None else int(row["likes"] or 0) + int(row["comments"] or 0)
+        posts.append({"when": local.strftime("%d %b %Y, %H:%M IST"), "likes": score, "comments": 0})
+    labels, weekdays = best_time_summary(posts)
+    if not labels:
+        return None
+    return labels, weekdays
+
+
 def snapshot_messages(payload):
     messages = list(payload.get("errors") or [])
     for key in ("facebook", "instagram"):
@@ -7544,11 +9583,23 @@ def snapshot_messages(payload):
     return [str(item) for item in messages if item]
 
 
+def transient_message(text):
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in TRANSIENT_MARKERS)
+
+
+def finish_sentence(text):
+    cleaned = " ".join(str(text or "").split())
+    if cleaned and cleaned[-1] not in ".!?":
+        cleaned += "."
+    return cleaned
+
+
 def transient_failure(payload):
     messages = snapshot_messages(payload)
     if not messages:
         return False
-    return all(any(marker in message.lower() for marker in TRANSIENT_MARKERS) for message in messages)
+    return all(transient_message(message) for message in messages)
 
 
 def analytics_stale(db, account_id=None):
@@ -7570,14 +9621,1039 @@ def analytics_stale(db, account_id=None):
     return transient_failure(payload) and age > ANALYTICS_RETRY_AGE
 
 
+EXTERNAL_ID = re.compile(r"[0-9A-Za-z_-]{1,80}")
+PENDING_YOUTUBE = "pending_youtube"
+EXTERNAL_REFRESH_WINDOW = timedelta(minutes=10)
+
+
+def login_redirect(platform):
+    spec = LOGIN_APPS[platform]
+    configured = str(ENV.get(spec["redirect_key"]) or "").strip()
+    return configured or spec["redirect_default"]
+
+
+def missing_login_keys(platform):
+    return [key for key in LOGIN_APPS[platform]["keys"] if not str(ENV.get(key) or "").strip()]
+
+
+def login_setup_html(platform):
+    spec = LOGIN_APPS[platform]
+    missing = missing_login_keys(platform)
+    names = " and ".join(missing) if missing else "the app keys"
+    return (
+        '<section class="panel">'
+        f'<h1>{html.escape(spec["label"])} login</h1>'
+        f"<p>Add {html.escape(names)} to the .env file on this computer, then connect again.</p>"
+        f'<p class="hint">Register this redirect on that app: {html.escape(login_redirect(platform))}</p>'
+        '<p><a href="/connections">Back to Connections</a></p></section>'
+    )
+
+
+def pkce_pair():
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return verifier, challenge
+
+
+def basic_auth(client_id, secret):
+    token = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+    return f"Basic {token}"
+
+
+def oauth_error_message(raw):
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return scrub(raw) or "The login service did not answer."
+    if not isinstance(payload, dict):
+        return "The login service did not answer."
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return scrub(error.get("message") or "The login service refused the request.")
+    description = payload.get("error_description") or error
+    if description:
+        return scrub(description)
+    return "The login service refused the request."
+
+
+def open_oauth(request):
+    try:
+        with urlopen(request, timeout=120) as response:
+            raw = response.read().decode(errors="replace")
+    except HTTPError as error:
+        raise RuntimeError(oauth_error_message(error.read().decode(errors="replace"))) from None
+    except URLError as error:
+        raise RuntimeError(scrub(error.reason)) from None
+    if not raw:
+        return {}
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError("The login service did not return JSON.") from None
+    if isinstance(body, dict) and body.get("error"):
+        raise RuntimeError(oauth_error_message(raw))
+    return body
+
+
+def form_post(url, fields, headers=None):
+    body = urlencode({key: value for key, value in fields.items() if value is not None}).encode()
+    extra = {"Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        extra.update(headers)
+    return open_oauth(Request(url, data=body, method="POST", headers=extra))
+
+
+def bearer_get(url, token, params=None):
+    query = f"?{urlencode(params)}" if params else ""
+    request = Request(url + query, method="GET", headers={"Authorization": f"Bearer {token}"})
+    return open_oauth(request)
+
+
+def open_exchange(request, timeout=120):
+    """Status, lowercase headers, and raw body. An HTTP error stays data, not an exception."""
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            headers = {key.lower(): value for key, value in response.headers.items()}
+            return response.status, headers, raw
+    except HTTPError as error:
+        raw = error.read()
+        headers = {key.lower(): value for key, value in (error.headers.items() if error.headers else [])}
+        return error.code, headers, raw
+    except URLError as error:
+        raise RuntimeError(scrub(error.reason)) from None
+
+
+def state_cookie(name, value):
+    return f"{name}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+
+
+def begin_external_login(handler, platform):
+    spec = LOGIN_APPS[platform]
+    if missing_login_keys(platform):
+        handler.send_html(200, page_shell(spec["label"], login_setup_html(platform)))
+        return
+    state = secrets.token_urlsafe(24)
+    params = {
+        "client_id": str(ENV[spec["keys"][0]]).strip(),
+        "redirect_uri": login_redirect(platform),
+        "response_type": "code",
+        "scope": spec["scope"],
+        "state": state,
+    }
+    params.update(spec["extra"])
+    headers = [("Set-Cookie", state_cookie(spec["state_cookie"], state))]
+    verifier_name = spec.get("verifier_cookie")
+    if verifier_name:
+        verifier, challenge = pkce_pair()
+        params["code_challenge"] = challenge
+        params["code_challenge_method"] = "S256"
+        headers.append(("Set-Cookie", state_cookie(verifier_name, verifier)))
+    handler.redirect(spec["auth_url"] + "?" + urlencode(params), headers)
+
+
+def login_declined(handler, platform, query):
+    spec = LOGIN_APPS[platform]
+    if missing_login_keys(platform):
+        handler.send_html(200, page_shell(spec["label"], login_setup_html(platform)))
+        return True
+    if query.get("error"):
+        message = (query.get("error_description") or query.get("error") or ["The login was declined"])[0]
+        handler.send_html(400, page_shell("Connect failed", error_page([str(message)[:300]])))
+        return True
+    state = (query.get("state") or [""])[0]
+    saved = handler.cookies().get(spec["state_cookie"])
+    if not state or state != saved:
+        handler.send_html(400, page_shell("Connect failed", error_page(["The login session did not match. Start again from Connections."])))
+        return True
+    return False
+
+
+def exchange_login_code(platform, code, verifier=""):
+    spec = LOGIN_APPS[platform]
+    client_id = str(ENV[spec["keys"][0]]).strip()
+    secret = str(ENV[spec["keys"][1]]).strip()
+    fields = {
+        "code": code,
+        "grant_type": "authorization_code",
+        "redirect_uri": login_redirect(platform),
+        "client_id": client_id,
+    }
+    headers = {}
+    if spec.get("basic"):
+        headers["Authorization"] = basic_auth(client_id, secret)
+        fields["code_verifier"] = verifier
+    else:
+        fields["client_secret"] = secret
+    payload = form_post(spec["token_url"], fields, headers or None)
+    token = str(payload.get("access_token") or "").strip()
+    if not token:
+        raise RuntimeError(f"{spec['label']} did not return a login.")
+    return token, expiry_iso(payload.get("expires_in")), str(payload.get("refresh_token") or "").strip()
+
+
+def refresh_login_token(platform, refresh_token):
+    spec = LOGIN_APPS[platform]
+    missing = missing_login_keys(platform)
+    if missing:
+        raise RuntimeError(f"Add {' and '.join(missing)} to renew this login.")
+    client_id = str(ENV[spec["keys"][0]]).strip()
+    secret = str(ENV[spec["keys"][1]]).strip()
+    fields = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+    }
+    headers = {}
+    if spec.get("basic"):
+        headers["Authorization"] = basic_auth(client_id, secret)
+    else:
+        fields["client_secret"] = secret
+    payload = form_post(spec["token_url"], fields, headers or None)
+    token = str(payload.get("access_token") or "").strip()
+    if not token:
+        raise RuntimeError(f"{spec['label']} did not return a renewed login.")
+    return token, expiry_iso(payload.get("expires_in")), str(payload.get("refresh_token") or "").strip()
+
+
+def google_identity(token):
+    payload = bearer_get("https://www.googleapis.com/oauth2/v3/userinfo", token)
+    person_id = str(payload.get("sub") or "").strip()
+    name = " ".join(str(payload.get("name") or "").split())[:80]
+    if not EXTERNAL_ID.fullmatch(person_id):
+        raise RuntimeError("Google did not name this login.")
+    return person_id, name or "Google"
+
+
+def youtube_channels(token):
+    channels = []
+    page = ""
+    for _ in range(3):
+        params = {"part": "snippet", "mine": "true", "maxResults": "50"}
+        if page:
+            params["pageToken"] = page
+        payload = bearer_get("https://www.googleapis.com/youtube/v3/channels", token, params)
+        for item in payload.get("items") or []:
+            channel_id = str(item.get("id") or "").strip()
+            snippet = item.get("snippet") or {}
+            title = " ".join(str(snippet.get("title") or "").split())[:80]
+            handle = str(snippet.get("customUrl") or "").strip().lstrip("@")[:80]
+            if EXTERNAL_ID.fullmatch(channel_id) and title:
+                channels.append({"id": channel_id, "title": title, "handle": handle})
+        page = str(payload.get("nextPageToken") or "")
+        if not page:
+            break
+    return channels
+
+
+def youtube_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value or "").strip()
+    if text.isdigit():
+        return int(text)
+    return None
+
+
+def youtube_public_error(error, kind="read"):
+    text = " ".join(str(error or "").split())
+    lowered = text.casefold()
+    if "analytics api" in lowered and ("disabled" in lowered or "has not been used" in lowered or "accessnotconfigured" in lowered):
+        return "Turn on the YouTube Analytics API, then refresh."
+    if "insufficient" in lowered and "scope" in lowered:
+        if kind == "upload":
+            return "Reconnect YouTube and allow uploading videos."
+        if kind == "analytics":
+            return "Reconnect YouTube to load watch time."
+        return "Reconnect YouTube and allow View your YouTube account."
+    if not text:
+        if kind == "upload":
+            return "YouTube did not confirm the upload."
+        if kind == "analytics":
+            return "YouTube did not return watch time."
+        return "YouTube did not return numbers."
+    return text[:300]
+
+
+def youtube_thumb_url(snippet):
+    thumbs = snippet.get("thumbnails") if isinstance(snippet, dict) else None
+    if not isinstance(thumbs, dict):
+        return ""
+    for name in ("high", "medium", "standard", "default"):
+        item = thumbs.get(name)
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "")
+        if url.startswith("https://"):
+            return url
+    return ""
+
+
+def analytics_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0:
+        return None
+    return float(value)
+
+
+def report_cell(headers, row, name, index):
+    if name in headers:
+        index = headers.index(name)
+    if not isinstance(row, list) or index >= len(row):
+        return None
+    return row[index]
+
+
+def youtube_report_dates():
+    today = datetime.now(IST).date()
+    return (today - timedelta(days=29)).isoformat(), today.isoformat()
+
+
+def attach_youtube_watch(block, token, channel_id):
+    """Watch time and 30-day views. A missing permission keeps the numbers already stored."""
+    start, end = youtube_report_dates()
+    common = {"ids": f"channel=={channel_id}", "startDate": start, "endDate": end}
+    try:
+        report = bearer_get(
+            "https://youtubeanalytics.googleapis.com/v2/reports",
+            token,
+            {**common, "metrics": "views,estimatedMinutesWatched,averageViewDuration"},
+        )
+    except RuntimeError as error:
+        block["analytics_note"] = youtube_public_error(error, "analytics")
+        return
+    except Exception as error:
+        print("youtube:", scrub(error), file=sys.stderr)
+        block["analytics_note"] = "YouTube did not return watch time."
+        return
+    headers = [str(item.get("name") or "") for item in (report.get("columnHeaders") or []) if isinstance(item, dict)]
+    rows = report.get("rows") or []
+    if rows:
+        views_30 = analytics_number(report_cell(headers, rows[0], "views", 0))
+        if views_30 is not None:
+            block["views_30"] = int(views_30)
+    posts = block.get("posts") or []
+    if not posts:
+        return
+    try:
+        video_report = bearer_get(
+            "https://youtubeanalytics.googleapis.com/v2/reports",
+            token,
+            {
+                **common,
+                "metrics": "views,estimatedMinutesWatched,averageViewDuration,shares,subscribersGained",
+                "dimensions": "video",
+                "filters": "video==" + ",".join(post["id"] for post in posts),
+            },
+        )
+    except RuntimeError as error:
+        block["analytics_note"] = youtube_public_error(error, "analytics")
+        return
+    except Exception as error:
+        print("youtube:", scrub(error), file=sys.stderr)
+        block["analytics_note"] = "YouTube did not return watch time."
+        return
+    video_headers = [
+        str(item.get("name") or "")
+        for item in (video_report.get("columnHeaders") or [])
+        if isinstance(item, dict)
+    ]
+    by_id = {}
+    for row in video_report.get("rows") or []:
+        video_id = str(report_cell(video_headers, row, "video", 0) or "")
+        if video_id:
+            by_id[video_id] = row
+    for post in posts:
+        row = by_id.get(post["id"])
+        if row is None:
+            continue
+        minutes = analytics_number(report_cell(video_headers, row, "estimatedMinutesWatched", 2))
+        average = analytics_number(report_cell(video_headers, row, "averageViewDuration", 3))
+        shares = analytics_number(report_cell(video_headers, row, "shares", 4))
+        follows = analytics_number(report_cell(video_headers, row, "subscribersGained", 5))
+        if average is not None:
+            post["avg_watch_ms"] = int(round(average * 1000))
+        if minutes is not None:
+            post["watch_ms"] = int(round(minutes * 60 * 1000))
+        if shares is not None:
+            post["shares"] = int(shares)
+        if follows is not None:
+            post["follows"] = int(follows)
+
+
+def youtube_video_id(entry):
+    details = entry.get("contentDetails") or {}
+    snippet = entry.get("snippet") or {}
+    resource = snippet.get("resourceId") or {}
+    video_id = str(details.get("videoId") or resource.get("videoId") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{6,32}", video_id):
+        return video_id
+    return ""
+
+
+def fetch_youtube_numbers(channel):
+    """Subscribers, lifetime views, recent videos, and watch time when the login allows it."""
+    token = str(row_value(channel, "page_token", "") or row_value(channel, "user_token", "") or "").strip()
+    channel_id = external_id_of(channel)
+    if not token or not EXTERNAL_ID.fullmatch(channel_id):
+        return {"errors": ["YouTube is not connected yet."]}
+    try:
+        payload = bearer_get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            token,
+            {"part": "statistics,snippet,contentDetails", "id": channel_id},
+        )
+    except RuntimeError as error:
+        return {"errors": [youtube_public_error(error)]}
+    items = payload.get("items") or []
+    if not items:
+        return {"errors": ["YouTube did not return this channel."]}
+    item = items[0]
+    stats = item.get("statistics") or {}
+    uploads = str((((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")) or "").strip()
+    block = {
+        "followers": youtube_int(stats.get("subscriberCount")),
+        "views": youtube_int(stats.get("viewCount")),
+        "video_count": youtube_int(stats.get("videoCount")),
+        "hidden": stats.get("hiddenSubscriberCount") is True,
+        "views_label": "Channel views",
+        "posts": [],
+        "errors": [],
+    }
+    if not EXTERNAL_ID.fullmatch(uploads):
+        return block
+    try:
+        listed = bearer_get(
+            "https://www.googleapis.com/youtube/v3/playlistItems",
+            token,
+            {"part": "snippet,contentDetails", "playlistId": uploads, "maxResults": "6"},
+        )
+    except RuntimeError as error:
+        block["errors"].append(youtube_public_error(error))
+        return block
+    pending = []
+    seen = set()
+    for entry in listed.get("items") or []:
+        video_id = youtube_video_id(entry)
+        if not video_id or video_id in seen:
+            continue
+        seen.add(video_id)
+        snippet = entry.get("snippet") or {}
+        pending.append({
+            "id": video_id,
+            "caption": " ".join(str(snippet.get("title") or "").split()),
+            "at": str(snippet.get("publishedAt") or ""),
+            "thumb_url": youtube_thumb_url(snippet),
+        })
+        if len(pending) == 6:
+            break
+    details_by_id = {}
+    if pending:
+        try:
+            details = bearer_get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                token,
+                {"part": "snippet,statistics", "id": ",".join(item["id"] for item in pending)},
+            )
+            details_by_id = {str(video.get("id") or ""): video for video in details.get("items") or []}
+        except RuntimeError as error:
+            block["errors"].append(youtube_public_error(error))
+    posts = []
+    for item in pending:
+        video = details_by_id.get(item["id"]) or {}
+        snippet = video.get("snippet") or {}
+        statistics = video.get("statistics") or {}
+        title = " ".join(str(snippet.get("title") or "").split()) or item["caption"]
+        published = str(snippet.get("publishedAt") or item["at"] or "")
+        thumb_url = youtube_thumb_url(snippet) or item.get("thumb_url") or ""
+        thumb = cache_picture(thumb_url, f"youtube:{item['id']}") if thumb_url else None
+        posts.append({
+            "id": item["id"],
+            "caption": title,
+            "at": published,
+            "when": format_ist(published) if published else "",
+            "views": youtube_int(statistics.get("viewCount")),
+            "likes": youtube_int(statistics.get("likeCount")),
+            "comments": youtube_int(statistics.get("commentCount")),
+            "thumb": thumb or "",
+            "link": "https://www.youtube.com/watch?v=" + item["id"],
+        })
+    block["posts"] = posts
+    attach_youtube_watch(block, token, channel_id)
+    return block
+
+
+def youtube_title(post):
+    hook = " ".join(str(post_field(post, "hook", "") or "").split())
+    if hook:
+        return hook[:100]
+    caption = str(post_field(post, "caption", "") or "")
+    for line in caption.splitlines():
+        first = " ".join(line.split())
+        if first:
+            return first[:100]
+    return "Video"
+
+
+def youtube_tags(raw):
+    found = []
+    seen = set()
+    for bit in re.split(r"[,#]+", str(raw or "")):
+        tag = re.sub(r"[^\w\s-]", "", " ".join(bit.split()), flags=re.UNICODE).strip()[:30]
+        key = tag.casefold()
+        if not tag or key in seen:
+            continue
+        seen.add(key)
+        found.append(tag)
+        if len(found) == 15:
+            break
+    return found
+
+
+def youtube_video_file(post):
+    raw = str(post_field(post, "media_path", "") or "")
+    name = Path(raw).name
+    if post_field(post, "media_kind", "") != "video" or not name or name != raw:
+        return None, "YouTube needs the video file."
+    path = (MEDIA_DIR / name).resolve()
+    try:
+        if path.parent != MEDIA_DIR.resolve() or not path.is_file():
+            return None, "YouTube needs the video file."
+        size = path.stat().st_size
+    except OSError:
+        return None, "YouTube needs the video file."
+    if size < 32 or size > MAX_UPLOAD:
+        return None, "That video is empty or larger than 100 MB."
+    return path, None
+
+
+def youtube_content_type(path):
+    if path.suffix.lower() == ".mov":
+        return "video/quicktime"
+    return "video/mp4"
+
+
+def upload_youtube_video(db, account, post):
+    """Send the stored file when the post is due. It goes out public, not as a private scheduled video."""
+    channel = creator_channel(list_accounts(db, active_only=True), account)
+    if channel is None:
+        raise RuntimeError("YouTube is not connected yet.")
+    try:
+        maybe_refresh_external(db, channel)
+    except Exception as error:
+        print("youtube:", scrub(error), file=sys.stderr)
+    fresh = creator_channel(list_accounts(db, active_only=True), account) or channel
+    token = str(row_value(fresh, "page_token", "") or row_value(fresh, "user_token", "") or "").strip()
+    if not token:
+        raise RuntimeError("YouTube is not connected yet.")
+    path, file_error = youtube_video_file(post)
+    if file_error:
+        raise RuntimeError(file_error)
+    content_type = youtube_content_type(path)
+    size = path.stat().st_size
+    metadata = {
+        "snippet": {
+            "title": youtube_title(post),
+            "description": str(post_field(post, "caption", "") or "")[:5000],
+            "categoryId": "22",
+        },
+        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+    }
+    tags = youtube_tags(post_field(post, "tags", ""))
+    if tags:
+        metadata["snippet"]["tags"] = tags
+    start = Request(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        data=json.dumps(metadata).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": content_type,
+            "X-Upload-Content-Length": str(size),
+        },
+    )
+    status, headers, raw = open_exchange(start, timeout=120)
+    if not 200 <= status < 300:
+        raise RuntimeError(youtube_public_error(oauth_error_message(raw.decode(errors="replace")), "upload"))
+    location = str(headers.get("location") or "")
+    if not location.startswith("https://"):
+        raise RuntimeError("YouTube did not start the upload.")
+    with path.open("rb") as handle:
+        put = Request(
+            location,
+            data=handle,
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": content_type,
+                "Content-Length": str(size),
+            },
+        )
+        status, _headers, raw = open_exchange(put, timeout=600)
+    if not 200 <= status < 300:
+        raise RuntimeError(youtube_public_error(oauth_error_message(raw.decode(errors="replace")), "upload"))
+    try:
+        payload = json.loads(raw.decode(errors="replace") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    video_id = str((payload or {}).get("id") or "") if isinstance(payload, dict) else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", video_id):
+        raise RuntimeError("YouTube did not confirm the upload.")
+    return video_id
+
+
+def linkedin_identity(token):
+    payload = bearer_get("https://api.linkedin.com/v2/userinfo", token)
+    person_id = str(payload.get("sub") or "").strip()
+    name = " ".join(str(payload.get("name") or "").split())[:80]
+    if not name:
+        name = " ".join(f"{payload.get('given_name') or ''} {payload.get('family_name') or ''}".split())[:80]
+    if not EXTERNAL_ID.fullmatch(person_id):
+        raise RuntimeError("LinkedIn did not name this login.")
+    return person_id, name or "LinkedIn"
+
+
+def x_identity(token):
+    payload = bearer_get("https://api.twitter.com/2/users/me", token, {"user.fields": "name,username"})
+    data = payload.get("data") or {}
+    person_id = str(data.get("id") or "").strip()
+    name = " ".join(str(data.get("name") or "").split())[:80]
+    username = str(data.get("username") or "").strip().lstrip("@")[:15]
+    if not re.fullmatch(r"[0-9]{1,32}", person_id):
+        raise RuntimeError("X did not name this login.")
+    if username and not re.fullmatch(r"[A-Za-z0-9_]{1,15}", username):
+        username = ""
+    return person_id, name or username or "X", username
+
+
+def external_id_of(row):
+    page_id = str(row_value(row, "page_id", "") or "")
+    prefix = account_platform(row) + ":"
+    if page_id.startswith(prefix):
+        return page_id[len(prefix):]
+    return ""
+
+
+def save_external_login(db, platform, external_id, name, handle, access_token, expiry, refresh_token="", person_id="", person_name=""):
+    """Save one YouTube, LinkedIn, or X account. The token stays on this row."""
+    if platform not in EXTERNAL_PLATFORMS:
+        raise RuntimeError("That network is not a login on this page.")
+    external_id = str(external_id or "").strip()
+    if not EXTERNAL_ID.fullmatch(external_id):
+        raise RuntimeError("The login did not name this account.")
+    page_id = f"{platform}:{external_id}"
+    stored_name = " ".join(str(name or "").split())[:80] or platform_label(platform)
+    stored_handle = " ".join(str(handle or "").split()).lstrip("@")[:80]
+    person = str(person_id or "").strip()
+    if not EXTERNAL_ID.fullmatch(person):
+        person = external_id
+    person_label = " ".join(str(person_name or "").split())[:80]
+    moment = now_iso()
+    existing = db.execute(
+        "SELECT id, refresh_token FROM connection WHERE page_id = ?",
+        (page_id,),
+    ).fetchone()
+    kept_refresh = str(refresh_token or "").strip()
+    if not kept_refresh and existing is not None:
+        kept_refresh = existing["refresh_token"] or ""
+    if existing:
+        account_id = existing["id"]
+        db.execute(
+            """
+            UPDATE connection SET
+                page_name = ?, page_token = ?, ig_user_id = NULL, ig_username = ?,
+                user_token = ?, user_token_expires_at = ?, updated_at = ?,
+                fb_user_id = ?, fb_user_name = ?, platform = ?, refresh_token = ?
+            WHERE id = ?
+            """,
+            (
+                stored_name, access_token, stored_handle,
+                access_token, expiry, moment, person, person_label,
+                platform, kept_refresh, account_id,
+            ),
+        )
+    else:
+        cursor = db.execute(
+            """
+            INSERT INTO connection (
+                page_id, page_name, page_token, ig_user_id, ig_username,
+                user_token, user_token_expires_at, updated_at, active,
+                fb_user_id, fb_user_name, platform, refresh_token
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                page_id, stored_name, access_token, stored_handle,
+                access_token, expiry, moment, person, person_label, platform, kept_refresh,
+            ),
+        )
+        account_id = cursor.lastrowid
+    if state_get(db, "legacy_account") is None:
+        state_set(db, "legacy_account", str(account_id))
+    if state_get(db, "account_id") is None:
+        state_set(db, "account_id", str(account_id))
+    db.commit()
+    return account_id
+
+
+def clear_pending_youtube(db):
+    db.execute("DELETE FROM app_state WHERE key = ?", (PENDING_YOUTUBE,))
+    db.commit()
+
+
+def load_pending_youtube(db):
+    raw = state_get(db, PENDING_YOUTUBE)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def channels_for_login(rows, channels, person_id):
+    shown = []
+    for channel in channels or []:
+        owner = None
+        page_id = f"youtube:{channel.get('id')}"
+        for row in rows or []:
+            if str(row_value(row, "page_id", "")) == page_id:
+                owner = row
+                break
+        owner_id = str(row_value(owner, "fb_user_id", "") or "").strip() if owner is not None else ""
+        if owner is not None and owner_id and owner_id != person_id:
+            continue
+        shown.append(channel)
+    return shown
+
+
+def external_needs_choice(rows, shown, person_id):
+    owned = {
+        external_id_of(row)
+        for row in rows or []
+        if account_platform(row) == "youtube" and str(row_value(row, "fb_user_id", "") or "") == person_id
+    }
+    return any(str(channel.get("id")) not in owned for channel in shown or [])
+
+
+def external_prechecked(rows, shown, person_id):
+    shown_ids = {str(channel.get("id")) for channel in shown}
+    owned = [
+        row for row in rows or []
+        if account_platform(row) == "youtube" and str(row_value(row, "fb_user_id", "") or "") == person_id
+    ]
+    if not owned:
+        return shown_ids
+    ticked = set()
+    for row in owned:
+        if int(row_value(row, "active", 1) or 0) != 1:
+            continue
+        channel_id = external_id_of(row)
+        if channel_id in shown_ids:
+            ticked.add(channel_id)
+    return ticked
+
+
+def render_channel_choices(channels, precheck):
+    options = []
+    for channel in channels:
+        handle = channel.get("handle") or ""
+        detail = f"@{handle}" if handle else "YouTube channel"
+        checked = " checked" if str(channel.get("id")) in precheck else ""
+        title = channel.get("title") or "Channel"
+        options.append(
+            '<label class="account-chip choose-chip">'
+            f'<span class="avatar">{connection_initial(title)}</span>'
+            '<div class="chip-main"><span class="hint">Channel</span>'
+            f"<strong>{html.escape(title)}</strong>"
+            f'<span class="hint">{html.escape(detail)}</span>'
+            '<span class="choose-state"></span></div>'
+            f'<input type="checkbox" name="channel_id" value="{html.escape(str(channel.get("id") or ""))}"{checked}>'
+            "</label>"
+        )
+    return (
+        "<p>Choose the YouTube channels to connect. Leave a channel unticked to hide it. "
+        "Its posts stay on this computer. Channels saved for another Google login are not in this list.</p>"
+        '<p class="hint">On keeps the channel in the menu. Off hides it.</p>'
+        '<form method="post" action="/auth/youtube/choose"><div class="choose-list">'
+        + "".join(options)
+        + '</div><p><button type="submit">Save</button></p></form>'
+    )
+
+
+def store_youtube_login(db, channel, token, expiry, refresh, person_id, person_name):
+    return save_external_login(
+        db, "youtube", channel["id"], channel.get("title") or "YouTube", channel.get("handle") or "",
+        token, expiry, refresh, person_id, person_name,
+    )
+
+
+def finish_youtube_channels(db, channels, token, expiry, refresh, person_id, person_name):
+    """Save immediately when there is nothing new to tick. Otherwise hold the list."""
+    rows = list_accounts(db, active_only=False)
+    shown = channels_for_login(rows, channels, person_id)
+    if not shown:
+        return "taken", None
+    if len(shown) == 1 or not external_needs_choice(rows, shown, person_id):
+        for channel in shown:
+            store_youtube_login(db, channel, token, expiry, refresh, person_id, person_name)
+        clear_pending_youtube(db)
+        return "saved", None
+    state_set(db, PENDING_YOUTUBE, json.dumps({
+        "access_token": token,
+        "expiry": expiry,
+        "refresh_token": refresh,
+        "person_id": person_id,
+        "person_name": person_name,
+        "channels": shown,
+    }))
+    return "choose", external_prechecked(rows, shown, person_id)
+
+
+def complete_youtube_login(handler, query):
+    if login_declined(handler, "youtube", query):
+        return
+    code = (query.get("code") or [""])[0]
+    if not code:
+        handler.send_html(400, page_shell("Connect failed", error_page(["Google did not return a login code."])))
+        return
+    try:
+        token, expiry, refresh = exchange_login_code("youtube", code)
+        person_id, person_name = google_identity(token)
+        channels = youtube_channels(token)
+    except RuntimeError as error:
+        handler.send_html(502, page_shell("Connect failed", error_page([str(error)])))
+        return
+    if not channels:
+        handler.send_html(
+            200,
+            page_shell(
+                "No channel",
+                '<p class="error">This Google account has no YouTube channel.</p><p><a href="/connections">Back</a></p>',
+            ),
+        )
+        return
+    with db_session() as db:
+        outcome, precheck = finish_youtube_channels(db, channels, token, expiry, refresh, person_id, person_name)
+        shown = channels_for_login(list_accounts(db, active_only=False), channels, person_id)
+    if outcome == "taken":
+        handler.send_html(
+            200,
+            page_shell(
+                "No channel",
+                '<p class="error">The channels from this login are already connected to another Google login.</p><p><a href="/connections">Back</a></p>',
+            ),
+        )
+        return
+    if outcome == "saved":
+        handler.redirect("/connections")
+        return
+    handler.send_html(200, page_shell("Choose a channel", render_channel_choices(shown, precheck or set())))
+
+
+def complete_youtube_choice(handler, channel_id):
+    if isinstance(channel_id, str):
+        chosen_ids = [channel_id] if channel_id else []
+    else:
+        chosen_ids = [item for item in (channel_id or []) if item]
+    with db_session() as db:
+        pending = load_pending_youtube(db)
+        if pending is None:
+            handler.send_html(400, page_shell("Choose a channel", error_page(["The channel list expired. Connect again."])))
+            return
+        channels = pending.get("channels") or []
+        by_id = {str(channel.get("id")): channel for channel in channels}
+        rows = list_accounts(db, active_only=False)
+        person_id = str(pending.get("person_id") or "")
+        shown = channels_for_login(rows, channels, person_id)
+        shown_ids = {str(channel.get("id")) for channel in shown}
+        if not chosen_ids:
+            handler.send_html(400, page_shell("Choose a channel", error_page(["Choose at least one channel."])))
+            return
+        if any(str(item) not in shown_ids for item in chosen_ids):
+            handler.send_html(400, page_shell("Choose a channel", error_page(["That channel was not in the list."])))
+            return
+        for item in chosen_ids:
+            store_youtube_login(
+                db, by_id[str(item)], pending.get("access_token") or "", pending.get("expiry"),
+                pending.get("refresh_token") or "", person_id, pending.get("person_name") or "",
+            )
+        chosen = {str(item) for item in chosen_ids}
+        moment = now_iso()
+        for row in list_accounts(db, active_only=False):
+            if account_platform(row) != "youtube":
+                continue
+            owner = str(row_value(row, "fb_user_id", "") or "")
+            if owner not in {person_id, ""}:
+                continue
+            channel = external_id_of(row)
+            if channel in shown_ids and channel not in chosen:
+                db.execute(
+                    "UPDATE connection SET active = 0, updated_at = ? WHERE id = ?",
+                    (moment, row["id"]),
+                )
+        db.commit()
+        clear_pending_youtube(db)
+    handler.redirect("/connections")
+
+
+def complete_linkedin_login(handler, query):
+    if login_declined(handler, "linkedin", query):
+        return
+    code = (query.get("code") or [""])[0]
+    if not code:
+        handler.send_html(400, page_shell("Connect failed", error_page(["LinkedIn did not return a login code."])))
+        return
+    try:
+        token, expiry, refresh = exchange_login_code("linkedin", code)
+        person_id, person_name = linkedin_identity(token)
+    except RuntimeError as error:
+        handler.send_html(502, page_shell("Connect failed", error_page([str(error)])))
+        return
+    with db_session() as db:
+        save_external_login(db, "linkedin", person_id, person_name, "", token, expiry, refresh, person_id, person_name)
+    handler.redirect("/connections")
+
+
+def complete_x_login(handler, query):
+    if login_declined(handler, "x", query):
+        return
+    code = (query.get("code") or [""])[0]
+    verifier = handler.cookies().get("x_verifier") or ""
+    if not code or not verifier:
+        handler.send_html(400, page_shell("Connect failed", error_page(["The login session did not match. Start again from Connections."])))
+        return
+    try:
+        token, expiry, refresh = exchange_login_code("x", code, verifier)
+        person_id, person_name, username = x_identity(token)
+    except RuntimeError as error:
+        handler.send_html(502, page_shell("Connect failed", error_page([str(error)])))
+        return
+    with db_session() as db:
+        save_external_login(db, "x", person_id, person_name, username, token, expiry, refresh, person_id, person_name)
+    handler.redirect("/connections")
+
+
+def external_rows_for(db, row):
+    platform = account_platform(row)
+    person = str(row_value(row, "fb_user_id", "") or "")
+    matched = []
+    for saved in list_accounts(db, active_only=False):
+        if account_platform(saved) != platform:
+            continue
+        if person and str(row_value(saved, "fb_user_id", "") or "") == person:
+            matched.append(saved)
+        elif not person and int(row_value(saved, "id", 0) or 0) == int(row_value(row, "id", 0) or 0):
+            matched.append(saved)
+    return matched
+
+
+def set_external_notice(db, rows, text):
+    for row in rows:
+        state_set(db, external_notice_key(row), text or "")
+
+
+def maybe_refresh_external(db, row):
+    """Renew a YouTube, LinkedIn, or X login from its own refresh token. Meta is not called."""
+    platform = account_platform(row)
+    if platform == "facebook":
+        return None
+    expiry = parse_iso(row_value(row, "user_token_expires_at"))
+    if expiry is None or expiry - datetime.now(timezone.utc) > EXTERNAL_REFRESH_WINDOW:
+        return None
+    group = external_rows_for(db, row)
+    hour = datetime.now(IST).strftime("%Y-%m-%dT%H")
+    checked = "token_checked_on:" + str(row_value(row, "page_id", "") or "")
+    stored = state_get(db, external_notice_key(row)) or ""
+    if state_get(db, checked) == hour and not transient_message(stored):
+        return stored or None
+    label = platform_label(platform)
+    refresh = str(row_value(row, "refresh_token", "") or "")
+    when = format_ist(row_value(row, "user_token_expires_at"))
+    if not refresh:
+        notice = f"This {label} login cannot be renewed from here."
+        if when:
+            notice = f"{notice} It expires {when}."
+        state_set(db, checked, hour)
+        set_external_notice(db, group, notice)
+        return notice
+    try:
+        token, fresh_expiry, fresh_refresh = refresh_login_token(platform, refresh)
+        for saved in group:
+            save_external_login(
+                db, platform, external_id_of(saved),
+                row_value(saved, "page_name", "") or label,
+                row_value(saved, "ig_username", "") or "",
+                token, fresh_expiry, fresh_refresh or refresh,
+                row_value(saved, "fb_user_id", "") or "",
+                row_value(saved, "fb_user_name", "") or "",
+            )
+        state_set(db, checked, hour)
+        set_external_notice(db, group, "")
+        return None
+    except RuntimeError as error:
+        notice = f"Could not renew the {label} login: {finish_sentence(error)}"
+        if when:
+            notice = f"{notice} It expires {when}."
+        set_external_notice(db, group, notice)
+        if not transient_message(notice):
+            state_set(db, checked, hour)
+        return notice
+
+
+def attach_youtube_numbers(db, creator, payload):
+    """Store the matching channel on this Page's snapshot. A YouTube failure stays in that block."""
+    if not isinstance(payload, dict) or creator is None:
+        return
+    channel = creator_channel(list_accounts(db, active_only=True), creator)
+    if channel is None:
+        return
+    try:
+        maybe_refresh_external(db, channel)
+    except Exception as error:
+        print("youtube:", scrub(error), file=sys.stderr)
+    fresh = creator_channel(list_accounts(db, active_only=True), creator) or channel
+    try:
+        payload["youtube"] = fetch_youtube_numbers(fresh)
+    except Exception as error:
+        print("youtube:", scrub(error), file=sys.stderr)
+        payload["youtube"] = {"errors": ["YouTube did not return numbers."]}
+
+
+def refresh_external_logins(db):
+    soonest = {}
+    for saved in list_accounts(db, active_only=False):
+        platform = account_platform(saved)
+        if platform == "facebook":
+            continue
+        person = str(row_value(saved, "fb_user_id", "") or "") or str(row_value(saved, "page_id", "") or "")
+        key = (platform, person)
+        current = soonest.get(key)
+        if current is None or _expiry_rank(saved) < _expiry_rank(current):
+            soonest[key] = saved
+    for saved in soonest.values():
+        maybe_refresh_external(db, saved)
+
+
 def maybe_refresh_token(db, row):
-    expiry = parse_iso(row["user_token_expires_at"])
+    if account_platform(row) != "facebook":
+        return None
+    expiry = parse_iso(row_value(row, "user_token_expires_at"))
     if expiry is None or expiry - datetime.now(timezone.utc) > TOKEN_REFRESH_WINDOW:
         return None
+    adopt_legacy_token_check(db)
+    group = login_group(row)
     today = datetime.now(IST).date().isoformat()
-    if state_get(db, "token_checked_on") == today:
-        return state_get(db, "token_notice")
-    state_set(db, "token_checked_on", today)
+    if state_get(db, token_checked_key(group)) == today:
+        return login_notice(db, row) or None
+    state_set(db, token_checked_key(group), today)
     try:
         renewed = graph(
             "oauth/access_token",
@@ -7585,26 +10661,67 @@ def maybe_refresh_token(db, row):
                 "grant_type": "fb_exchange_token",
                 "client_id": ENV["META_APP_ID"],
                 "client_secret": ENV["META_APP_SECRET"],
-                "fb_exchange_token": row["user_token"],
+                "fb_exchange_token": row_value(row, "user_token"),
             },
         )
         pages = fetch_pages(renewed["access_token"])
         fresh_token = renewed["access_token"]
         fresh_expiry = expiry_iso(renewed.get("expires_in"))
         for saved in list_accounts(db, active_only=False):
+            if account_platform(saved) != "facebook" or login_group(saved) != group:
+                continue
             match = next((page for page in pages if page["id"] == saved["page_id"]), None)
             if match is None:
                 continue
-            save_connection(db, match, fresh_token, fresh_expiry, activate=False)
-        chosen = next((page for page in pages if page["id"] == row["page_id"]), None)
-        if chosen is None:
+            save_connection(
+                db,
+                match,
+                fresh_token,
+                fresh_expiry,
+                activate=False,
+                fb_user_id=row_value(saved, "fb_user_id", ""),
+                fb_user_name=row_value(saved, "fb_user_name", ""),
+            )
+        page_id = str(row_value(row, "page_id", "") or "")
+        chosen = next((page for page in pages if page["id"] == page_id), None)
+        if page_id and chosen is None:
             raise RuntimeError("The saved Page was not in the renewed login.")
-        state_set(db, "token_notice", "")
+        set_login_notice(db, group, "")
         return None
     except RuntimeError as error:
         notice = f"Could not renew the Meta login: {error}"
-        state_set(db, "token_notice", notice)
+        when = format_ist(row_value(row, "user_token_expires_at"))
+        if when:
+            notice = f"{notice} It expires {when}."
+        set_login_notice(db, group, notice)
         return notice
+
+
+def refresh_due_logins(db):
+    """Renew each Facebook login on its own. One failure leaves the other login alone."""
+    adopt_legacy_token_check(db)
+    soonest = {}
+    for saved in list_accounts(db, active_only=False):
+        if account_platform(saved) != "facebook":
+            continue
+        group = login_group(saved)
+        current = soonest.get(group)
+        if current is None or _expiry_rank(saved) < _expiry_rank(current):
+            soonest[group] = saved
+    notice = None
+    for saved in soonest.values():
+        result = maybe_refresh_token(db, saved)
+        if result:
+            notice = result
+    refresh_external_logins(db)
+    return notice
+
+
+def _expiry_rank(row):
+    moment = parse_iso(row_value(row, "user_token_expires_at"))
+    if moment is None:
+        return datetime.max.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def wait_until(predicate, attempts, pause, timeout_message):
@@ -7617,13 +10734,36 @@ def wait_until(predicate, attempts, pause, timeout_message):
     raise RuntimeError(last or timeout_message)
 
 
+def ig_processing_blip(body):
+    """Instagram can say the upload failed and then finish that same container."""
+    code = str((body or {}).get("status_code") or "")
+    status = str((body or {}).get("status") or "").casefold()
+    return code == "ERROR" and "request processing failed" in status
+
+
+def ig_container_action(container_id, token):
+    """Whether a saved container should be published, polled, or replaced."""
+    if not container_id:
+        return "new"
+    try:
+        body = graph(container_id, {"fields": "status_code,status", "access_token": token})
+    except RuntimeError:
+        return "new"
+    code = str(body.get("status_code") or "")
+    if code in {"FINISHED", "PUBLISHED"}:
+        return "publish"
+    if code == "EXPIRED" or (code == "ERROR" and not ig_processing_blip(body)):
+        return "new"
+    return "wait"
+
+
 def wait_ig_ready(container_id, token):
     def check():
         body = graph(container_id, {"fields": "status_code,status", "access_token": token})
         code = body.get("status_code")
         if code in {"FINISHED", "PUBLISHED"}:
             return True, code
-        if code in {"ERROR", "EXPIRED"}:
+        if code == "EXPIRED" or (code == "ERROR" and not ig_processing_blip(body)):
             raise RuntimeError(body.get("status") or code)
         return False, body.get("status") or code
 
@@ -7700,25 +10840,38 @@ def publish_facebook(post, token, page_id):
     return result.get("id")
 
 
-def publish_instagram(post, token, ig_id, container_id=None, on_container=None):
+def publish_instagram(post, token, ig_id, container_id=None, on_container=None, db=None):
     if not ig_id:
         raise RuntimeError("Instagram is not connected.")
-    caption = instagram_caption(post)
+    trial = trial_value(post)
+    asking = ask_comment_on(post)
+    if trial and post["media_kind"] != "video":
+        raise RuntimeError("A trial Reel has to be a video.")
+    if trial and db is not None and trial_already_posted(db, post):
+        raise RuntimeError("A trial has to be a new video. This one was already posted.")
+    caption = instagram_publish_caption(post)
+    if asking and not caption.strip():
+        raise RuntimeError("A comment prompt needs caption text.")
+    # A finished container already has the trial and comment-prompt flags from this post.
     if post["media_kind"] == "video":
         needs_upload = True
-        if container_id:
-            body = graph(container_id, {"fields": "status_code", "access_token": token})
-            code = body.get("status_code")
-            if code in {"ERROR", "EXPIRED", None}:
-                container_id = None
-            elif code in {"FINISHED", "PUBLISHED"}:
-                needs_upload = False
+        action = ig_container_action(container_id, token)
+        if action == "new":
+            container_id = None
+        else:
+            needs_upload = False
         if not container_id:
             fields = {"media_type": "REELS", "upload_type": "resumable", "caption": caption}
             offset = cover_offset(post)
             # thumb_offset is milliseconds into the reel. cover_url would need a public URL, which this app does not have.
             if offset is not None:
                 fields["thumb_offset"] = offset
+            if trial == "manual":
+                fields["trial_params"] = json.dumps({"graduation_strategy": "MANUAL"}, separators=(",", ":"))
+            elif trial == "performance":
+                fields["trial_params"] = json.dumps({"graduation_strategy": "SS_PERFORMANCE"}, separators=(",", ":"))
+            if asking:
+                fields["is_comment_prompt_used"] = "true"
             created = graph_post(f"{ig_id}/media", token, fields)
             container_id = created["id"]
             if on_container:
@@ -7733,12 +10886,18 @@ def publish_instagram(post, token, ig_id, container_id=None, on_container=None):
         published = graph_post(f"{ig_id}/media_publish", token, {"creation_id": container_id})
         remote = published.get("id") or container_id
         post_hashtag_comment(remote, token, post)
+        publish_instagram_story(post, token, ig_id, db)
         return remote, container_id
     image_url = instagram_image_url(post["public_image_url"], post["media_path"], post["media_kind"])
     if not image_url:
         raise RuntimeError("Instagram feed photos need a public https image URL.")
+    if ig_container_action(container_id, token) == "new":
+        container_id = None
     if not container_id:
-        created = graph_post(f"{ig_id}/media", token, {"image_url": image_url, "caption": caption})
+        fields = {"image_url": image_url, "caption": caption}
+        if asking:
+            fields["is_comment_prompt_used"] = "true"
+        created = graph_post(f"{ig_id}/media", token, fields)
         container_id = created["id"]
         if on_container:
             on_container(container_id)
@@ -7759,6 +10918,99 @@ def post_hashtag_comment(remote_id, token, post):
         print("instagram:", scrub(error), file=sys.stderr)
 
 
+def story_file_size(path):
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return None
+
+
+def story_skip_reason(post):
+    """Why this Reel cannot also go out as a Story. None means send it."""
+    if trial_value(post):
+        return "A trial Reel is not posted as a Story."
+    name = str(post_field(post, "media_path", "") or "")
+    path = MEDIA_DIR / name if name else None
+    if path is None or not path.is_file():
+        return "The video file is missing."
+    size = story_file_size(path)
+    if size is None:
+        return "The video file is missing."
+    if size > STORY_MAX_BYTES:
+        return "A story has to be 100 MB or smaller."
+    seconds = media_seconds(path)
+    if seconds is None:
+        return "The video length could not be read, so no Story was posted."
+    if seconds < STORY_MIN_SECONDS:
+        return "A story has to be at least 3 seconds."
+    if seconds > STORY_MAX_SECONDS:
+        return "A story has to be 60 seconds or less."
+    return None
+
+
+def save_story_delivery(db, post_id, status, remote_id=None, error=None):
+    if db is None or not post_id:
+        return
+    db.execute(
+        """
+        INSERT INTO delivery (post_id, network, status, remote_id, error, updated_at)
+        VALUES (?, 'instagram_story', ?, ?, ?, ?)
+        ON CONFLICT(post_id, network) DO UPDATE SET
+            status = excluded.status,
+            remote_id = COALESCE(excluded.remote_id, delivery.remote_id),
+            error = excluded.error,
+            updated_at = excluded.updated_at
+        """,
+        (int(post_id), status, remote_id, scrub(error) if error else None, now_iso()),
+    )
+    db.commit()
+
+
+def publish_story_container(token, ig_id, file_path):
+    # The Story container is not saved on the Reel delivery. A retry uploads a new one.
+    created = graph_post(f"{ig_id}/media", token, {"media_type": "STORIES", "upload_type": "resumable"})
+    container_id = created["id"]
+    upload_url = created.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{ENV['META_GRAPH_VERSION']}/{container_id}"
+    upload_bytes(upload_url, token, file_path)
+    wait_ig_ready(container_id, token)
+    published = graph_post(f"{ig_id}/media_publish", token, {"creation_id": container_id})
+    return published.get("id") or container_id
+
+
+def publish_instagram_story(post, token, ig_id, db=None):
+    """Publish the same video as a Story. A failure here never fails the Reel."""
+    try:
+        raw = int(post_field(post, "id", 0) or 0)
+    except (TypeError, ValueError):
+        raw = 0
+    try:
+        if post_field(post, "media_kind", "") != "video":
+            return
+        if db is not None and raw:
+            row = db.execute(
+                "SELECT status FROM delivery WHERE post_id = ? AND network = 'instagram_story'",
+                (raw,),
+            ).fetchone()
+            if row is not None and row["status"] == "published":
+                return
+        reason = story_skip_reason(post)
+        if reason:
+            save_story_delivery(db, raw, "skipped", error=reason)
+            return
+        if not ig_id:
+            save_story_delivery(db, raw, "failed", error="Instagram is not connected.")
+            return
+        remote = publish_story_container(token, ig_id, MEDIA_DIR / post_field(post, "media_path", ""))
+        save_story_delivery(db, raw, "published", remote_id=remote)
+    except Exception as error:
+        message = scrub(error)
+        print("instagram:", message, file=sys.stderr)
+        try:
+            save_story_delivery(db, raw, "failed", error=message)
+        except Exception as save_error:
+            print("instagram:", scrub(save_error), file=sys.stderr)
+
+
 def publish_claimed(db, post_id):
     post_row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
     if post_row is None:
@@ -7777,6 +11029,17 @@ def publish_claimed(db, post_id):
         db.commit()
         return
     account = dict(connection_row)
+    if account_platform(account) != "facebook":
+        deliveries = [dict(item) for item in db.execute("SELECT * FROM delivery WHERE post_id = ?", (post_id,))]
+        db.commit()
+        label = platform_label(account_platform(account))
+        message = f"{label} is connected. Publishing to it is not built yet."
+        for delivery in deliveries:
+            if delivery["status"] == "published":
+                continue
+            mark_delivery(db, post_id, delivery["network"], "failed", error=message)
+        sync_post_status(db, post_id)
+        return
     deliveries = [dict(item) for item in db.execute("SELECT * FROM delivery WHERE post_id = ?", (post_id,))]
     db.commit()
     for delivery in deliveries:
@@ -7793,6 +11056,8 @@ def publish_claimed(db, post_id):
             if delivery["network"] == "facebook":
                 remote_id = publish_facebook(post, account["page_token"], account["page_id"])
                 mark_delivery(db, post_id, "facebook", "published", remote_id=remote_id)
+            elif delivery["network"] == "instagram_story":
+                publish_instagram_story(post, account["page_token"], account["ig_user_id"], db)
             elif delivery["network"] == "instagram":
                 remote_id, container_id = publish_instagram(
                     post,
@@ -7800,8 +11065,16 @@ def publish_claimed(db, post_id):
                     account["ig_user_id"],
                     container_id,
                     on_container=remember,
+                    db=db,
                 )
                 mark_delivery(db, post_id, "instagram", "published", remote_id=remote_id, container_id=container_id)
+            elif delivery["network"] == "youtube":
+                saved_id = str(delivery.get("remote_id") or "").strip()
+                if saved_id:
+                    mark_delivery(db, post_id, "youtube", "published", remote_id=saved_id)
+                else:
+                    remote_id = upload_youtube_video(db, account, post)
+                    mark_delivery(db, post_id, "youtube", "published", remote_id=remote_id)
             else:
                 mark_delivery(db, post_id, delivery["network"], "failed", error="Unknown network")
         except Exception as error:
@@ -7846,6 +11119,8 @@ def weekly_needed(db):
     needed = []
     for row in list_accounts(db, active_only=True):
         account = dict(row)
+        if account_platform(account) != "facebook":
+            continue
         if read_setting(db, "weekly_note_on", account["id"]) == today:
             continue
         snap = db.execute(
@@ -7909,9 +11184,11 @@ def maintenance_cycle():
         saved = [dict(row) for row in list_accounts(db, active_only=False)]
         if not saved:
             return
-        maybe_refresh_token(db, saved[0])
+        refresh_due_logins(db)
         for row in list_accounts(db, active_only=True):
             account = dict(row)
+            if account_platform(account) != "facebook":
+                continue
             if analytics_stale(db, account["id"]):
                 copied.append(account)
             if read_setting(db, "comment_thanks", account["id"]) == "1" or read_setting(db, "comment_likes", account["id"]) == "1":
@@ -7926,6 +11203,7 @@ def maintenance_cycle():
             print("analytics:", scrub(error), file=sys.stderr)
             continue
         with db_session() as db:
+            attach_youtube_numbers(db, account, payload)
             store_analytics(db, payload, account["id"])
             try:
                 refresh_delivery_counts(db, account)
@@ -8039,6 +11317,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_compose_form(parse_qs(parsed.query))
             elif parsed.path == "/schedule":
                 self.handle_schedule(parse_qs(parsed.query))
+            elif parsed.path == "/connections":
+                self.handle_connections()
             elif parsed.path == "/updates":
                 self.handle_updates()
             elif parsed.path == "/planner/progress":
@@ -8051,6 +11331,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_start()
             elif parsed.path == "/auth/meta/callback":
                 self.handle_callback(parse_qs(parsed.query))
+            elif parsed.path == "/auth/youtube/start":
+                begin_external_login(self, "youtube")
+            elif parsed.path == "/auth/youtube/callback":
+                complete_youtube_login(self, parse_qs(parsed.query))
+            elif parsed.path == "/auth/linkedin/start":
+                begin_external_login(self, "linkedin")
+            elif parsed.path == "/auth/linkedin/callback":
+                complete_linkedin_login(self, parse_qs(parsed.query))
+            elif parsed.path == "/auth/x/start":
+                begin_external_login(self, "x")
+            elif parsed.path == "/auth/x/callback":
+                complete_x_login(self, parse_qs(parsed.query))
             else:
                 self.send_html(404, page_shell("Not found", "<p>That page does not exist.</p>"))
         except Exception as error:
@@ -8074,6 +11366,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/auth/meta/choose":
                 self.handle_choose(fields.get("page_id") or [])
+            elif parsed.path == "/auth/youtube/choose":
+                complete_youtube_choice(self, fields.get("channel_id") or [])
+            elif parsed.path == "/connections":
+                self.handle_connection_action(fields)
             elif parsed.path == "/account":
                 self.handle_account(fields)
             elif parsed.path == "/compose":
@@ -8081,7 +11377,7 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/posts/action":
                 self.handle_action(fields)
             elif parsed.path == "/analytics/refresh":
-                self.handle_refresh()
+                self.handle_refresh(fields)
             elif parsed.path == "/analytics/thanks":
                 self.handle_thanks(fields)
             elif parsed.path == "/analytics/likes":
@@ -8115,50 +11411,67 @@ class Handler(BaseHTTPRequestHandler):
     def handle_thanks(self, fields):
         enabled = (fields.get("enabled") or ["0"])[-1] == "1"
         with db_session() as db:
-            row = load_connection(db)
-            if row is None:
-                self.redirect("/")
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.redirect(home_after(fields))
                 return
-            write_setting(db, "comment_thanks", "1" if enabled else "0", row["id"])
+            remember_creator(db, creator, opened)
+            write_setting(db, "comment_thanks", "1" if enabled else "0", creator["id"])
             if not enabled:
-                write_setting(db, "comment_notice", "", row["id"])
+                write_setting(db, "comment_notice", "", creator["id"])
         if enabled:
             start_comment_thanks()
-        self.redirect("/")
+        self.redirect(home_after(fields))
 
     def handle_likes(self, fields):
         enabled = (fields.get("enabled") or ["0"])[-1] == "1"
         with db_session() as db:
-            row = load_connection(db)
-            if row is None:
-                self.redirect("/")
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.redirect(home_after(fields))
                 return
-            write_setting(db, "comment_likes", "1" if enabled else "0", row["id"])
+            remember_creator(db, creator, opened)
+            write_setting(db, "comment_likes", "1" if enabled else "0", creator["id"])
             if not enabled:
-                write_setting(db, "comment_like_notice", "", row["id"])
+                write_setting(db, "comment_like_notice", "", creator["id"])
         if enabled:
             start_comment_thanks()
-        self.redirect("/")
+        self.redirect(home_after(fields))
 
     def handle_tone(self, fields):
         text = (fields.get("reply_tone") or [""])[0].strip()[:800]
         with db_session() as db:
-            row = load_connection(db)
-            if row is None:
-                self.redirect("/")
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.redirect(home_after(fields))
                 return
-            write_setting(db, "reply_tone", text, row["id"])
-        self.redirect("/")
+            remember_creator(db, creator, opened)
+            write_setting(db, "reply_tone", text, creator["id"])
+        self.redirect(home_after(fields))
 
     def handle_home(self, query=None):
+        query = query or {}
+        view_network = query_network(query)
+        channel = None
         with db_session() as db:
-            row = load_connection(db)
+            creator, opened = resolve_creator(db)
+            if creator is None and opened is None:
+                row = None
+            elif creator is None:
+                self.send_html(200, render_external_screen(opened, "Analytics"))
+                return
+            elif remember_creator(db, creator, opened):
+                self.redirect(adopted_location("home", query))
+                return
+            else:
+                row = creator
+                channel = creator_channel(list_accounts(db, active_only=True), row)
             if row is None:
                 body = """
                 <section class="panel">
                   <h1>Analytics</h1>
-                  <p>Connect the Facebook Page and the Instagram professional account linked to it.</p>
-                  <p><a class="create" href="/auth/meta/start">Connect Meta</a></p>
+                  <p>Add a Facebook login on Connections. Each Page you turn on appears in the menu.</p>
+                  <p><a class="create" href="/connections">Connections</a></p>
                 </section>
                 """
                 self.send_html(200, page_shell("Connect", body))
@@ -8167,7 +11480,7 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT * FROM metric_snapshot WHERE id = ?",
                 (row["id"],),
             ).fetchone()
-            notice = state_get(db, "token_notice")
+            notice = login_notice(db, row) or None
             thanks = {
                 "enabled": read_setting(db, "comment_thanks", row["id"]) == "1",
                 "notice": read_setting(db, "comment_notice", row["id"]) or "",
@@ -8195,13 +11508,39 @@ class Handler(BaseHTTPRequestHandler):
                 dict(item)
                 for item in db.execute(
                     """
-                    SELECT fetched_at, network, followers FROM metric_point
-                    WHERE followers IS NOT NULL AND account_id = ?
+                    SELECT fetched_at, network, followers, views FROM metric_point
+                    WHERE account_id = ?
                     """,
                     (row["id"],),
                 )
             ]
-        self.send_html(200, render_home(row, snapshot, notice, thanks, replies, history, holds, tone))
+            if snapshot is not None:
+                try:
+                    payload = json.loads(snapshot["payload_json"])
+                except (TypeError, json.JSONDecodeError):
+                    payload = None
+                if isinstance(payload, dict):
+                    changed = False
+                    for network in ("instagram", "facebook"):
+                        block = payload.get(network)
+                        if isinstance(block, dict) and not block.get("month"):
+                            month = stored_month(db, row["id"], network)
+                            if month:
+                                block["month"] = month
+                                changed = True
+                    if changed:
+                        snapshot = dict(snapshot)
+                        snapshot["payload_json"] = json.dumps(payload)
+            weeks = account_week_lines(db)
+            reel_hours = stored_reel_hours(db, row["id"])
+            own_tags = own_hashtag_ranks(db, row["id"])
+        self.send_html(
+            200,
+            render_home(
+                row, snapshot, notice, thanks, replies, history, holds, tone, weeks, reel_hours, own_tags,
+                network=view_network, channel=channel,
+            ),
+        )
 
     def compose_extras(self, db):
         account_id = selected_account_id(db) or 1
@@ -8234,6 +11573,9 @@ class Handler(BaseHTTPRequestHandler):
     def handle_compose_form(self, query):
         with db_session() as db:
             row = load_connection(db)
+            if row is not None and account_platform(row) != "facebook":
+                self.send_html(200, render_external_screen(row, "Create post"))
+                return
             sets, library = self.compose_extras(db) if row is not None else ([], [])
             post_id = (query.get("id") or [""])[0]
             notice = BROWSE_NOTICES.get((query.get("notice") or [""])[0], "")
@@ -8312,8 +11654,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_schedule(self, query=None):
         query = query or {}
+        view_network = query_network(query)
         with db_session() as db:
-            account_id = selected_account_id(db)
+            creator, opened = resolve_creator(db)
+            if opened is not None and creator is None:
+                self.send_html(200, render_external_screen(opened, "Planning"))
+                return
+            if creator is not None and remember_creator(db, creator, opened):
+                self.redirect(adopted_location("schedule", query))
+                return
+            account_id = int(creator["id"]) if creator is not None else selected_account_id(db)
             rows = list_posts(db, account_id)
             slots = parse_slots(read_setting(db, "slots", account_id) or "")
             if account_id is None:
@@ -8345,6 +11695,9 @@ class Handler(BaseHTTPRequestHandler):
             queue_notice = read_setting(db, "planner_notice", account_id) or ""
             if queue_notice:
                 write_setting(db, "planner_notice", "", account_id)
+            has_instagram = bool(creator and creator["ig_user_id"])
+            has_youtube = creator_channel(list_accounts(db, active_only=True), creator) is not None if creator is not None else False
+            prepare_networks = stored_prepare_networks(db, account_id, has_instagram, has_youtube)
         reel_files, reel_error = list_reels(reel_inbox) if reel_inbox else ([], None)
         music_root, music_error = safe_music_root(music_dir)
         tracks = track_files(music_root) if music_root else []
@@ -8418,6 +11771,10 @@ class Handler(BaseHTTPRequestHandler):
                 prepare_status=prepare_status,
                 queue_notice=queue_notice,
                 browse_notice=browse_notice,
+                network=view_network,
+                prepare_networks=prepare_networks,
+                has_instagram=has_instagram,
+                has_youtube=has_youtube,
             ),
         )
         if finished:
@@ -8432,27 +11789,36 @@ class Handler(BaseHTTPRequestHandler):
         post = (fields.get("post") or [""])[0]
         select_all = (fields.get("select") or [""])[0] == "all"
         month = (fields.get("view") or [""])[0] == "month"
-        if target not in {"reel", "music"}:
-            self.redirect(schedule_href(post, select_all, month))
-            return
+        network = posted_network(fields)
         with db_session() as db:
-            account_id = selected_account_id(db)
+            creator, opened = resolve_creator(db)
+            if creator is not None:
+                remember_creator(db, creator, opened)
+                account_id = int(creator["id"])
+            else:
+                account_id = selected_account_id(db)
+            if planner_is_limited(network, account_has_youtube(db, account_id)):
+                self.redirect(schedule_href(network=network))
+                return
+            if target not in {"reel", "music"}:
+                self.redirect(schedule_href(post, select_all, month, network=network))
+                return
             key = "reel_inbox" if target == "reel" else "music_dir"
             start = read_setting(db, key, account_id) or ""
         root, _error = storage_directory(start)
         chosen, error = open_picker(True, str(root) if root else str(home_directory()))
         if error:
-            self.redirect(schedule_href(post, select_all, month, notice="window"))
+            self.redirect(schedule_href(post, select_all, month, notice="window", network=network))
             return
         if not chosen:
-            self.redirect(schedule_href(post, select_all, month))
+            self.redirect(schedule_href(post, select_all, month, network=network))
             return
         folder, folder_error = storage_directory(chosen)
         if folder is None:
             code = "outside" if folder_error and "home directory" in folder_error else "window"
-            self.redirect(schedule_href(post, select_all, month, notice=code))
+            self.redirect(schedule_href(post, select_all, month, notice=code, network=network))
             return
-        self.redirect(schedule_href(post, select_all, month, use=target, path=str(folder)))
+        self.redirect(schedule_href(post, select_all, month, use=target, path=str(folder), network=network))
 
     def handle_compose_browse(self, fields):
         post_id = (fields.get("post_id") or [""])[0]
@@ -8514,7 +11880,11 @@ class Handler(BaseHTTPRequestHandler):
         with db_session() as db:
             row = load_connection(db)
             if row is None:
-                self.send_html(400, page_shell("Compose", error_page(["Connect Meta first."])))
+                self.send_html(400, page_shell("Compose", error_page(["Add a Facebook login on Connections first."])))
+                return
+            if account_platform(row) != "facebook":
+                label = platform_label(account_platform(row))
+                self.send_html(400, page_shell("Create post", error_page([f"Publishing to {label} is not built yet."])))
                 return
             caption = (fields.get("caption") or [""])[0]
             hook = " ".join((fields.get("hook") or [""])[0].split())[:180]
@@ -8622,7 +11992,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         saved = int(post_id)
         with db_session() as db:
-            account_id = selected_account_id(db)
+            creator, opened = resolve_creator(db)
+            if creator is not None:
+                remember_creator(db, creator, opened)
+                account_id = int(creator["id"])
+            else:
+                account_id = selected_account_id(db)
             if account_id is not None and not post_on_account(db, saved, account_id):
                 ok = False
             elif action == "cancel":
@@ -8639,29 +12014,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "retry":
             WAKE.set()
-        self.redirect(schedule_href(saved, month=(fields.get("view") or [""])[0] == "month"))
+        self.redirect(schedule_href(saved, month=(fields.get("view") or [""])[0] == "month", network=posted_network(fields)))
 
-    def handle_refresh(self):
+    def handle_refresh(self, fields=None):
         with db_session() as db:
-            row = load_connection(db)
-            copied = dict(row) if row is not None else None
-            db.commit()
-        if copied is None:
-            self.redirect("/")
-            return
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.redirect(home_after(fields))
+                return
+            remember_creator(db, creator, opened)
+            copied = dict(creator)
         payload = fetch_analytics(copied)
         with db_session() as db:
+            attach_youtube_numbers(db, copied, payload)
             store_analytics(db, payload, copied["id"])
             try:
                 refresh_delivery_counts(db, copied)
             except Exception as error:
                 print("results:", scrub(error), file=sys.stderr)
-        self.redirect("/")
+        self.redirect(home_after(fields))
 
     def handle_planner_settings(self, fields):
         action = (fields.get("action") or [""])[0]
+        chosen = posted_network(fields)
         with db_session() as db:
-            account_id = selected_account_id(db)
+            creator, opened = resolve_creator(db)
+            if creator is None and opened is not None and account_platform(opened) != "facebook":
+                self.redirect("/schedule")
+                return
+            if creator is not None:
+                remember_creator(db, creator, opened)
+                account_id = int(creator["id"])
+            else:
+                account_id = selected_account_id(db)
+            has_youtube = account_has_youtube(db, account_id)
+            if planner_is_limited(chosen, has_youtube):
+                self.redirect(schedule_href(network=chosen))
+                return
             if action == "slots":
                 slots = parse_slots((fields.get("slots") or [""])[0])
                 write_setting(db, "slots", ",".join(slots), account_id)
@@ -8703,21 +12092,44 @@ class Handler(BaseHTTPRequestHandler):
                 if error:
                     self.send_html(400, page_shell("Planning", error_page([error])))
                     return
-                self.redirect(f"/schedule?post={post_id}")
+                self.redirect(schedule_href(post_id, network=chosen))
                 return
             elif action == "prepare":
                 save_qc_choices(db, fields, account_id)
+                chosen_networks = save_prepare_networks(
+                    db, fields, account_id, account_has_instagram(db, account_id), has_youtube,
+                )
+                if not chosen_networks:
+                    write_setting(db, "planner_notice", network_choice_message(has_youtube), account_id)
+                    self.redirect(schedule_href(network=chosen))
+                    return
                 raw_count = (fields.get("count") or ["7"])[0]
                 count = 14 if raw_count == "14" else 7
                 if not start_prepare(count):
                     write_setting(db, "planner_notice", "A prepare is already running.", account_id)
-                self.redirect("/schedule")
+                self.redirect(schedule_href(network=chosen))
                 return
             elif action == "recheck":
                 save_qc_choices(db, fields, account_id)
+                save_prepare_networks(db, fields, account_id, account_has_instagram(db, account_id), has_youtube)
                 if not start_recheck():
                     write_setting(db, "planner_notice", "A prepare is already running.", account_id)
-                self.redirect("/schedule")
+                self.redirect(schedule_href(network=chosen))
+                return
+            elif action == "networks":
+                post_id = (fields.get("post_id") or [""])[0]
+                networks = networks_from_fields(
+                    fields, "instagram", "facebook", account_has_instagram(db, account_id), "youtube", has_youtube,
+                )
+                error = set_draft_networks(db, post_id, networks, account_id)
+                if error:
+                    write_setting(db, "planner_notice", error, account_id)
+                kept = int(post_id) if str(post_id).isdigit() else None
+                self.redirect(schedule_href(
+                    kept,
+                    month=(fields.get("view") or [""])[0] == "month",
+                    network=chosen,
+                ))
                 return
             elif action == "caption_prompt":
                 if (fields.get("clear") or [""])[0] == "1":
@@ -8727,7 +12139,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_setting(db, "caption_prompt", text, account_id)
                 write_setting(db, "voice_note", "", account_id)
                 write_setting(db, "voice_notice", "", account_id)
-                self.redirect("/schedule")
+                self.redirect(schedule_href(network=chosen))
                 return
             elif action == "cover":
                 post_id = (fields.get("post_id") or [""])[0]
@@ -8737,8 +12149,7 @@ class Handler(BaseHTTPRequestHandler):
                     error = choose_frame(db, post_id, (fields.get("frame") or [""])[0])
                 if error:
                     write_setting(db, "planner_notice", error, account_id)
-                location = f"/schedule?post={int(post_id)}" if str(post_id).isdigit() else "/schedule"
-                self.redirect(location)
+                self.redirect(schedule_href(int(post_id) if str(post_id).isdigit() else None, network=chosen))
                 return
             elif action == "queue":
                 ids = fields.get("post_id") or []
@@ -8756,7 +12167,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_setting(db, "planner_notice", notice, account_id)
                 if queued:
                     WAKE.set()
-                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month"))
+                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
                 return
             elif action == "delete":
                 ids = fields.get("post_id") or []
@@ -8772,17 +12183,48 @@ class Handler(BaseHTTPRequestHandler):
                     noun = "draft" if len(deleted) == 1 else "drafts"
                     notice = f"Deleted {len(deleted)} {noun}. " + " ".join(item["error"] for item in skipped)
                 write_setting(db, "planner_notice", notice, account_id)
-                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month"))
+                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                return
+            elif action == "move":
+                post_id = (fields.get("post_id") or [""])[0]
+                error = move_post(db, post_id, (fields.get("day") or [""])[0], account_id)
+                if error:
+                    write_setting(db, "planner_notice", error, account_id)
+                kept = int(post_id) if str(post_id).isdigit() else None
+                self.redirect(schedule_href(kept, month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                return
+            elif action in {"trial_keep", "trial_share", "trial_clear", "ask_on", "ask_off"}:
+                ids = fields.get("post_id") or []
+                marked, skipped = mark_drafts(db, ids, action, account_id=account_id)
+                if not ids:
+                    notice = "Choose a draft first."
+                elif marked and not skipped:
+                    notice = mark_sentence(len(marked), action)
+                elif not marked:
+                    notice = skipped[0]["error"] if skipped else "Choose a draft first."
+                else:
+                    notice = mark_sentence(len(marked), action) + " " + " ".join(item["error"] for item in skipped)
+                write_setting(db, "planner_notice", notice, account_id)
+                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
                 return
             else:
                 self.send_html(400, page_shell("Planning", error_page(["That setting is not recognised."])))
                 return
-        self.redirect("/schedule")
+        self.redirect(schedule_href(network=chosen))
 
     def handle_hashtags(self, fields):
         action = (fields.get("action") or [""])[0]
+        chosen = posted_network(fields)
         with db_session() as db:
-            account_id = selected_account_id(db) or 1
+            creator, opened = resolve_creator(db)
+            if creator is not None:
+                remember_creator(db, creator, opened)
+                account_id = int(creator["id"])
+            else:
+                account_id = selected_account_id(db) or 1
+            if planner_is_limited(chosen, account_has_youtube(db, account_id)):
+                self.redirect(schedule_href(network=chosen))
+                return
             if action == "delete":
                 set_id = (fields.get("set_id") or [""])[0]
                 if str(set_id).isdigit():
@@ -8805,7 +12247,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_html(400, page_shell("Planning", error_page(["That hashtag action is not recognised."])))
                 return
-        self.redirect("/schedule")
+        self.redirect(schedule_href(network=chosen))
 
     def handle_start(self):
         state = secrets.token_urlsafe(24)
@@ -8830,7 +12272,7 @@ class Handler(BaseHTTPRequestHandler):
         state = (query.get("state") or [""])[0]
         saved = self.cookies().get("meta_state")
         if not state or state != saved:
-            self.send_html(400, page_shell("Connect failed", error_page(["The login session did not match. Start again from the home page."])))
+            self.send_html(400, page_shell("Connect failed", error_page(["The login session did not match. Start again from Connections."])))
             return
         code = (query.get("code") or [""])[0]
         if not code:
@@ -8857,6 +12299,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             user_token = long_lived["access_token"]
             user_expiry = expiry_iso(long_lived.get("expires_in"))
+            fb_user_id, fb_user_name = fetch_facebook_user(user_token)
             pages = fetch_pages(user_token)
         except RuntimeError as error:
             self.send_html(502, page_shell("Connect failed", error_page([str(error)])))
@@ -8866,42 +12309,94 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 page_shell(
                     "No Pages",
-                    '<p class="error">Meta returned no Facebook Pages for this login. The account needs a Page you manage.</p><p><a href="/">Back</a></p>',
+                    '<p class="error">Meta returned no Facebook Pages for this login. The account needs a Page you manage.</p><p><a href="/connections">Back</a></p>',
                 ),
             )
             return
         if len(pages) == 1:
             with db_session() as db:
-                save_connection(db, pages[0], user_token, user_expiry)
-            self.redirect("/")
+                rows = list_accounts(db, active_only=False)
+                group = login_group({"fb_user_id": fb_user_id})
+                existing = None
+                for row in rows:
+                    if str(row["page_id"]) == str(pages[0]["id"]):
+                        existing = row
+                        break
+                keep_active = existing is not None and login_group(existing) == group
+                save_connection(
+                    db, pages[0], user_token, user_expiry,
+                    activate=not keep_active,
+                    fb_user_id=fb_user_id, fb_user_name=fb_user_name,
+                )
+                if keep_active:
+                    db.execute("DELETE FROM pending_login")
+                    db.commit()
+            self.redirect("/connections")
             return
         with db_session() as db:
+            rows = list_accounts(db, active_only=False)
+            group = login_group({"fb_user_id": fb_user_id})
+            shown = pages_for_login(rows, pages, group)
+            if not shown:
+                self.send_html(
+                    200,
+                    page_shell(
+                        "No Pages",
+                        '<p class="error">The Pages from this login are already connected to another Facebook login.</p><p><a href="/connections">Back</a></p>',
+                    ),
+                )
+                return
+            if not login_needs_choice(rows, shown, group):
+                for page in shown:
+                    save_connection(
+                        db, page, user_token, user_expiry, activate=False,
+                        fb_user_id=fb_user_id, fb_user_name=fb_user_name,
+                    )
+                db.execute("DELETE FROM pending_login")
+                db.commit()
+                self.redirect("/connections")
+                return
             db.execute(
                 """
-                INSERT INTO pending_login (id, user_token, user_token_expires_at, pages_json, created_at)
-                VALUES (1, ?, ?, ?, ?)
+                INSERT INTO pending_login (
+                    id, user_token, user_token_expires_at, pages_json, created_at, fb_user_id, fb_user_name
+                ) VALUES (1, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     user_token = excluded.user_token,
                     user_token_expires_at = excluded.user_token_expires_at,
                     pages_json = excluded.pages_json,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    fb_user_id = excluded.fb_user_id,
+                    fb_user_name = excluded.fb_user_name
                 """,
-                (user_token, user_expiry, json.dumps(pages), now_iso()),
+                (user_token, user_expiry, json.dumps(pages), now_iso(), fb_user_id, fb_user_name),
             )
-            active_ids = {row["page_id"] for row in list_accounts(db, active_only=True)}
+            precheck = prechecked_page_ids(rows, shown, group)
             db.commit()
-        listed = {page["id"] for page in pages}
-        already = listed & active_ids
-        precheck = already or listed
         options = []
-        for page in pages:
+        for page in shown:
             instagram = (page.get("instagram_business_account") or {}).get("username")
-            label = page["name"] + (f" · Instagram @{instagram}" if instagram else " · no linked Instagram")
-            checked = " checked" if page["id"] in precheck else ""
+            name = page.get("name") or "Page"
+            detail = f"Instagram @{instagram}" if instagram else "No linked Instagram"
+            checked = " checked" if str(page["id"]) in precheck else ""
             options.append(
-                f'<label><input type="checkbox" name="page_id" value="{html.escape(page["id"])}"{checked}> {html.escape(label)}</label><br>'
+                '<label class="account-chip choose-chip">'
+                f'<span class="avatar">{connection_initial(name)}</span>'
+                '<div class="chip-main"><span class="hint">Page</span>'
+                f'<strong>{html.escape(name)}</strong>'
+                f'<span class="hint">{html.escape(detail)}</span>'
+                '<span class="choose-state"></span></div>'
+                f'<input type="checkbox" name="page_id" value="{html.escape(str(page["id"]))}"{checked}>'
+                "</label>"
             )
-        body = "<p>Choose the Pages to connect. Leave a Page unticked to hide it. Its posts stay on this computer.</p><form method=\"post\" action=\"/auth/meta/choose\">" + "".join(options) + '<p><button type="submit">Save</button></p></form>'
+        body = (
+            "<p>Choose the Pages to connect. Leave a Page unticked to hide it. Its posts stay on this computer. "
+            "Pages saved for another Facebook login are not in this list.</p>"
+            '<p class="hint">On keeps the Page in the menu. Off hides it.</p>'
+            '<form method="post" action="/auth/meta/choose"><div class="choose-list">'
+            + "".join(options)
+            + '</div><p><button type="submit">Save</button></p></form>'
+        )
         self.send_html(200, page_shell("Choose a Page", body))
 
     def handle_choose(self, page_id):
@@ -8916,30 +12411,73 @@ class Handler(BaseHTTPRequestHandler):
                 return
             pages = json.loads(pending["pages_json"])
             by_id = {page["id"]: page for page in pages}
+            rows = list_accounts(db, active_only=False)
+            group = login_group(pending)
+            shown = pages_for_login(rows, pages, group)
+            shown_ids = {str(page["id"]) for page in shown}
             if not chosen_ids:
                 self.send_html(400, page_shell("Choose a Page", error_page(["Choose at least one Page."])))
                 return
-            if any(item not in by_id for item in chosen_ids):
+            if any(str(item) not in shown_ids for item in chosen_ids):
                 self.send_html(400, page_shell("Choose a Page", error_page(["That Page was not in the list."])))
                 return
             for item in chosen_ids:
-                save_connection(db, by_id[item], pending["user_token"], pending["user_token_expires_at"])
-            listed = set(by_id)
-            chosen = set(chosen_ids)
+                save_connection(
+                    db, by_id[item], pending["user_token"], pending["user_token_expires_at"],
+                    fb_user_id=pending["fb_user_id"], fb_user_name=pending["fb_user_name"],
+                )
+            chosen = {str(item) for item in chosen_ids}
             moment = now_iso()
             for row in list_accounts(db, active_only=False):
-                if row["page_id"] in listed and row["page_id"] not in chosen:
+                if login_group(row) not in {group, "original"}:
+                    continue
+                if str(row["page_id"]) in shown_ids and str(row["page_id"]) not in chosen:
                     db.execute(
                         "UPDATE connection SET active = 0, updated_at = ? WHERE id = ?",
                         (moment, row["id"]),
                     )
             db.commit()
-        self.redirect("/")
+        self.redirect("/connections")
+
+    def handle_connections(self):
+        with db_session() as db:
+            rows = [dict(row) for row in list_accounts(db, active_only=False)]
+            selected = selected_account_id(db)
+            notices = {}
+            for row in rows:
+                if account_platform(row) != "facebook":
+                    notices[f"ext:{row['id']}"] = state_get(db, external_notice_key(row)) or ""
+                    continue
+                group = login_group(row)
+                if group not in notices:
+                    notices[group] = login_notice(db, row) or ""
+        self.send_html(200, page_shell("Connections", render_connections(rows, selected, notices)))
+
+    def handle_connection_action(self, fields):
+        action = (fields.get("action") or [""])[0]
+        raw = (fields.get("account_id") or [""])[0]
+        if action not in {"on", "off"}:
+            self.send_html(400, page_shell("Connections", error_page(["That connection action is not recognised."])))
+            return
+        if not str(raw).isdigit():
+            self.send_html(400, page_shell("Connections", error_page(["That account is not on this computer."])))
+            return
+        with db_session() as db:
+            row = db.execute("SELECT id FROM connection WHERE id = ?", (int(raw),)).fetchone()
+            if row is None:
+                self.send_html(400, page_shell("Connections", error_page(["That account is not on this computer."])))
+                return
+            db.execute(
+                "UPDATE connection SET active = ?, updated_at = ? WHERE id = ?",
+                (1 if action == "on" else 0, now_iso(), row["id"]),
+            )
+            db.commit()
+        self.redirect("/connections")
 
     def handle_account(self, fields):
         raw = (fields.get("account_id") or [""])[0]
         nxt = (fields.get("next") or ["/"])[0]
-        if nxt not in {"/", "/schedule"}:
+        if nxt not in {"/", "/schedule", "/connections"}:
             nxt = "/"
         with db_session() as db:
             if str(raw).isdigit():
