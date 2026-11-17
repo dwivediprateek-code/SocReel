@@ -277,6 +277,31 @@ CREATE TABLE IF NOT EXISTS comment_suggestion (
 );
 CREATE INDEX IF NOT EXISTS comment_suggestion_scope_idx ON comment_suggestion(workspace_id, account_id, updated_at);
 
+CREATE TABLE IF NOT EXISTS ig_conversation (
+    conversation_id TEXT PRIMARY KEY,
+    account_id BIGINT NOT NULL REFERENCES connection(id) ON DELETE CASCADE,
+    workspace_id BIGINT NOT NULL REFERENCES workspace(id) ON DELETE RESTRICT,
+    participant_id TEXT NOT NULL DEFAULT '',
+    participant_name TEXT NOT NULL DEFAULT '',
+    updated_time TEXT NOT NULL DEFAULT '',
+    last_inbound_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ig_conversation_account_idx ON ig_conversation(account_id, updated_time);
+
+CREATE TABLE IF NOT EXISTS ig_message (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    account_id BIGINT NOT NULL REFERENCES connection(id) ON DELETE CASCADE,
+    workspace_id BIGINT NOT NULL REFERENCES workspace(id) ON DELETE RESTRICT,
+    sender_id TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    from_us INTEGER NOT NULL DEFAULT 0,
+    sent_by_app INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ig_message_thread_idx ON ig_message(conversation_id, created_at);
+
 CREATE TABLE IF NOT EXISTS media_file (
     name TEXT PRIMARY KEY,
     account_id BIGINT NOT NULL REFERENCES connection(id) ON DELETE RESTRICT,
@@ -485,5 +510,6 @@ INSERT INTO schema_migrations (version, applied_at) VALUES (14, '') ON CONFLICT 
 INSERT INTO schema_migrations (version, applied_at) VALUES (15, '') ON CONFLICT (version) DO NOTHING;
 INSERT INTO schema_migrations (version, applied_at) VALUES (16, '') ON CONFLICT (version) DO NOTHING;
 INSERT INTO schema_migrations (version, applied_at) VALUES (17, '') ON CONFLICT (version) DO NOTHING;
+INSERT INTO schema_migrations (version, applied_at) VALUES (22, '') ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

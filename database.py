@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 _DB_LOCK = threading.Lock()
 _SCHEMA_READY = set()
 _POSTGRES_URL = ""
@@ -958,6 +958,38 @@ def _apply_schema_v20(connection):
     connection.commit()
 
 
+def _apply_schema_v22(connection):
+    """Instagram direct messages. The poller stores them and never sends a reply."""
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ig_conversation (
+            conversation_id TEXT PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            workspace_id INTEGER NOT NULL DEFAULT 1,
+            participant_id TEXT NOT NULL DEFAULT '',
+            participant_name TEXT NOT NULL DEFAULT '',
+            updated_time TEXT NOT NULL DEFAULT '',
+            last_inbound_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS ig_conversation_account ON ig_conversation(account_id, updated_time);
+        CREATE TABLE IF NOT EXISTS ig_message (
+            message_id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            account_id INTEGER NOT NULL,
+            workspace_id INTEGER NOT NULL DEFAULT 1,
+            sender_id TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            from_us INTEGER NOT NULL DEFAULT 0,
+            sent_by_app INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS ig_message_thread ON ig_message(conversation_id, created_at);
+        """
+    )
+    connection.commit()
+
+
 def _apply_schema_v21(connection):
     """Human-reviewed AI reply suggestions for held comments."""
     connection.executescript(
@@ -1160,6 +1192,13 @@ def migrate_schema(connection):
             (_now_iso(),),
         )
         current = 21
+    if current < 22:
+        _apply_schema_v22(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (22, ?)",
+            (_now_iso(),),
+        )
+        current = 22
     connection.execute(f"PRAGMA user_version = {int(current)}")
     connection.commit()
     return current

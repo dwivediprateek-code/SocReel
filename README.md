@@ -12,6 +12,7 @@ A left rail lists the workspace sections. On a phone the same links sit under th
 | --- | --- | --- |
 | Analytics | `/` | Last 30 days and anything waiting on you, then the week, the chart, and recent posts. Reply settings sit in a collapsed "Replies and automation" panel, and each post's comments open on demand |
 | Planning | `/schedule` | The week or month calendar across the full width. The open post starts on the right underneath, and drafts, slots, reels, and music follow that preview. All posts sits on the left |
+| Messages | `/messages` | Instagram direct messages for the open Page. Opening it starts the inbox read. A saved login has to be connected again after message permissions are allowed. A reply is sent only when you press Send |
 | Connections | `/connections` | A grid of Facebook, Instagram, YouTube, LinkedIn, and X. Each one can be logged in. Instagram comes with the Facebook Page |
 | Queue | `/queue` | Every destination’s publishing state, attempts, errors, retry, and per-network cancel |
 | Reel Studio | `/studio` | Prepare footage, review drafts, and open the media library |
@@ -81,7 +82,7 @@ On startup the server creates `media/`, `thumbs/`, `backups/`, and `logs/` when 
 python3 test_mvp.py
 ```
 
-A passing run prints `OK`. The suite forces SQLite even when `.env` points at PostgreSQL, and it uses in-memory data plus stand-ins for Meta and Ollama. It does not publish, refresh the live account, or send a reply. `test_mvp.py` currently holds 343 test methods.
+A passing run prints `OK`. The suite forces SQLite even when `.env` points at PostgreSQL, and it uses in-memory data plus stand-ins for Meta and Ollama. It does not publish, refresh the live account, or send a reply. `test_mvp.py` currently holds 379 test methods.
 
 PostgreSQL-specific checks are separate:
 
