@@ -5,7 +5,18 @@ data.sqlite-wal
 data.sqlite-shm
 media/
 thumbs/
+backups/
+logs/
 __pycache__/
 *.pem
 .vendor/
 models/
+objects/
+
+# Local secret/environment backups
+.env*
+!.env.example
+
+# Database and backup artifacts
+*.dump
+*.tgz

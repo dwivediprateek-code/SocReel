@@ -1,10 +1,10 @@
-# Personal Poster feature spec
+# SocReel feature spec
 
 This document describes the app as it behaves in `server.py`. It is the feature list for the local build. It does not describe work that was considered and left out.
 
 ## 1. Product
 
-Personal Poster is a one-person social planner. It serves the Facebook Pages saved on this computer. More than one Facebook login can be connected, and each login keeps its own token. Each Page keeps the Instagram professional account linked to it. YouTube, LinkedIn, and X can be connected too. The browser talks only to this computer. The screen shows one Facebook Page at a time. Analytics and Planning for that Page also cover its linked Instagram, a matching YouTube channel, and a Threads chip. The queue publishes every Facebook Page that is still turned on. A video whose networks include YouTube is uploaded to the matching channel when its time arrives. LinkedIn, X, and Threads are not published.
+SocReel is a one-person social planner. It serves the Facebook Pages saved on this computer. More than one Facebook login can be connected, and each login keeps its own token. Each Page keeps the Instagram professional account linked to it. YouTube, LinkedIn, and X can be connected too. The browser talks only to this computer. The screen shows one Facebook Page at a time. Analytics and Planning for that Page also cover its linked Instagram, a matching YouTube channel, and a Threads chip. The queue publishes every Facebook Page that is still turned on. A video whose networks include YouTube is uploaded to the matching channel when its time arrives. LinkedIn, X, and Threads are not published.
 
 The product covers five jobs:
 
@@ -25,7 +25,7 @@ These are boundaries of the current product:
 - More than one Facebook login. Each login keeps its own token, expiry, and renewal. Every Page that login manages can be saved, with the Instagram account linked to that Page. An Instagram account that is not linked to a Page, and one-click cross-posting, are outside this app.
 - A Page can be turned off from Connections. Turning it off keeps its posts and settings and removes it from the menu until it is turned on again.
 - Publishing to LinkedIn, X, and Threads. A YouTube channel whose handle matches a Page's Instagram username shares that Page's Analytics and Planning screens. Refresh loads subscribers, lifetime views, the video count, pictures, and up to six recent videos. When the saved login includes YouTube Analytics, it also loads views for the last 30 days, average watch time, watch time, shares, and subscribers gained. It does not invent saves or a skip rate. A checked video is uploaded when its time arrives. The current login has to be connected again and allowed to upload before the first video can go out. Threads is a chip on those screens and says it is not connected. TikTok stays out. LinkedIn and X stay on Connections.
-- No local password. Anything that can open `https://localhost:8000` on this machine can use the app.
+- No local password by default. When `SOCREEL_AUTH` is on, a verified email/password session is required; otherwise anything that can open `https://localhost:8000` on this machine can use the app.
 - No separate comment inbox, no ads manager, no competitor tracking, and no PDF report.
 - No flirty, romantic, or pet-name replies. The model is told not to flirt, and those lines are replaced before send.
 - Followers are not added to an allowlist. There is no per-comment approval queue.
@@ -40,13 +40,18 @@ These are boundaries of the current product:
 | Process | One Python 3 process. Standard library only. |
 | Bind | `0.0.0.0:8000` with TLS. The browser opens `https://localhost:8000`. |
 | Certificate | `certs/cert.pem` and `certs/key.pem`. Missing files stop startup. |
-| Database | `data.sqlite`, WAL, busy timeout 5 seconds, file mode 600. |
-| Queue thread | Daemon thread `personal-poster-queue`. Each cycle publishes due posts, may renew each saved login, may refresh analytics, and may start replies. Then it waits 30 seconds, or wakes sooner after a queue or a retry. |
+| Database | Live: PostgreSQL 16 in `socreeel-postgres`, `127.0.0.1:5433`, database/role `socreeel`, compatibility schema, schema version 21, pg8000 pool of up to 5 connections. Rollback: `data.sqlite` with WAL and a 5-second busy timeout. `SOCREEL_DATABASE_URL` selects PostgreSQL; unset selects SQLite. Provider tokens are stored as `enc:v1:` Fernet ciphertext. |
+| Queue thread | Daemon thread `personal-poster-queue`. Each cycle publishes due posts, may renew each saved login, may refresh analytics, and may start replies. Then it waits 30 seconds, or wakes sooner after a queue or a retry. Rows left in `publishing` by a crash are put back to `queued` when the cycle starts. |
 | Prepare thread | Daemon thread `personal-poster-prepare`. One prepare at a time. |
 | Reply thread | Daemon thread `personal-poster-thanks`. One pass at a time. It does not block the queue. |
 | Model | Ollama `POST http://127.0.0.1:11434/api/chat`, model `gemma4:12b`, JSON format, thinking off, timeout 90 seconds. |
 | Media tools | `ffmpeg` and `ffprobe` on `PATH`. A missing ffmpeg is reported and does not crash the server. |
-| Service | User unit `personal-poster.service`. Restart on failure after 3 seconds. Working directory is the app folder. The unit stops when the user session ends unless linger is enabled. |
+| Service | User unit `personal-poster.service`. Restart on failure after 3 seconds. Working directory is the app folder. `MemoryMax=2G`, `TasksMax=512`, a `SIGTERM` stop, and `TimeoutStopSec=120` let an upload finish. There is no watchdog. The unit stops when the user session ends unless linger is enabled. |
+| HTTP | HTTP/1.1 with a 120-second idle timeout. Static files support `HEAD`, `Last-Modified`, `ETag`, `If-None-Match` (304), and one `bytes=` range (206 or 416). Redirects and empty responses send `Content-Length: 0`. Media is served `private, max-age=31536000, immutable`. Thumbnails are `private, no-cache`. HTML and JSON are `no-store`. |
+| Backups | PostgreSQL: daily `pg_dump -Fc` at 04:30 IST, `pg_restore --list` check, 14 local dumps, 30 copies in pCloud, plus a verified restore drill. Media: weekly pCloud snapshot, two kept. SQLite fallback: daily online copy, `PRAGMA integrity_check`, seven daily plus four weekly files. |
+| Logs | `logs/poster.log`, rotated at 2 MB with three old files. |
+| Health | `/healthz` and `/health` return JSON and 503 when the database check fails or the newest backup/dump is older than 48 hours. The payload names `backup_kind` (`postgres` or `sqlite`). |
+| Catch-up | `POSTER_CATCH_UP_MINUTES` defaults to 0 (off). A positive value marks queued posts older than that window as failed after startup instead of publishing them in a burst. |
 
 Graph calls go to `https://graph.facebook.com/{META_GRAPH_VERSION}/`. Reel bytes go to `rupload.facebook.com` with an `Authorization: OAuth` header, an offset of 0, and the file size. Timeouts on those calls are 120 seconds. Errors stored on a post are scrubbed and cut to 500 characters. `access_token=` values and tokens that start with `EAA` are replaced with `[redacted]`.
 
@@ -70,6 +75,9 @@ Graph calls go to `https://graph.facebook.com/{META_GRAPH_VERSION}/`. Reel bytes
 | `X_CLIENT_ID` | No | X login. Missing keys name themselves instead of opening X |
 | `X_CLIENT_SECRET` | No | X code exchange and token renewal |
 | `X_REDIRECT_URI` | No | Overrides `https://localhost:8000/auth/x/callback` |
+| `POSTER_CATCH_UP_MINUTES` | No | Off by default (`0`). A positive number marks posts missed by more than that many minutes as failed after startup |
+| `SOCREEL_AUTH` | No | Off by default. `1`, `true`, `on`, or `yes` requires an email/password session on the app pages |
+| `SOCREEL_VERIFY_LINK` | No | When sign-in is on, the local install shows the verification link after registration. `0` hides it; no mailer is built in yet, so an external mailer or a test must deliver the token |
 
 The login asks for these scopes, in this order:
 
@@ -100,8 +108,6 @@ Planner settings live in the `app_state` table:
 | `music_mode` | `order`, `random`, or `match`. Missing means `order` |
 | `music_mix` | `1` mixes a song into each reel. Missing or `0` keeps the reel's own audio |
 | `caption_prompt` | Prompt for the kind of caption Prepare writes. Empty keeps "Write a short Instagram Reel." Up to 800 characters |
-| `voice_note` | Older caption voice. It is no longer edited. Until this Page saves or clears the caption prompt, it is still used as "Write in this voice" |
-| `voice_notice` | Older one-shot message. It is no longer shown |
 | `reply_tone` | Prompt for the tone of thank-you replies. Empty keeps the built-in casual tone |
 | `weekly_note` | Older short note. It is no longer shown or written |
 | `weekly_note_on` | IST date that note was last written |
@@ -112,7 +118,7 @@ Planner settings live in the `app_state` table:
 | `comment_likes` | `1` likes comments, `0` does not |
 | `comment_like_notice` | Last like-pass message |
 | `comment_scan` | Cursor for the older-post reply and like scan |
-| `token_checked_on:<group>` | IST date of that Facebook login's last renewal attempt. The group is the Facebook user id, or `original` for rows saved before an id existed |
+| `token_checked_on:<group>` | Older IST date of that Facebook login's last renewal attempt. Kept for upgrade only; `next_refresh_at` on the connection now decides. The group is the Facebook user id, or `original` for rows saved before an id existed |
 | `token_notice:<group>` | Last renewal failure for that Facebook login |
 
 The planner keys and `comment_scan` are stored per Page. The first saved Page also keeps the original unscoped keys, so an older database still applies to that Page. A later Page does not read those unscoped keys. Renewal is stored once per Facebook login, not per Page. `account_id` is the Page currently open. `legacy_account` records the first saved Page and is written once.
@@ -126,11 +132,26 @@ Unknown paths return 404. Successful HTML is `no-store`.
 | Path | Page |
 | --- | --- |
 | `/` | Analytics, or a link to Connections when no Page is turned on. `?network=` is `all`, `instagram`, `facebook`, `youtube`, or `threads`. A missing value is All. |
-| `/compose` | Create post. `?id=` edits a draft or a queued post. `?day=YYYY-MM-DD` prefills that day at the first slot, or 18:00. `?slot=next` prefills the next open slot. `?media=` reuses a saved file. |
+| `/compose` | Create post. Selected destinations can have independent caption, hook, media, and public-image URL variants. `?id=` edits a draft or a queued post. `?day=YYYY-MM-DD` prefills that day at the first slot, or 18:00. `?slot=next` prefills the next open slot. `?media=` reuses a saved file. |
 | `/schedule` | Planning. `?post=` opens a post. `?select=all` checks every draft. `?view=month` shows four weeks. `?network=` uses the same five values as Analytics. After Browse, `?use=reel` or `?use=music` with `?path=` fills that box and does not save it. |
-| `/connections` | A grid of Facebook, Instagram, YouTube, LinkedIn, and X. Saved accounts are chips with On, Off, and Open. |
-| `/media/{name}` | A stored upload. The name must be 16 hex characters, a dot, and an extension. |
+| `/queue` | Publishing queue: per-destination status, attempts, next retry, remote id, container id, error, latest attempt phase, Retry, Cancel, and per-network Cancel. `?status=` is `active`, `all`, `queued`, `retrying`, `publishing`, `failed`, `published`, or `cancelled`. |
+| `/studio` | Reel Studio hub: smart times, footage, drafts, media, clips, subtitles, ideas, export, and a link to Planning for prepare and caption prompt. |
+| `/library` | Workspace media library. `?q=` searches names/tags; `?kind=image|video|all`. |
+| `/connections` | A grid of Facebook, Instagram, YouTube, LinkedIn, and X. Saved accounts are chips with On, Off, and Use; the open one is marked In use. |
+| `/login` | Sign-in form. `?next=` returns to a local path after sign-in. Public when sign-in is on. |
+| `/register` | Account form with email, password, and confirmation. Public when sign-in is on. |
+| `/verify` | Consumes the one-use email verification token. Public when sign-in is on. |
+| `/reset` | Password reset request form. Public when sign-in is on. |
+| `/reset/confirm` | New-password form for a one-use reset token. Public when sign-in is on. |
+| `/settings/account` | Account profile, email/password changes, session list, sign-out-other-sessions, and deletion request. Requires a session. |
+| `/settings/workspace` | Workspace name, logo URL, timezone, language, and preferences JSON. Owner/admin. |
+| `/approvals` | Draft approval queue. Submit from Create post; owners and admins approve, reject, or request changes. |
+| `/settings/activity` | Workspace audit trail. `?q=` searches action/target/detail/actor; `?action=` filters one action. IP shown to owners/admins only. |
+| `/settings/members` | Members, roles, add/remove, workspace switch, and workspace creation. Owner/admin. |
+| `/settings/workspaces` | Workspaces the signed-in user belongs to, switching, and creation. Any member. |
+| `/media/{name}` | A stored upload. The name must be 16 hex characters, a dot, and an extension. Public so Instagram can fetch a photo. |
 | `/thumbs/{name}` | A cached picture. The name must be 20 hex characters and end in `.jpg`, `.png`, or `.webp`. |
+| `/healthz`, `/health` | JSON health check: queue counts, database integrity, backup age, media/thumbnail sizes, and free disk. Returns 503 when unhealthy. |
 | `/auth/meta/start` | Starts Facebook Login. |
 | `/auth/meta/callback` | Finishes Facebook Login. |
 | `/auth/youtube/start` | Starts the YouTube login, or names the missing Google keys. |
@@ -144,13 +165,28 @@ Unknown paths return 404. Successful HTML is `no-store`.
 
 | Path | Action |
 | --- | --- |
+| `/login` | Verifies the password and creates a rotated session. Public when sign-in is on. |
+| `/register` | Creates an unverified account and one verification token. Public when sign-in is on. |
+| `/reset` | Creates one reset token when the email has an account. The response is the same for an unknown email. Public when sign-in is on. |
+| `/reset/confirm` | Consumes a reset token, changes the password, and revokes every session. Public when sign-in is on. |
+| `/settings/account/password` | Changes the password after the current password and revokes every session. |
+| `/settings/account/email` | Changes the email, clears verification, creates a verification token, and revokes every session. |
+| `/settings/account/sessions` | Revokes every session except the current one. |
+| `/settings/account/delete` | Records a deletion request, an account event, and revokes every session. |
+| `/settings/workspace` | Updates the workspace settings. Owner/admin. |
+| `/settings/members/add` | Adds an existing account to the workspace by email. Owner/admin. |
+| `/settings/members/role` | Changes a member role with owner/admin limits. |
+| `/settings/members/remove` | Removes a member and revokes that workspace’s sessions. |
+| `/settings/workspaces` | Creates a workspace and makes the signed-in user its owner. |
+| `/settings/workspaces/switch` | Switches the session to another workspace the user belongs to. |
+| `/logout` | Revokes the current session and clears the cookie. Requires a session. |
 | `/auth/meta/choose` | Saves the ticked Pages after a multi-Page login, then opens Connections. |
 | `/auth/youtube/choose` | Saves the ticked YouTube channels, then opens Connections. |
 | `/connections` | Turns one saved Page on or off. Posts and the login stay. |
 | `/account` | Opens the Page chosen in the menu. |
 
-The account menu is a POST form. It lists each turned-on Page as the Page name and `@instagram` username. Choosing a Page submits that form and opens it. The menu has no Open button. The select uses an `onchange` attribute, not a script tag. Connections keeps its own Open button. When two Facebook logins are in the menu, the person's name is added at the end. Create post and Planning send the browser to `/schedule` for the newly opened Page. Connections sends it to `/connections`. Every other page sends it to `/`. The choice is the `account_id` setting and survives a refresh. If that Page is turned off or missing, the first turned-on Page is used. With one Page the menu is still shown. The menu is filled on a real request. Rendering a page by itself does not open the database. YouTube, LinkedIn, and X are not rows in that menu. `?network=` on Analytics and Planning filters the open Page. It does not change which Page is open.
-| `/compose` | Saves a draft or queues a post. |
+The account menu is a POST form. It lists each turned-on Page as the Page name and `@instagram` username. Choosing a Page submits that form and opens it. The menu has no Use button. The select uses an `onchange` attribute, not a script tag. Connections keeps its own Use control. When two Facebook logins are in the menu, the person's name is added at the end. Create post and Planning send the browser to `/schedule` for the newly opened Page. Connections sends it to `/connections`. Every other page sends it to `/`. The choice is the `account_id` setting and survives a refresh. If that Page is turned off or missing, the first turned-on Page is used. With one Page the menu is still shown. The menu is filled on a real request. Rendering a page by itself does not open the database. YouTube, LinkedIn, and X are not rows in that menu. `?network=` on Analytics and Planning filters the open Page. It does not change which Page is open.
+| `/compose` | Saves a draft or queues a post, including per-destination variants. |
 | `/posts/action` | `cancel`, `retry`, or `duplicate`. |
 | `/analytics/refresh` | Pulls analytics, then redirects home. |
 | `/analytics/thanks` | Saves the reply switch. |
@@ -160,6 +196,13 @@ The account menu is a POST form. It lists each turned-on Page as the Page name a
 | `/planner/browse` | Opens the computer's folder window for the reel folder or the music folder. A choice redirects back with the path filled in and does not save it. Cancel leaves the box as it was. |
 | `/compose/browse` | Opens the computer's file window for a photo or video. A choice returns to Create post with that file selected. |
 | `/hashtags` | Saves or deletes a hashtag set. |
+| `/library/upload` | Uploads one or more validated images/videos; skips duplicates in the workspace. |
+| `/library/tag` | Saves tags for a workspace file. |
+| `/library/delete` | Deletes an unused workspace file. |
+
+### Sign-in
+
+Sign-in is off unless `SOCREEL_AUTH` is on. With it on, `/login`, `/register`, `/verify`, `/healthz`, `/fonts/`, `/media/`, and `/thumbs/` stay public; every other page and every other state-changing POST needs a verified user session. A POST whose `Origin` or `Referer` names another site is refused. The session cookie is `HttpOnly`, `Secure`, `SameSite=Lax`, and lasts 14 days. Sign-in rotates the session and revokes the old one. Sign out revokes the current session. Registration is open; a duplicate email is refused. Passwords need at least 10 characters and are stored as salted scrypt hashes. A verification token is one-use and expires after 24 hours. A reset token is one-use, expires after one hour, and revokes every session when used. Account settings can change the password or email, list sessions, revoke other sessions, and record a deletion request; a password or email change revokes every session. Responses carry `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive Permissions Policy, HSTS, and a CSP. Browser uploads must match a JPEG, PNG, WebP, MP4, MOV, or M4V signature, not only the extension. Sensitive actions write `audit_log`. Workspaces have owner, admin, editor, analyst, and viewer roles. Editors and above can change content; analysts and viewers are read-only; only owners/admins manage members and workspace settings; only an owner can make another owner or change an owner. Pages, posts, deliveries, media, analytics, hashtag sets, comments, account events, and pending logins carry a workspace id. A request only sees its session workspace. Removing a member deletes their membership and revokes that workspace’s sessions. The local install shows the verification or reset link once unless `SOCREEL_VERIFY_LINK=0`; a deployment with a real mailer should set that to `0`. Login attempts are limited per IP and per email in memory; the counter resets when the process restarts.
 
 Request bodies larger than 100 MB plus 2 MB are rejected. Uploaded files themselves are capped at 100 MB.
 
@@ -178,9 +221,9 @@ Saving writes one `connection` row per ticked Page. The id follows the Page, so 
 
 Add a Facebook login on Connections opens `/auth/meta/start`. The person logged into Facebook in the browser is the person who gets connected. The same person refreshes that person's token and Pages only. A different person is added beside the first, and that token is not copied onto the first person's Pages. The menu label is the Page name and the Instagram username. When two Facebook logins have a Page in the menu, the person's name is added at the end.
 
-Connections is a grid of five cards: Facebook, Instagram, YouTube, LinkedIn, and X. Facebook lists every saved Page under the person's name. A login saved before a name existed is headed "Facebook login". Each Page is a chip with the Page name and `Instagram @username`, or "No linked Instagram". On puts that Page in the menu. Off takes it out and leaves its posts and login on this computer. Open makes it the Page on screen and stays on Connections. The open Page is marked Open. Add a Facebook login is the blue button on that card. Instagram lists the professional account linked to each Page and says it comes with the Facebook Page. It has no login of its own. The Facebook id is stored and is not shown. YouTube, LinkedIn, and X are colored buttons that start that network's login. With no saved account, the card says "Not connected yet." A saved YouTube channel, LinkedIn account, or X account is a chip with On, Off, and Open. The top menu lists Facebook Pages only. A YouTube channel is not a menu row. The numeric id is stored and is not shown. One channel, or channels this Google login already saved, is saved immediately and a hidden channel stays hidden. Several channels, when one is new, open a chip list that posts `channel_id`. On keeps the channel available. Off hides it and leaves its posts on this computer. LinkedIn saves the person. X saves the account. A second login is added beside the first. Its token is not copied onto a Facebook Page. Opening LinkedIn, X, or a YouTube channel whose handle does not match a Page's Instagram username shows that analytics, planning, and publishing for it are not built yet. Opening a channel whose handle matches that username, ignoring case and a leading `@`, switches the open account to that Page and opens Analytics or Planning on YouTube. Connections does not switch away from the channel. While that channel is still the open row, the menu highlights the matching Page. Refresh, Prepare, Queue, replies, likes, and the publisher do not send that token to Meta. The clock still publishes Facebook and Instagram for Pages that are on. When the access token is inside 10 minutes of expiry, the background cycle renews that login from its refresh token, at most once an hour. A name-lookup failure, a timeout, or a dropped connection is tried again on the next pass instead of waiting for the hour. The notice puts a period after the error, then says when the saved login expires. A refusal from the login service still waits until the next hour. A failure is stored on that login and does not take a Facebook Page offline. Without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, or the LinkedIn or X pair, the button opens a page that names the missing key and the redirect to register. It does not redirect and it does not show a secret. The default redirects are `https://localhost:8000/auth/youtube/callback`, `https://localhost:8000/auth/linkedin/callback`, and `https://localhost:8000/auth/x/callback`. YouTube asks for the Google profile, `youtube.readonly`, `youtube.upload`, and `yt-analytics.readonly`. It does not ask for the full YouTube manage scope. A login saved before upload and watch time were requested has to be connected again before those work. LinkedIn asks for `openid profile email`. X asks for `tweet.read users.read offline.access`. LinkedIn and X are not published from here. Analytics keeps Refresh on a Facebook Page. With no Page turned on, Analytics and Create post link to Connections. A Page with no linked Instagram still appears. Instagram controls stay empty and disabled.
+Connections is a grid of five cards: Facebook, Instagram, YouTube, LinkedIn, and X. Facebook lists every saved Page under the person's name. A login saved before a name existed is headed "Facebook login". Each Page is a chip with the Page name and `Instagram @username`, or "No linked Instagram". On puts that Page in the menu. Off takes it out and leaves its posts and login on this computer. Use makes it the Page on screen and stays on Connections. The open Page is marked In use. Add a Facebook login is the blue button on that card. Instagram lists the professional account linked to each Page and says it comes with the Facebook Page. It has no login of its own. The Facebook id is stored and is not shown. YouTube, LinkedIn, and X are colored buttons that start that network's login. With no saved account, the card says "Not connected yet." A saved YouTube channel, LinkedIn account, or X account is a chip with On, Off, and Open. The top menu lists Facebook Pages only. A YouTube channel is not a menu row. The numeric id is stored and is not shown. One channel, or channels this Google login already saved, is saved immediately and a hidden channel stays hidden. Several channels, when one is new, open a chip list that posts `channel_id`. On keeps the channel available. Off hides it and leaves its posts on this computer. LinkedIn saves the person. X saves the account. A second login is added beside the first. Its token is not copied onto a Facebook Page. Opening LinkedIn, X, or a YouTube channel whose handle does not match a Page's Instagram username shows that analytics, planning, and publishing for it are not built yet. Opening a channel whose handle matches that username, ignoring case and a leading `@`, switches the open account to that Page and opens Analytics or Planning on YouTube. Connections does not switch away from the channel. While that channel is still the open row, the menu highlights the matching Page. Refresh, Prepare, Queue, replies, likes, and the publisher do not send that token to Meta. The clock still publishes Facebook and Instagram for Pages that are on. When the access token is inside 10 minutes of expiry, the background cycle renews that login from its refresh token on the login's own `next_refresh_at` schedule. A name-lookup failure, a timeout, or a dropped connection is retried after 1, 5, then 15 minutes and does not wait for the next day. The notice puts a period after the error, then says when the saved login expires. A refusal from the login service waits a day before the next try. A failure is stored on that login and does not take a Facebook Page offline. Without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, or the LinkedIn or X pair, the button opens a page that names the missing key and the redirect to register. It does not redirect and it does not show a secret. The default redirects are `https://localhost:8000/auth/youtube/callback`, `https://localhost:8000/auth/linkedin/callback`, and `https://localhost:8000/auth/x/callback`. YouTube asks for the Google profile, `youtube.readonly`, `youtube.upload`, and `yt-analytics.readonly`. It does not ask for the full YouTube manage scope. A login saved before upload and watch time were requested has to be connected again before those work. LinkedIn asks for `openid profile email`. X asks for `tweet.read users.read offline.access`. LinkedIn and X are not published from here. Analytics keeps Refresh on a Facebook Page. With no Page turned on, Analytics and Create post link to Connections. A Page with no linked Instagram still appears. Instagram controls stay empty and disabled.
 
-When a login's user token expires inside 10 days, opening the app or the background cycle tries to renew that login once per IST day. Rows saved before a Facebook id existed are one original group. Each group uses its own token. Renewal updates only Pages in that group that the renewed login still returns. A missing Page keeps its token. A hidden Page stays hidden. If the Page that started the check is missing, the notice is "Could not renew the Meta login: The saved Page was not in the renewed login." The stored notice also names the expiry in India time. It is shown on that login's Pages only. If the older `token_checked_on` value is already today, that date is copied onto the original group so the upgrade does not renew twice that day.
+When a login's user token expires inside 10 days, opening the app or the background cycle tries to renew that login when its `next_refresh_at` time arrives. Rows saved before a Facebook id existed are one original group. Each group uses its own token. Renewal updates only Pages in that group that the renewed login still returns. A missing Page keeps its token. A hidden Page stays hidden. A transient failure is scheduled after 1, 5, then 15 minutes and records an attempt count. A permanent refusal is scheduled a day later. If the Page that started the check is missing, the notice is "Could not renew the Meta login: The saved Page was not in the renewed login." The stored notice also names the expiry in India time. It is shown on that login's Pages only. If the older `token_checked_on` value is already today, it is no longer used as a gate; the per-login schedule decides. A Facebook token that Meta reports as never expiring is stored with its data-access deadline instead, so the usual renewal still happens before access ends. A login with no known expiry shows a warning on Connections and is checked through `debug_token` at most once every 12 hours.
 
 ## 7. Create post
 
@@ -224,24 +267,32 @@ Editing is limited to rows whose status is `draft` or `queued`. Saving a non-dra
 
 ## 8. Post lifecycle
 
-Statuses are `draft`, `queued`, `publishing`, `published`, `failed`, and `cancelled`.
+Statuses are `draft`, `queued`, `retrying`, `publishing`, `published`, `failed`, and `cancelled`.
 
 Each chosen network has one `delivery` row, unique per post and network. The post status is derived from its deliveries:
 
 | Delivery state | Post status |
 | --- | --- |
 | Every delivery published | `published` |
-| Any delivery failed | `failed` |
 | Every delivery cancelled | `cancelled` |
 | Any delivery still publishing | `publishing` |
+| Any delivery waiting for an automatic retry | `retrying` |
+| Any delivery still queued | `queued` |
+| Any delivery failed, with no delivery still publishing, retrying, or queued | `failed` |
 | Anything else | `queued` |
 
-The post error is the joined delivery errors, cut to 500 characters.
+A failed network does not hide work that is still pending on another network. A post with one permanently failed delivery and one delivery still publishing, retrying, or queued keeps the work status until that delivery finishes. If the retry later succeeds, the post becomes `failed` again because the other delivery is still failed; the published delivery is never repeated.
+
+A retrying post schedules its `publish_at` at the earliest delivery `next_attempt_at`, so the schedule shows when it will try again. The post error is the joined delivery errors, cut to 500 characters.
+
+A transient failure is retried after 1, 5, 15, 60, and 60 minutes when the request clearly did not reach the platform: a refused connection, a name lookup failure, or a rate limit. After the fifth attempt the delivery becomes `failed` with `error_kind=transient`. A timeout, connection reset, 5xx response, or still-processing answer may have reached the platform; the delivery becomes `failed` with `error_kind=uncertain` and is not retried automatically. Any other failure is `failed` at once with `error_kind=permanent` and is not retried automatically.
+
+Every attempt is recorded in `delivery_attempt`: `started`, `remote_started`, `published`, `retrying`, `failed`, `uncertain`, or `superseded`. A `published` attempt is used to recover a delivery whose row write was lost. A `remote_started` or `uncertain` attempt blocks an automatic republish; Manual Retry marks it `superseded` and starts a new attempt.
 
 | Action | Rule |
 | --- | --- |
 | Discard | Cancels a `queued` or `draft` post. Only deliveries that are still `queued` become `cancelled`. A published post cannot be discarded. |
-| Retry | Only a `failed` post. Failed deliveries return to `queued`, the time becomes now, and the queue wakes. |
+| Retry | A `failed` or `retrying` post. Failed and retrying deliveries return to `queued` with their attempt count cleared, the time becomes now, and the queue wakes. A named network (`delivery_network`) retries only that delivery, so another network that already published stays published. |
 | Duplicate | Copies caption, hook, tags, media, cover, frames, and audio label into a new draft on the same Page. The copy has no deliveries. Frame and cover thumbs are copied. |
 | Delete | Hard-deletes `draft` rows only, plus their deliveries. Unused media and thumbs are removed. Media still used by another post is kept. |
 | Edit | Draft or queued only. |
@@ -250,9 +301,9 @@ Published deliveries are left alone on a later retry. A delivery that is already
 
 ## 9. Queue and publish
 
-The worker claims due rows with `status = queued` and `publish_at` at or before the current UTC minute, oldest first. The claim is not limited to the Page on screen. The claim sets the post to `publishing` only if it is still `queued`. Publish then loads that post's Page. If the Page is missing or hidden, the post goes back to `queued` and is not marked failed. The clock does not follow the menu.
+The worker claims due rows with `status` in `queued` or `retrying` and `publish_at` at or before the current UTC minute, oldest first. A row whose Page is turned off is left in the queue; a row whose Page no longer exists is still claimed. The claim is not limited to the Page on screen. The claim sets the post to `publishing` and records a lease (`lease_owner`, `lease_until`) only if its status still matches. Publish then loads that post's Page. If the Page is missing or turned off, the post goes back to `queued` and is not marked failed. The clock does not follow the menu.
 
-A row left in `publishing` by a crash is put back to `queued` at the start of the next cycle, then claimed again. Instagram keeps a saved container id. Retry publishes that container when it is finished or still processing, including a trial or a comment prompt. A real rejection or an expired container is uploaded again. A Story uses its own container, and that id is not stored on the Reel.
+A row left in `publishing` by a crash is put back to `queued` at the start of the next cycle, then claimed again. Instagram keeps a saved container id. Retry publishes that container when it is finished or still processing, including a trial or a comment prompt. A real rejection or an expired container is uploaded again. Facebook keeps a started Reel's `video_id` in `container_id` and resumes it without starting a second Reel. A Story uses its own container, and that id is not stored on the Reel.
 
 ### Facebook
 
@@ -426,7 +477,7 @@ Text the user has already typed is kept. A hook, caption, tag list, cover, or co
 
 A failure to grab frames, choose a cover, or write a caption stores a short note and leaves the draft. Instagram publish sends `thumb_offset` only when a cover offset is stored.
 
-The caption prompt is saved on Planning for the open Page. The card is Caption prompt. The box is labeled Prompt, holds 800 characters, and shows an example of a short caption instruction. Save prompt stores it. Clear prompt stores an empty prompt. It is not posted by itself. An empty prompt, including one saved as blank, uses "Write a short Instagram Reel." A voice note saved before this card is shown in the box as "Write a short Instagram Reel. Write in this voice: …" and Planning says it is the old voice note. That text is still sent until this Page saves or clears the caption prompt. Saving or clearing removes the voice note. The prompt saved while a prepare is running is used for drafts that do not yet have a caption.
+The caption prompt is saved on Planning for the open Page. The card is Caption prompt. The box is labeled Prompt, holds 800 characters, and shows an example of a short caption instruction. Save prompt stores it. Clear prompt stores an empty prompt. It is not posted by itself. An empty prompt, including one saved as blank, uses "Write a short Instagram Reel." The prompt saved while a prepare is running is used for drafts that do not yet have a caption.
 
 Duplicate reel runs before the media copy is made, when this Page's Duplicate reel box is checked. An unchecked box still stores the picture hash and does not skip the file. One frame near the middle is hashed. A reel whose hash is within 8 bits of a non-cancelled post on the same Page is skipped with "Duplicate reel." A hash that cannot be computed does not skip the reel. The cover chosen later replaces that hash while the row is still a draft.
 
@@ -436,7 +487,7 @@ After the reel check, and when this Page's Quiet edges box is checked, quiet at 
 
 Analytics is the home page for the open Page. With no Page turned on it links to Connections. A Page with no linked Instagram still shows its Facebook panel, and the Instagram panel says it is not connected.
 
-Under the title, the strip offers All, Instagram, Facebook, YouTube, and Threads. All is the default. All keeps the Instagram tiles, then the Facebook tiles, and adds a YouTube subscribers tile when a turned-on channel's handle matches this Page's Instagram username. Before a Refresh has stored YouTube numbers, that tile names the channel and says YouTube numbers are not loaded yet. After a Refresh, it shows the stored subscriber count. It does not invent a count, it does not add the other networks together, and it does not put the channel's lifetime views on that strip. Threads is not a tile. The week lines stay on All. When only one of Instagram or Facebook has a stored history, the chart stays followers and views for that network. When both have a history, the chart is one followers line each: Instagram `#6228d7` and Facebook `#1877f2`. YouTube is not a line on that chart. The YouTube chip shows a subscriber line after two saves and does not plot lifetime views as a 30-day series. Instagram or Facebook shows only that network's tiles, trend, and posts. Better hours stay on All and Instagram. Reply tone, thank-you replies, comment likes, and waiting questions stay on All, Instagram, and Facebook. Threads hides Refresh, those switches, and the waiting list. YouTube hides those switches and the waiting list, and it shows Refresh when a matching channel is connected. Before numbers are stored, YouTube names the matching channel and says numbers are not loaded yet, with empty Subscribers and Views. After Refresh it shows subscribers, the lifetime channel view total, the video count, and up to six recent videos. Each video uses the picture YouTube returned, saved on this computer. The strongest of those videos is Best recent when it has likes, comments, or shares. The others stay under Recent videos. A video can show views, likes, comments, average watch time, watch time, shares, and subscribers gained as Follows. Saves and skip rate are not shown. When the 30-day report is present, a Views, 30 days tile sits beside the lifetime total and does not replace it. That tile is not added to the All strip. If the login cannot read YouTube Analytics, the numbers and pictures stay and the panel says "Reconnect YouTube to load watch time." If Google says the YouTube Analytics API is not turned on, the panel says "Turn on the YouTube Analytics API, then refresh." and does not show the project number. A missing count stays a dash. With no matching channel it says YouTube is not connected yet. Threads says Threads is not connected yet. Refresh updates this Page, its Instagram, and the matching YouTube channel. A YouTube failure stays on the YouTube block and does not discard the Facebook and Instagram numbers.
+Under the title, the strip offers All, Instagram, Facebook, YouTube, and Threads. All is the default. All keeps the Instagram tiles, then the Facebook tiles, and adds a YouTube subscribers tile when a turned-on channel's handle matches this Page's Instagram username. Before a Refresh has stored YouTube numbers, that tile names the channel and says YouTube numbers are not loaded yet. After a Refresh, it shows the stored subscriber count. It does not invent a count, it does not add the other networks together, and it does not put the channel's lifetime views on that strip. Threads is not a tile. The week lines stay on All. When only one of Instagram or Facebook has a stored history, the chart stays followers and views for that network. When both have a history, the chart is one followers line each: Instagram `#6228d7` and Facebook `#1877f2`. YouTube is not a line on that chart. The YouTube chip shows a subscriber line after two saves and does not plot lifetime views as a 30-day series. Instagram or Facebook shows only that network's tiles, trend, and posts. Smart times in Reel Studio are the scheduling recommendation surface. Reply tone, thank-you replies, comment likes, and waiting questions stay on All, Instagram, and Facebook. Threads hides Refresh, those switches, and the waiting list. YouTube hides those switches and the waiting list, and it shows Refresh when a matching channel is connected. Before numbers are stored, YouTube names the matching channel and says numbers are not loaded yet, with empty Subscribers and Views. After Refresh it shows subscribers, the lifetime channel view total, the video count, and up to six recent videos. Each video uses the picture YouTube returned, saved on this computer. The strongest of those videos is Best recent when it has likes, comments, or shares. The others stay under Recent videos. A video can show views, likes, comments, average watch time, watch time, shares, and subscribers gained as Follows. Saves and skip rate are not shown. When the 30-day report is present, a Views, 30 days tile sits beside the lifetime total and does not replace it. That tile is not added to the All strip. If the login cannot read YouTube Analytics, the numbers and pictures stay and the panel says "Reconnect YouTube to load watch time." If Google says the YouTube Analytics API is not turned on, the panel says "Turn on the YouTube Analytics API, then refresh." and does not show the project number. A missing count stays a dash. With no matching channel it says YouTube is not connected yet. Threads says Threads is not connected yet. Refresh updates this Page, its Instagram, and the matching YouTube channel. A YouTube failure stays on the YouTube block and does not discard the Facebook and Instagram numbers.
 
 The background cycle refreshes each turned-on Page whose snapshot is missing, older than 12 hours, or unreadable. History is stored per Page. The snapshot id is that Page's connection id. A snapshot whose every error is a transient network failure is retried after 2 minutes. Those markers are name resolution, temporary failure, timed out, network unreachable, connection refused, and connection reset. Any other error is kept until the 12-hour age or a manual Refresh.
 
@@ -600,33 +651,105 @@ That failure notice does not ask the user to reconnect. A post Meta can no longe
 
 | Table | Contents |
 | --- | --- |
-| `connection` | One row per Facebook Page. The id stays with that Page. `active` is 1 while the Page is in the menu. Page id is unique. Page name, Page token, Instagram id and username, that Page's user token and expiry, the Facebook person's id and name, and updated time. The id is not shown. |
+| `connection` | One row per Facebook Page. The id stays with that Page. `active` is 1 while the Page is in the menu. Page id is unique. Page name, Page token, Instagram id and username, that Page's user token, expiry, and refresh token, the next renewal time and attempt count, the Facebook person's id and name, and updated time. The id is not shown. |
 | `pending_login` | One row, id 1, while the user is choosing Pages. It also holds that Facebook person's id and name. |
-| `post` | Caption, hook, tags, media path and kind, public image URL, networks, publish time, status, error, audio label, source file name, prepare note, frame times, cover offset, frame hash, trial (`manual`, `performance`, or blank), the comment question, the ask-for-a-comment flag, the Page id, created and updated times. |
-| `delivery` | Network, status, remote id, Instagram container id, error, likes, comments, views, updated time. Unique per post and network. An Instagram Story is a separate `instagram_story` row. That row does not change the post status, and its error is not copied onto the post. |
-| `media_file` | Stored file name and the Page that first saved it. |
+| `post` | Caption, hook, tags, media path and kind, public image URL, networks, publish time, status, error, audio label, source file name, prepare note, frame times, cover offset, frame hash, trial (`manual`, `performance`, or blank), the comment question, the ask-for-a-comment flag, the Page id, worker lease owner and expiry, created and updated times. |
+| `delivery` | Network, status, remote id, Instagram container id or Facebook Reel id, error, attempt count, next automatic attempt time, error kind (`transient` or `permanent`), likes, comments, views, updated time. Unique per post and network. An Instagram Story is a separate `instagram_story` row. That row does not change the post status, and its error is not copied onto the post. |
+| `media_file` | Stored file name, Page, workspace, kind, size, SHA-256, tags, created time. |
+| `post_variant` | Per-post, per-network caption, hook, media, public URL, settings, and timestamps. |
+| `post_approval` | Append-only draft approval events: version, status, comment, content fingerprint, actor, and time. |
+| `campaign` | Workspace campaign name, colour, date range, and timestamps. |
 | `metric_snapshot` | One row per Page. The id is the connection id. Analytics JSON and the fetch time. |
 | `metric_point` | Follower, view, interaction, and reach samples for a Page, pruned after 90 days. |
 | `post_stat` | One row per Page, network, and remote post. Posted time, a short caption, link, tile numbers, watch time, skip rate, follows, media kind, and fetch time. A later save keeps a number the new fetch missed. Posted times older than 90 days are pruned. |
+| `brand_source` | Per-Page approved knowledge source: title, kind, optional file name, plain text, character count, and timestamps. Listing, retrieval, and deletion are scoped to one workspace and Page. |
 | `app_state` | The settings in section 4, including the per-Page copies. |
 | `hashtag_set` | Name, body, the Page id, created time. |
 | `comment_reply` | Comment id (unique), network, remote post id, message, created time. |
 | `comment_like` | Comment id (unique), network, remote post id, created time. |
 | `comment_hold` | Comment id (unique), the Page id, network, remote post id, kind (`question`, `complaint`, or `skip`), body, author, created time. |
+| `comment_suggestion` | Human-reviewed AI reply for a waiting comment: body, sentiment, sensitive flag, reason, and timestamps. Unique per workspace, Page, and comment. |
+| `schema_migrations` | Applied schema version and time. Version 1 is the original baseline, version 2 adds the auth tables, version 3 adds password reset tokens, version 4 adds account events and the deletion marker, version 5 adds workspaces and workspace ids, version 6 adds the audit log, version 7 adds durable jobs, version 8 adds publishing attempts, version 9 adds media metadata, version 10 adds media dimensions and duration, and version 11 adds per-destination variants, and version 12 adds draft approvals, and version 13 adds campaigns, and version 14 adds account scope to campaigns and approvals, and version 15 adds clip segments, and version 16 adds subtitles, and version 17 adds brand profiles, and version 18 adds brand knowledge sources, and version 19 adds repurpose source links, and version 20 adds workspace plans, and version 21 adds reviewed comment suggestions; `PRAGMA user_version` mirrors the highest applied version. |
+| `user` | Email (unique), salted scrypt password hash, email verification time, deletion request time, disabled time, created and updated times. |
+| `email_verification` | User id, hashed one-use token, expiry, used time, created time. |
+| `password_reset` | User id, hashed one-use reset token, expiry, used time, created time. |
+| `account_event` | Account event kind, user id, workspace id, detail, time, and IP. A deletion request is recorded here. |
+| `workspace` | Name, logo URL, timezone, language, preferences JSON, plan, creator, created and updated times. |
+| `workspace_member` | Workspace id, user id, role (`owner`, `admin`, `editor`, `analyst`, `viewer`), created and updated times. Unique per workspace and user. |
+| `audit_log` | Workspace id, user id, action, target, detail, IP, and time for sensitive account, workspace, member, connection, post, and publish actions. |
+| `job` | Durable background job kind, workspace, dedupe key, payload, status, run time, attempts, lease owner/expiry, last error, and timestamps. |
+| `delivery_attempt` | One row per publishing attempt: workspace, post, network, phase, remote id, container id, error, error kind, and timestamps. |
+
+Every Page, post, delivery, media, analytics, hashtag, comment, account event, pending login, and session row carries a `workspace_id`. The request scope selects one workspace. `app_state`, `schema_migrations`, `workspace`, and `workspace_member` are the only global/auth tables.
+| `session` | User id, hashed session token, CSRF value, created/expires/last-seen times, revoked time, IP, user agent. |
 
 ## 14. Files on disk
 
 | Path | Kept in git | Contents |
 | --- | --- | --- |
 | `server.py` | Yes | The app |
+| `database.py` | Yes | Database layer: SQLite migrations, pg8000 adapter, PostgreSQL pool |
+| `auth.py` | Yes | Users, password hashes, email verification, and sessions |
+| `jobs.py` | Yes | Durable background job queue |
+| `attempts.py` | Yes | Publishing attempt/idempotency ledger |
+| `approvals.py` | Yes | Draft approval workflow |
+| `capabilities.py` | Yes | Platform capability registry |
+| `crypto.py` | Yes | Fernet token encryption and key handling |
+| `presets.py` | Yes | Versioned Reel export presets |
+| `object_store.py` | Yes | Content-addressed local/S3 object store |
+| `sync_media_objects.py` | Yes | Populate and verify media objects |
+| `key_backup.py` | Yes | Passphrase-encrypted key export/import |
+| `encrypt_tokens.py` | Yes | Encrypt existing tokens or check for plaintext |
+| `encrypt_sqlite_tokens.py` | Yes | Encrypt tokens in SQLite rollback files |
+| `backup_verify.py` | Yes | Standalone backup checker |
+| `postgres_schema.sql` | Yes | Typed target PostgreSQL schema (INF-001) |
+| `postgres_schema_compat.sql` | Yes | SQLite-compatible PostgreSQL staging schema |
+| `migrate_to_postgres.py` | Yes | SQLite export and PostgreSQL COPY/verify tooling |
+| `backup_postgres.py` | Yes | Daily pg_dump, verification, and pCloud copy |
+| `backup_media_offsite.py` | Yes | Weekly media copy to pCloud |
+| `postgres_readcheck.py` | Yes | Read-only live PostgreSQL page/count check |
+| `postgres_smoke.py` | Yes | Write-capable PostgreSQL smoke test (rehearsal only) |
+| `postgres_stage_server.py` | Yes | HTTP crawl against a rehearsal database |
+| `POSTGRES-CUTOVER.md` | Yes | Live PostgreSQL runbook, backup/restore, and rollback |
+| `INF-005-TOKEN-ENCRYPTION.md` | Yes | Token encryption, key custody, rotation, and recovery |
+| `INF-001-POSTGRES-MIGRATION.md` | Yes | PostgreSQL migration history and tooling |
+| `INF-002-DURABLE-JOBS.md` | Yes | Durable job queue runbook |
+| `PUB-002b-IDEMPOTENCY.md` | Yes | Publishing attempt/idempotency runbook |
+| `PUB-001-QUEUE-DASHBOARD.md` | Yes | Publishing queue dashboard notes |
+| `CMP-002-VARIANTS.md` | Yes | Per-destination variant notes |
+| `COL-001-APPROVALS.md` | Yes | Draft approval workflow notes |
+| `CMP-003-PREVIEWS.md` | Yes | Platform preview notes |
+| `CAL-001-CALENDAR-VIEWS.md` | Yes | Day and list calendar notes |
+| `CMP-001-PUBLISH-NOW.md` | Yes | Composer publish-mode notes |
+| `CAL-003-CAMPAIGNS.md` | Yes | Campaign organization notes |
+| `UI-002-NAVIGATION-SHELL.md` | Yes | Navigation shell notes |
+| `UI-001-DESIGN-SYSTEM.md` | Yes | Theme tokens, dark mode, and component classes |
+| `INF-003-OBJECT-STORAGE.md` | Yes | Content-addressed media store and S3 adapter |
+| `REEL-STUDIO-HUB.md` | Yes | Reel Studio workspace hub notes |
+| `WKS-003-ACCOUNT-SCOPE.md` | Yes | Page/account isolation inside a workspace |
+| `REEL-010-EXPORT-PRESETS.md` | Yes | Platform export preset notes |
+| `REEL-005-CLIP-EDITOR.md` | Yes | Clip trimming/ordering notes |
+| `REEL-006-SUBTITLES.md` | Yes | Transcription and subtitle notes |
+| `REEL-004-AI-IDEAS.md` | Yes | AI Reel ideas/storyboard notes |
+| `AI-001-002-BRAND.md` | Yes | Per-Page brand profile and voice |
+| `AI-003-BRAND-KNOWLEDGE.md` | Yes | Per-Page brand knowledge sources and retrieval |
+| `AI-005-CONTENT-REPURPOSING.md` | Yes | Source-linked platform variants from a draft, post, or brief |
+| `BILL-001-SUBSCRIPTION-PLANS.md` | Yes | Workspace plans, usage, and entitlement enforcement |
+| `ENG-003-AI-REPLY-SUGGESTIONS.md` | Yes | Reviewed reply suggestions for waiting comments |
+| `RPT-001-REPORT-BUILDER.md` | Yes | Analytics report builder notes |
+| `AI-004-CAPTION-GENERATOR.md` | Yes | Composer AI caption notes |
+| `AI-009-SMART-TIMES.md` | Yes | Smart scheduling recommendation notes |
+| `CMP-004-MEDIA-VALIDATION.md` | Yes | Media/platform validation notes |
 | `test_mvp.py` | Yes | Feature tests |
 | `README.md`, `SPEC.md` | Yes | This documentation |
 | `.gitignore` | Yes | Ignores secrets and generated files |
 | `.env` | No | Meta app settings |
 | `certs/` | No | TLS certificate and key |
-| `data.sqlite` and its WAL/SHM files | No | Login, posts, analytics |
+| `data.sqlite` and its WAL/SHM files | No | Frozen SQLite rollback copy |
 | `media/` | No | Uploads and mixed videos, directory mode 700 |
 | `thumbs/` | No | Frames and cached pictures, directory mode 700, files mode 600 |
+| `backups/` | No | PostgreSQL dumps in `backups/postgres/`, SQLite copies, and media snapshots; directory mode 700 |
+| `logs/` | No | `poster.log`, rotated at 2 MB, directory mode 700 |
 | `.vendor/` | No | OpenCV, NumPy, and the Whisper command |
 | `models/` | No | The YuNet face model and the Whisper small model |
 
@@ -634,14 +757,25 @@ Thumbnail bytes written by the app must be JPEG, between 32 bytes and 2 MB.
 
 ## 15. Tests
 
-`python3 test_mvp.py` from this folder runs the suite. It uses an in-memory database and fake HTTP handlers. Tokens in the tests are placeholders. The suite covers compose rules, OAuth state matching, publish branching, the queue and crash recovery, planner placement, music and reel path checks, prepare text retention, the reel check's cut rules, analytics math and tiles, comment threads, the casual reply rules including the replacement line and the permission notice, and separate Pages that do not share a screen, a folder, a queue, or a reply pass.
+`python3 test_mvp.py` from this folder runs the suite. It forces SQLite even when `.env` points at PostgreSQL, uses an in-memory database, and uses fake HTTP handlers. Tokens in the tests are placeholders. The suite covers compose rules, OAuth state matching, publish branching, the queue and crash recovery, planner placement, music and reel path checks, prepare text retention, the reel check's cut rules, analytics math and tiles, comment threads, the casual reply rules including the replacement line and the permission notice, and separate Pages that do not share a screen, a folder, a queue, or a reply pass.
 
-A passing run prints `OK`. The current file contains 190 test methods. The tests do not call the live Page, do not send a reply, do not open the folder window, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a duplicate reel, one face per reel, optional quality checks, a scheduled reel that keeps its caption and time, the prepare progress bar, a read-only updates check, spoken words in the caption prompt, the caption prompt for Prepare, the reply-tone prompt, Instagram hashtags as the first comment, a waiting reply running before the next prepare call, a mounted drive as an allowed folder, the folder window filling the box, Reel watch time and skip rate, the 30-day ranking, the 90-day chart, hashtags from posts this app published, a week line for every Page, trial Reels, the comment prompt, an Instagram Story with each eligible Reel, dragging a draft or queued post onto another day, a second Facebook login whose token stays on its own Pages, the Connections page, and YouTube, LinkedIn, and X logins that do not call Meta, a creator's Analytics and Planning across All, Instagram, Facebook, YouTube, and Threads, and Facebook, Instagram, and YouTube checks on Prepare and on each draft, a YouTube Refresh that stores subscribers, lifetime views, pictures, watch time, and recent videos, and a YouTube upload of the stored video when its time arrives, an Instagram processing blip that keeps the same upload, and a YouTube renewal that tries a name-lookup failure again.
+A passing run prints `OK`. The current file contains 343 test methods. PostgreSQL-specific checks are `postgres_readcheck.py` (read-only, live-safe) and `postgres_smoke.py` (write-capable, rehearsal-only). The tests do not call the live Page, do not send a reply, do not open the folder window, and do not read the reel folder used by the running app. They also cover comment sorting, the caption check, the Ready mark, a duplicate reel, one face per reel, optional quality checks, a scheduled reel that keeps its caption and time, the prepare progress bar, a read-only updates check, spoken words in the caption prompt, the caption prompt for Prepare, the reply-tone prompt, Instagram hashtags as the first comment, a waiting reply running before the next prepare call, a mounted drive as an allowed folder, the folder window filling the box, Reel watch time and skip rate, the 30-day ranking, the 90-day chart, hashtags from posts this app published, a week line for every Page, trial Reels, the comment prompt, an Instagram Story with each eligible Reel, dragging a draft or queued post onto another day, a second Facebook login whose token stays on its own Pages, the Connections page, and YouTube, LinkedIn, and X logins that do not call Meta, a creator's Analytics and Planning across All, Instagram, Facebook, YouTube, and Threads, and Facebook, Instagram, and YouTube checks on Prepare and on each draft, a YouTube Refresh that stores subscribers, lifetime views, pictures, watch time, and recent videos, and a YouTube upload of the stored video when its time arrives, an Instagram processing blip that keeps the same upload, and a YouTube renewal that tries a name-lookup failure again.
+
+The suite also covers automatic publish retry and backoff, the retry budget, a permanent failure that is not retried, per-network retry that preserves a published delivery, a permanently failed network that still lets another network retry, a failed network that still leaves a queued network claimable, the schema version and adoption of an existing database, password hashes, registration, one-use email verification, password reset, account settings, email/password changes, session revocation, deletion requests, workspace ownership, membership roles, workspace switching, cross-workspace post/media/compose/queue/delete refusal, security headers, browser upload content checks, audit events, durable job claims/leases/retries, publishing attempt phases and uncertain-state blocking, queue dashboard diagnostics, needs-attention panel, media library upload/tags/search/duplicate checks, bulk import isolation, draggable unscheduled drafts, workspace activity history, workspace overview counts, platform capability and media-limit checks, per-destination variants, draft approval, platform previews, day/list calendar views, publish-now mode, campaign labels, role-aware navigation, dark theme/design tokens, durable publish jobs, content-addressed media objects, Reel Studio hub, export presets, clip trimming/ordering, subtitles, AI Reel ideas, brand memory, brand knowledge retrieval and deletion isolation, content repurposing with source links and connected-platform limits, plan usage and entitlement enforcement, reviewed reply suggestions with sensitive-case escalation, analytics reports, composer AI captions, smart scheduling recommendations, Page-level account isolation, token encryption at rest, passphrase key backup, per-destination cancellation in the queue, login/session rotation, logout, expired sessions, cross-origin POST refusal, login throttling, token renewal backoff without an hourly gate, a Facebook Reel resumed without a second upload, inactive Pages left in the queue, `HEAD`/`Range`/`ETag` file responses, the media and thumbnail cache policy, backup creation and restore, backup retention, the health payload, and catch-up policy.
 
 ## 16. Operational notes
 
 - Keep a single process on port 8000.
-- Restart the service only when this code has changed, prepare is idle, nothing is `publishing`, and no queued post is already due. A restart with the reply switch on starts a reply pass. Comments already stored are not sent again.
-- Do not commit `.env`, the database, certificates, `media/`, `thumbs/`, `.vendor/`, or `models/`.
+- SQLite schema migrations run once per process through `database.py`. `schema_migrations` records each applied version and `PRAGMA user_version` mirrors it. PostgreSQL schema changes are applied by the migration tooling; the app only reads the installed schema.
+- The live database is the local Docker container `socreeel-postgres`. It restarts with Docker, keeps data in `socreeel-pgdata`, and listens only on `127.0.0.1:5433`.
+- `SOCREEL_DATABASE_URL` in `.env` switches the app to PostgreSQL. Removing it and restarting returns to the frozen `data.sqlite` rollback copy.
+- Provider tokens are encrypted at rest with `enc:v1:` Fernet ciphertext. The key is `~/.config/socreeel/token.key` (mode 0600), outside the app folder. `python3 encrypt_tokens.py --check` must report zero plaintext values. `python3 key_backup.py export` writes a passphrase-encrypted copy to pCloud; losing both the key and passphrase means reconnecting the social accounts.
+- Restart the service only when this code has changed, prepare is idle, nothing is `publishing`, and no queued post is already due. A restart with the reply switch on starts a reply pass. Comments already stored are not sent again. The service stops with `SIGTERM` and is given 120 seconds.
+- PostgreSQL restore: stop the service, restore the chosen dump into `socreeel` (or a test database first), then start. The full commands and the SQLite rollback path are in `POSTGRES-CUTOVER.md`.
+- `/healthz` shows queue counts, database integrity, backup age, and disk space. A missing backup or one older than 48 hours makes it return 503. `logs/poster.log` holds publish outcomes and retries.
+- A transient publish failure is retried automatically. Only a failure that stays failed needs a person. A post that shows `retrying` has its next attempt time beside the network.
+- A media response is cached for a year by file name; thumbnails revalidate. A phone that asks for a byte range receives a 206.
+- Set `POSTER_CATCH_UP_MINUTES` in the service environment if a long stop should mark missed posts instead of trying them all when the app returns. The default `0` keeps the old catch-up behavior.
+- Do not commit `.env`, the database, certificates, `media/`, `thumbs/`, `backups/`, `logs/`, `.vendor/`, or `models/`.
 - Reel and music folders must stay inside `/home/prateekdwivedi` or on a mounted drive.
 - Covers, captions, and replies use `gemma4:12b`. The reel check uses `qwen3-vl:8b`. Whisper small runs on the CPU and does not use Ollama. One local chat runs at a time, and a waiting reply goes first. The queue must not wait on either model. Prepare and replies already run on their own threads.
