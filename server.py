@@ -112,6 +112,9 @@ QC_PROMPT = (
 )
 PREPARE_LOCK = threading.Lock()
 COMMENT_LOCK = threading.Lock()
+IG_MESSAGE_LIMIT = 1000
+IG_MESSAGE_WINDOW = timedelta(hours=24)
+IG_SYNC_PAUSE = timedelta(minutes=2)
 WEEKLY_LOCK = threading.Lock()
 _REPLY_FIRST = threading.local()
 _FB_RESUME = threading.local()
@@ -196,6 +199,8 @@ SCOPES = ",".join(
         "instagram_manage_comments",
         "instagram_manage_engagement",
         "instagram_manage_insights",
+        "instagram_manage_messages",
+        "pages_manage_metadata",
     ]
 )
 
@@ -460,13 +465,26 @@ def open_request(request):
         raise RuntimeError(scrub(error.reason)) from None
 
 
-def graph(path, params):
+def _open_limited(request, timeout):
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return read_response(response)
+    except HTTPError as error:
+        raise RuntimeError(graph_error_message(error.read().decode(errors="replace"))) from None
+    except URLError as error:
+        raise RuntimeError(scrub(error.reason)) from None
+
+
+def graph(path, params, timeout=120):
     query = urlencode(params)
     url = f"https://graph.facebook.com/{ENV['META_GRAPH_VERSION']}/{path}?{query}"
-    return open_request(Request(url, method="GET"))
+    request = Request(url, method="GET")
+    if timeout == 120:
+        return open_request(request)
+    return _open_limited(request, timeout)
 
 
-def graph_post(path, token, fields):
+def graph_post(path, token, fields, timeout=120):
     payload = dict(fields)
     payload["access_token"] = token
     body = urlencode(payload).encode()
@@ -477,7 +495,9 @@ def graph_post(path, token, fields):
         method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
-    return open_request(request)
+    if timeout == 120:
+        return open_request(request)
+    return _open_limited(request, timeout)
 
 
 def graph_multipart(path, token, fields, file_field, filename, content_type, data):
@@ -1078,6 +1098,9 @@ ACCOUNT_KEYS = frozenset({
     "comment_likes",
     "comment_notice",
     "comment_like_notice",
+    "ig_message_notice",
+    "ig_message_sync_at",
+    "ig_message_watch",
     "comment_scan",
     "reply_tone",
     "weekly_note",
@@ -6646,6 +6669,350 @@ def start_comment_thanks():
     return True
 
 
+MESSAGE_NEEDS_RECONNECT = (
+    "Reconnect Facebook and allow Instagram messages. "
+    "The saved login can publish and reply to comments, but it cannot read the inbox yet."
+)
+MESSAGE_WINDOW_CLOSED = (
+    "This chat is older than 24 hours. Instagram only accepts a reply inside that window."
+)
+MESSAGE_STANDARD_NOTE = (
+    "Until Meta reviews this app, a reply can reach only people who have a role on the app. "
+    "The other person has to message first. Nothing is sent until you press Send."
+)
+
+
+def graph_time(value):
+    text = str(value or "").strip()
+    if len(text) >= 5 and text[-5] in "+-" and text[-4:].isdigit() and ":" not in text[-5:]:
+        text = text[:-2] + ":" + text[-2:]
+    return text
+
+
+def newer_time(left, right):
+    first = parse_iso(graph_time(left))
+    second = parse_iso(graph_time(right))
+    if first is None:
+        return graph_time(right)
+    if second is None:
+        return graph_time(left)
+    return graph_time(left) if first >= second else graph_time(right)
+
+
+def message_window_open(last_inbound_at, now=None):
+    moment = parse_iso(graph_time(last_inbound_at))
+    if moment is None:
+        return False
+    current = now or datetime.now(timezone.utc)
+    return current - moment <= IG_MESSAGE_WINDOW
+
+
+def ig_identity(account):
+    return {str(account.get("ig_user_id") or ""), str(account.get("page_id") or "")} - {""}
+
+
+def message_from_us(message, account):
+    sender = message.get("from") or {}
+    sender_id = str(sender.get("id") or "")
+    handle = str(sender.get("username") or "").strip().lower()
+    username = str(account.get("ig_username") or "").strip().lower()
+    if sender_id and sender_id in ig_identity(account):
+        return True
+    return bool(handle and username and handle == username)
+
+
+def other_participant(conversation, account):
+    people = ((conversation.get("participants") or {}).get("data") or [])
+    username = str(account.get("ig_username") or "").strip().lower()
+    ours = ig_identity(account)
+    for person in people:
+        person_id = str(person.get("id") or "")
+        handle = str(person.get("username") or "").strip().lower()
+        if person_id in ours or (handle and handle == username):
+            continue
+        name = str(person.get("username") or person.get("name") or "").strip()
+        return person_id, name
+    return "", ""
+
+
+def store_ig_conversation(db, account, conversation):
+    conversation_id = str(conversation.get("id") or "").strip()
+    if not conversation_id:
+        return ""
+    participant_id, participant_name = other_participant(conversation, account)
+    updated = graph_time(conversation.get("updated_time"))
+    last_inbound = ""
+    for message in ((conversation.get("messages") or {}).get("data") or []):
+        message_id = str(message.get("id") or "").strip()
+        if not message_id:
+            continue
+        created = graph_time(message.get("created_time"))
+        from_us = 1 if message_from_us(message, account) else 0
+        sender = message.get("from") or {}
+        db.execute(
+            """
+            INSERT OR IGNORE INTO ig_message (
+                message_id, conversation_id, account_id, workspace_id,
+                sender_id, sender_name, body, created_at, from_us, sent_by_app
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                message_id, conversation_id, int(account["id"]),
+                int(account.get("workspace_id") or 1),
+                str(sender.get("id") or ""),
+                str(sender.get("username") or sender.get("name") or ""),
+                str(message.get("message") or ""),
+                created, from_us,
+            ),
+        )
+        if not from_us:
+            last_inbound = newer_time(last_inbound, created)
+    existing = db.execute(
+        "SELECT participant_id, participant_name, last_inbound_at FROM ig_conversation WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if existing is not None:
+        if not participant_id:
+            participant_id = existing["participant_id"] or ""
+        if not participant_name:
+            participant_name = existing["participant_name"] or ""
+        last_inbound = newer_time(existing["last_inbound_at"], last_inbound)
+    db.execute(
+        """
+        INSERT INTO ig_conversation (
+            conversation_id, account_id, workspace_id, participant_id,
+            participant_name, updated_time, last_inbound_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+            participant_id = excluded.participant_id,
+            participant_name = excluded.participant_name,
+            updated_time = excluded.updated_time,
+            last_inbound_at = excluded.last_inbound_at
+        """,
+        (
+            conversation_id, int(account["id"]), int(account.get("workspace_id") or 1),
+            participant_id, participant_name, updated, last_inbound,
+        ),
+    )
+    return conversation_id
+
+
+def sync_ig_account(account, db=None):
+    """Read Instagram chats for one Page. This never sends a message."""
+    if account_platform(account) != "facebook" or not account.get("ig_user_id"):
+        return 0
+    payload, error = graph_optional(
+        f"{account['page_id']}/conversations",
+        {
+            "platform": "instagram",
+            "fields": "id,updated_time,participants,messages.limit(25){id,message,from,created_time}",
+            "limit": "20",
+            "access_token": account["page_token"],
+        },
+        timeout=20,
+    )
+
+    def remember(connection):
+        if error:
+            notice = MESSAGE_NEEDS_RECONNECT if permission_refused(error) else scrub(error)
+            write_setting(connection, "ig_message_notice", notice, account["id"])
+            return 0
+        count = 0
+        for conversation in (payload or {}).get("data") or []:
+            if store_ig_conversation(connection, account, conversation):
+                count += 1
+        write_setting(connection, "ig_message_notice", "", account["id"])
+        write_setting(connection, "ig_message_sync_at", now_iso(), account["id"])
+        connection.commit()
+        return count
+
+    if db is not None:
+        return remember(db)
+    with db_session() as owned:
+        return remember(owned)
+
+
+def sync_ig_inboxes():
+    with db_session() as db:
+        accounts = [dict(row) for row in list_accounts(db, active_only=True)]
+        due = []
+        for account in accounts:
+            if account_platform(account) != "facebook" or not account.get("ig_user_id"):
+                continue
+            if read_setting(db, "ig_message_watch", account["id"]) != "1":
+                continue
+            last = parse_iso(read_setting(db, "ig_message_sync_at", account["id"]))
+            if last is not None and datetime.now(timezone.utc) - last < IG_SYNC_PAUSE:
+                continue
+            due.append(account)
+    for account in due:
+        try:
+            sync_ig_account(account)
+        except Exception as error:
+            print("messages:", scrub(error), file=sys.stderr)
+
+
+def ig_conversations(db, account):
+    return db.execute(
+        """
+        SELECT * FROM ig_conversation
+        WHERE account_id = ? AND workspace_id = ?
+        ORDER BY updated_time DESC, conversation_id
+        """,
+        (int(account["id"]), int(account.get("workspace_id") or 1)),
+    ).fetchall()
+
+
+def ig_thread(db, account, conversation_id):
+    return db.execute(
+        """
+        SELECT * FROM ig_message
+        WHERE conversation_id = ? AND account_id = ? AND workspace_id = ?
+        ORDER BY created_at, message_id
+        """,
+        (conversation_id, int(account["id"]), int(account.get("workspace_id") or 1)),
+    ).fetchall()
+
+
+def load_ig_conversation(db, account, conversation_id):
+    return db.execute(
+        """
+        SELECT * FROM ig_conversation
+        WHERE conversation_id = ? AND account_id = ? AND workspace_id = ?
+        """,
+        (conversation_id, int(account["id"]), int(account.get("workspace_id") or 1)),
+    ).fetchone()
+
+
+def send_ig_reply(account, conversation, body):
+    """Send one typed reply. Returns (message id, error)."""
+    text = " ".join(str(body or "").split())
+    if not text:
+        return None, "Write a message before sending."
+    if len(text) > IG_MESSAGE_LIMIT:
+        return None, "A message can be at most 1,000 characters."
+    if not message_window_open(conversation["last_inbound_at"]):
+        return None, MESSAGE_WINDOW_CLOSED
+    recipient = str(conversation["participant_id"] or "").strip()
+    if not recipient:
+        return None, "This chat has no recipient yet."
+    try:
+        payload = graph_post(
+            f"{account['page_id']}/messages",
+            account["page_token"],
+            {
+                "recipient": json.dumps({"id": recipient}),
+                "message": json.dumps({"text": text}),
+                "messaging_type": "RESPONSE",
+            },
+            timeout=20,
+        )
+    except RuntimeError as error:
+        if permission_refused(error):
+            return None, MESSAGE_NEEDS_RECONNECT
+        return None, scrub(error)
+    message_id = str((payload or {}).get("message_id") or (payload or {}).get("id") or "")
+    if not message_id:
+        message_id = "local-" + secrets.token_hex(8)
+    return message_id, None
+
+
+def store_sent_message(db, account, conversation_id, message_id, body):
+    db.execute(
+        """
+        INSERT OR IGNORE INTO ig_message (
+            message_id, conversation_id, account_id, workspace_id,
+            sender_id, sender_name, body, created_at, from_us, sent_by_app
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+        """,
+        (
+            message_id, conversation_id, int(account["id"]),
+            int(account.get("workspace_id") or 1),
+            str(account.get("ig_user_id") or ""),
+            str(account.get("ig_username") or ""),
+            body, now_iso(),
+        ),
+    )
+    db.commit()
+
+
+def render_messages(account, conversations, thread, selected, notice="", error=""):
+    if account is None:
+        return page_shell(
+            "Messages",
+            '<section class="panel"><h1>Messages</h1>'
+            '<p>Add a Facebook Page on Connections before reading Instagram messages.</p>'
+            '<p><a class="create" href="/connections">Connections</a></p></section>',
+        )
+    title = html.escape(account.get("page_name") or "This Page")
+    username = html.escape(account.get("ig_username") or "")
+    who = f"{title} · @{username}" if username else title
+    rows = []
+    for item in conversations:
+        label = item["participant_name"] or item["participant_id"] or "Instagram chat"
+        mark = " on" if item["conversation_id"] == selected else ""
+        href = "/messages?c=" + quote(item["conversation_id"], safe="")
+        rows.append(
+            f'<li><a class="{mark.strip()}" href="{href}">'
+            f'<strong>{html.escape(label)}</strong>'
+            f'<time>{html.escape(format_ist(item["updated_time"]))}</time></a></li>'
+        )
+    listing = "".join(rows) or "<li><p>No Instagram messages yet.</p></li>"
+    bubbles = []
+    for item in thread or []:
+        kind = "bubble us" if item["from_us"] else "bubble"
+        body = html.escape(item["body"] or "").replace("\n", "<br>") or "<em>Attachment</em>"
+        bubbles.append(
+            f'<div class="{kind}">{body}<time>{html.escape(format_ist(item["created_at"]))}</time></div>'
+        )
+    selected_row = None
+    for item in conversations:
+        if item["conversation_id"] == selected:
+            selected_row = item
+            break
+    composer = "<p>Choose a chat.</p>"
+    if selected and selected_row is None:
+        composer = "<p>That chat is not on this Page.</p>"
+    elif selected_row is not None:
+        if message_window_open(selected_row["last_inbound_at"]) and selected_row["participant_id"]:
+            composer = (
+                '<form method="post" action="/messages/send">'
+                f'<input type="hidden" name="conversation_id" value="{html.escape(selected, quote=True)}">'
+                '<label class="field">Reply<textarea name="body" rows="3" maxlength="1000" '
+                'placeholder="Write the reply you want to send."></textarea></label>'
+                '<button class="create" type="submit">Send</button>'
+                "</form>"
+            )
+        elif not selected_row["participant_id"]:
+            composer = "<p>This chat has no recipient yet.</p>"
+        else:
+            composer = f"<p>{html.escape(MESSAGE_WINDOW_CLOSED)}</p>"
+    alert = error_page([error]) if error else ""
+    status = f'<p class="status-line">{html.escape(notice)}</p>' if notice else ""
+    missing = ""
+    if not account.get("ig_user_id"):
+        missing = "<p>This Page has no linked Instagram account.</p>"
+        listing = ""
+        composer = ""
+    body = f"""
+    <section class="panel">
+      <div class="page-head"><div>
+        <h1>Messages</h1>
+        <p>Instagram direct messages for {who}. A reply goes out only when you press Send.</p>
+      </div>
+      <form method="post" action="/messages/refresh"><button class="create" type="submit">Refresh</button></form>
+      </div>
+      <p class="status-line">{html.escape(MESSAGE_STANDARD_NOTE)}</p>
+      {status}{alert}{missing}
+      <div class="message-layout">
+        <ul class="message-list">{listing}</ul>
+        <div class="message-thread">{"".join(bubbles)}{composer}</div>
+      </div>
+    </section>
+    """
+    return page_shell("Messages", body)
+
+
 UPDATES_POLL_SECONDS = 45
 UPDATES_SCRIPT = """<script data-poll="updates">
 (function () {
@@ -6679,7 +7046,8 @@ def updates_version(db):
             (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_point),
             (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM metric_snapshot),
             (SELECT COALESCE(MAX(fetched_at), '') || ':' || COUNT(*) FROM post_stat),
-            (SELECT COUNT(*) FROM comment_reply)
+            (SELECT COUNT(*) FROM comment_reply),
+            (SELECT COUNT(*) FROM ig_message)
         """
     ).fetchone()
     return hashlib.sha256("|".join(str(value) for value in row).encode()).hexdigest()[:16]
@@ -8142,6 +8510,19 @@ SHELL_CSS = r"""
   .section-label { font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted-2); }
   .filter-row { margin: 8px 0 4px; }
   .status-line { color: var(--muted); font-size: 12px; }
+  .message-layout { display: grid; grid-template-columns: minmax(180px, 260px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .message-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .message-list a { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; text-decoration: none; color: inherit; }
+  .message-list a.on { border-color: var(--primary); background: var(--primary-soft); }
+  .message-list time, .bubble time { color: var(--muted); font-size: 11px; }
+  .message-thread { display: flex; flex-direction: column; gap: 8px; min-height: 220px; }
+  .bubble { max-width: min(80%, 460px); padding: 8px 12px; border-radius: 14px; background: var(--surface-3); }
+  .bubble.us { margin-left: auto; background: var(--primary-soft); }
+  .bubble time { display: block; margin-top: 4px; }
+  .message-thread textarea { min-height: 88px; }
+  @media (max-width: 800px) {
+    .message-layout { grid-template-columns: 1fr; }
+  }
 
   @media (max-width: 1000px) {
     .topbar { height: auto; flex-wrap: wrap; padding: 10px 14px; gap: 10px; }
@@ -8289,6 +8670,8 @@ def page_shell(title, body, search_value=""):
         active = "studio"
     elif title == "Connections":
         active = "connections"
+    elif title == "Messages":
+        active = "messages"
     elif title == "Plan":
         active = "plan"
     elif title == "Brand":
@@ -8350,6 +8733,7 @@ def page_shell(title, body, search_value=""):
       <a class="{nav_class("queue")}" href="/queue">{nav_glyph("queue")}<span>Queue</span></a>
       <a class="{nav_class("approvals")}" href="/approvals">{nav_glyph("approvals")}<span>Approvals</span></a>
       <span class="rail-label">Channels</span>
+      <a class="{nav_class("messages")}" href="/messages">{nav_glyph("inbox")}<span>Messages</span></a>
       <a class="{nav_class("connections")}" href="/connections">{nav_glyph("connections")}<span>Connections</span></a>
     </nav>
     <div class="rail-foot">
@@ -8368,6 +8752,7 @@ def page_shell(title, body, search_value=""):
   <a class="{nav_class("studio")}" href="/studio">{nav_glyph("studio")}<span>Studio</span></a>
   <a class="{nav_class("approvals")}" href="/approvals">{nav_glyph("approvals")}<span>Approvals</span></a>
   {create_bottom}
+  <a class="{nav_class("messages")}" href="/messages">{nav_glyph("inbox")}<span>Messages</span></a>
   <a class="{nav_class("connections")}" href="/connections">{nav_glyph("connections")}<span>Connections</span></a>
 </nav>
 {UPDATES_SCRIPT}
@@ -13064,9 +13449,9 @@ def insight_float(metric):
     return None
 
 
-def graph_optional(path, params):
+def graph_optional(path, params, timeout=120):
     try:
-        return graph(path, params), None
+        return graph(path, params, timeout=timeout), None
     except RuntimeError as error:
         return None, str(error)
 
@@ -16031,6 +16416,10 @@ def maintenance_cycle():
         db.commit()
     if thanks_on:
         start_comment_thanks()
+    try:
+        sync_ig_inboxes()
+    except Exception as error:
+        print("messages:", scrub(error), file=sys.stderr)
 
 
 def setup_logging():
@@ -16849,6 +17238,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_search(parse_qs(parsed.query))
             elif parsed.path == "/connections":
                 self.handle_connections()
+            elif parsed.path == "/messages":
+                self.handle_messages(parse_qs(parsed.query))
             elif parsed.path == "/updates":
                 self.handle_updates()
             elif parsed.path == "/planner/progress":
@@ -16956,6 +17347,10 @@ class Handler(BaseHTTPRequestHandler):
                 complete_youtube_choice(self, fields.get("channel_id") or [])
             elif parsed.path == "/connections":
                 self.handle_connection_action(fields)
+            elif parsed.path == "/messages/refresh":
+                self.handle_messages_refresh(fields)
+            elif parsed.path == "/messages/send":
+                self.handle_messages_send(fields)
             elif parsed.path == "/account":
                 self.handle_account(fields)
             elif parsed.path == "/compose":
@@ -18297,6 +18692,67 @@ class Handler(BaseHTTPRequestHandler):
                 self.show_members(str(error), 400)
                 return
         self.redirect("/settings/members?notice=removed")
+
+    def handle_messages(self, query=None):
+        query = query or {}
+        selected = (query.get("c") or [""])[0]
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.send_html(200, render_messages(None, [], [], ""))
+                return
+            remember_creator(db, creator, opened)
+            account = dict(creator)
+            if account.get("ig_user_id"):
+                write_setting(db, "ig_message_watch", "1", account["id"])
+            conversations = [dict(row) for row in ig_conversations(db, account)]
+            thread = [dict(row) for row in ig_thread(db, account, selected)] if selected else []
+            notice = read_setting(db, "ig_message_notice", account["id"]) or ""
+        self.send_html(200, render_messages(account, conversations, thread, selected, notice))
+
+    def handle_messages_refresh(self, fields):
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.redirect("/messages")
+                return
+            remember_creator(db, creator, opened)
+            account = dict(creator)
+        sync_ig_account(account)
+        self.redirect("/messages")
+
+    def handle_messages_send(self, fields):
+        conversation_id = (fields.get("conversation_id") or [""])[0]
+        body = (fields.get("body") or [""])[0]
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if creator is None:
+                self.send_html(400, render_messages(None, [], [], "", error="Choose a Page first."))
+                return
+            remember_creator(db, creator, opened)
+            account = dict(creator)
+            conversation = load_ig_conversation(db, account, conversation_id)
+            if conversation is None:
+                conversations = [dict(row) for row in ig_conversations(db, account)]
+                self.send_html(
+                    400,
+                    render_messages(
+                        account, conversations, [], conversation_id,
+                        error="That chat is not on this Page.",
+                    ),
+                )
+                return
+            conversation = dict(conversation)
+        message_id, error = send_ig_reply(account, conversation, body)
+        with db_session() as db:
+            if error:
+                write_setting(db, "ig_message_notice", error, account["id"])
+            else:
+                store_sent_message(
+                    db, account, conversation_id, message_id, " ".join(str(body or "").split()),
+                )
+                write_setting(db, "ig_message_notice", "Sent.", account["id"])
+        self.redirect("/messages?c=" + quote(conversation_id, safe=""))
 
     def handle_thanks(self, fields):
         enabled = (fields.get("enabled") or ["0"])[-1] == "1"

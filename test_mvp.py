@@ -11467,7 +11467,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(database.schema_version(db), database.SCHEMA_VERSION)
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
         versions = [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")]
-        self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertIn("post", tables)
         self.assertIn("delivery", tables)
@@ -12594,6 +12594,201 @@ class CatchUpTests(unittest.TestCase):
         self.assertEqual(held["status"], "failed")
         self.assertEqual(held["error_kind"], "permanent")
         self.assertIn("stopped", held["error"])
+
+
+class InstagramMessageTests(unittest.TestCase):
+    def account(self, db, account_id):
+        row = db.execute("SELECT * FROM connection WHERE id = ?", (account_id,)).fetchone()
+        return server.decrypt_connection_row(row)
+
+    def sample_payload(self, when):
+        return {
+            "data": [{
+                "id": "t1",
+                "updated_time": when,
+                "participants": {"data": [
+                    {"id": "ig1", "username": "aanyashetty97"},
+                    {"id": "friend-1", "username": "friend"},
+                ]},
+                "messages": {"data": [
+                    {
+                        "id": "m-new", "message": "hi there",
+                        "from": {"id": "friend-1", "username": "friend"},
+                        "created_time": when,
+                    },
+                    {
+                        "id": "m-old", "message": "ours",
+                        "from": {"id": "ig1", "username": "aanyashetty97"},
+                        "created_time": when,
+                    },
+                ]},
+            }]
+        }
+
+    def store_chat(self, db, account_id, when, conversation_id="t1", inbound="hi there"):
+        db.execute(
+            """
+            INSERT INTO ig_conversation (
+                conversation_id, account_id, workspace_id, participant_id,
+                participant_name, updated_time, last_inbound_at
+            ) VALUES (?, ?, 1, 'friend-1', 'friend', ?, ?)
+            """,
+            (conversation_id, account_id, when, when),
+        )
+        db.execute(
+            """
+            INSERT INTO ig_message (
+                message_id, conversation_id, account_id, workspace_id,
+                sender_id, sender_name, body, created_at, from_us, sent_by_app
+            ) VALUES ('m-new', ?, ?, 1, 'friend-1', 'friend', ?, ?, 0, 0)
+            """,
+            (conversation_id, account_id, inbound, when),
+        )
+        db.commit()
+
+    def test_login_requests_message_permissions(self):
+        self.assertIn("instagram_manage_messages", server.SCOPES)
+        self.assertIn("pages_manage_metadata", server.SCOPES)
+
+    def test_sync_stores_messages_and_does_not_send(self):
+        when = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        db = memory_db()
+        account = self.account(db, save_sample_connection(db))
+
+        def fake_graph(path, params, timeout=120):
+            self.assertEqual(path, "page1/conversations")
+            self.assertEqual(params.get("platform"), "instagram")
+            self.assertEqual(params.get("access_token"), "page-token")
+            self.assertLessEqual(timeout, 20)
+            return self.sample_payload(when)
+
+        with patch("server.graph", side_effect=fake_graph), patch(
+            "server.graph_post", side_effect=AssertionError("must not send")
+        ):
+            stored = server.sync_ig_account(account, db)
+        self.assertEqual(stored, 1)
+        inbound = db.execute("SELECT body, from_us FROM ig_message WHERE message_id = 'm-new'").fetchone()
+        outbound = db.execute("SELECT body, from_us, sent_by_app FROM ig_message WHERE message_id = 'm-old'").fetchone()
+        chat = db.execute("SELECT participant_id, last_inbound_at FROM ig_conversation WHERE conversation_id = 't1'").fetchone()
+        self.assertEqual(inbound["body"], "hi there")
+        self.assertEqual(inbound["from_us"], 0)
+        self.assertEqual(outbound["from_us"], 1)
+        self.assertEqual(outbound["sent_by_app"], 0)
+        self.assertEqual(chat["participant_id"], "friend-1")
+        self.assertTrue(chat["last_inbound_at"])
+
+    def test_a_missing_message_permission_asks_for_reconnect(self):
+        db = memory_db()
+        account = self.account(db, save_sample_connection(db))
+
+        def refused(path, params, timeout=120):
+            raise RuntimeError("(#200) Requires instagram_manage_messages permission")
+
+        with patch("server.graph", side_effect=refused):
+            server.sync_ig_account(account, db)
+        self.assertEqual(
+            server.read_setting(db, "ig_message_notice", account["id"]),
+            server.MESSAGE_NEEDS_RECONNECT,
+        )
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ig_message").fetchone()[0], 0)
+
+    def test_send_posts_the_typed_reply_inside_the_window(self):
+        when = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with isolated_app():
+            db = server.connect_db()
+            account_id = save_sample_connection(db)
+            self.store_chat(db, account_id, when)
+            db.close()
+            body = urlencode({"conversation_id": "t1", "body": "  thanks for writing  "}).encode()
+            handler = FakeHandler(path="/messages/send", body=body)
+
+            def posted(path, token, fields, timeout=120):
+                self.assertEqual(path, "page1/messages")
+                self.assertEqual(token, "page-token")
+                self.assertEqual(json.loads(fields["recipient"]), {"id": "friend-1"})
+                self.assertEqual(json.loads(fields["message"]), {"text": "thanks for writing"})
+                self.assertEqual(fields["messaging_type"], "RESPONSE")
+                return {"message_id": "m-out"}
+
+            with patch("server.graph_post", side_effect=posted):
+                server.Handler.do_POST(handler)
+            self.assertEqual(handler.status, 302)
+            self.assertEqual(handler.location, "/messages?c=t1")
+            db = server.connect_db()
+            sent = db.execute("SELECT body, from_us, sent_by_app FROM ig_message WHERE message_id = 'm-out'").fetchone()
+            self.assertEqual(sent["body"], "thanks for writing")
+            self.assertEqual(sent["from_us"], 1)
+            self.assertEqual(sent["sent_by_app"], 1)
+            db.close()
+
+    def test_a_closed_window_and_a_long_reply_are_not_sent(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=25)).replace(microsecond=0).isoformat()
+        with isolated_app():
+            db = server.connect_db()
+            account_id = save_sample_connection(db)
+            self.store_chat(db, account_id, old)
+            db.close()
+            handler = FakeHandler(
+                path="/messages/send",
+                body=urlencode({"conversation_id": "t1", "body": "hello"}).encode(),
+            )
+            with patch("server.graph_post", side_effect=AssertionError("must not send")):
+                server.Handler.do_POST(handler)
+            self.assertEqual(handler.status, 302)
+            db = server.connect_db()
+            self.assertIn("24 hours", server.read_setting(db, "ig_message_notice", account_id))
+            db.close()
+
+            fresh = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            db = server.connect_db()
+            db.execute("UPDATE ig_conversation SET last_inbound_at = ?", (fresh,))
+            db.commit()
+            db.close()
+            long_handler = FakeHandler(
+                path="/messages/send",
+                body=urlencode({"conversation_id": "t1", "body": "x" * 1001}).encode(),
+            )
+            with patch("server.graph_post", side_effect=AssertionError("must not send")):
+                server.Handler.do_POST(long_handler)
+            db = server.connect_db()
+            self.assertIn("1,000", server.read_setting(db, "ig_message_notice", account_id))
+            db.close()
+
+    def test_a_chat_from_another_page_cannot_be_answered(self):
+        when = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with isolated_app():
+            db = server.connect_db()
+            first = save_sample_connection(db)
+            second = server.save_connection(db, sample_page(page_id="page2"), "user-token", None, activate=False)
+            self.store_chat(db, second, when, conversation_id="other")
+            db.close()
+            handler = FakeHandler(
+                path="/messages/send",
+                body=urlencode({"conversation_id": "other", "body": "hello"}).encode(),
+            )
+            with patch("server.graph_post", side_effect=AssertionError("must not send")):
+                server.Handler.do_POST(handler)
+            self.assertEqual(handler.status, 400)
+            self.assertIn("not on this Page", handler.html)
+            self.assertNotEqual(first, second)
+
+    def test_messages_page_shows_the_thread_and_waits_for_send(self):
+        when = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with isolated_app():
+            db = server.connect_db()
+            account_id = save_sample_connection(db)
+            self.store_chat(db, account_id, when)
+            db.close()
+            handler = FakeHandler(path="/messages?c=t1")
+            with patch("server.graph", side_effect=AssertionError("must not read")), patch(
+                "server.graph_post", side_effect=AssertionError("must not send")
+            ):
+                server.Handler.do_GET(handler)
+            self.assertEqual(handler.status, 200)
+            self.assertIn("hi there", handler.html)
+            self.assertIn(">Send<", handler.html)
+            self.assertIn("Nothing is sent until you press Send", handler.html)
+            self.assertIn('href="/messages"', handler.html)
 
 
 if __name__ == "__main__":
