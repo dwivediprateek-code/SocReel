@@ -70,6 +70,7 @@ On startup the server creates `media/`, `thumbs/`, `backups/`, and `logs/` when 
 - Published deliveries are never repeated. Retry from a post can name one network, so the other network's published post is left alone.
 - Provider tokens are encrypted at rest with Fernet (`enc:v1:`). The key is outside the app folder; PostgreSQL dumps, SQLite backups, and pCloud copies contain ciphertext only. `python3 encrypt_tokens.py --check` must report zero plaintext values.
 - PostgreSQL is dumped daily at 04:30 IST by `socreeel-pgdump.timer` (`pg_dump -Fc`, `pg_restore --list` check, 14 local copies, 30 copies on pCloud). A restore drill is documented in `POSTGRES-CUTOVER.md`.
+- A SocReel bugcheck runs daily at 03:00 IST by `socreeel-bugcheck.timer`. It runs the full test suite, checks health, queue, database, backups, token encryption, and disk, restarts `personal-poster.service` if it is down, and writes `logs/bugcheck/latest.md`.
 - Media originals are copied to pCloud every Sunday by `socreeel-media-offsite.timer`; two weekly snapshots are kept.
 - In SQLite fallback mode the database is copied with SQLite's online backup every day. Seven daily copies are kept, plus four weekly copies made on Sunday. A copy is checked with `PRAGMA integrity_check` before it is kept.
 - `/healthz` (also `/health`) returns JSON with the queue counts, database check, backup kind and age, media and thumbnail sizes, and free disk. It returns 503 when the database fails or the newest backup/dump is more than 48 hours old.
@@ -133,6 +134,9 @@ The database holds the Page token, the user token, posts, analytics, password ha
 | `postgres_schema_compat.sql` | SQLite-compatible PostgreSQL staging schema |
 | `migrate_to_postgres.py` | SQLite-to-PostgreSQL export/COPY/verify tooling |
 | `backup_postgres.py` | Daily `pg_dump`, verification, and pCloud copy |
+| `bugcheck.py` | Daily 03:00 IST tests, health, queue, backup, token, and disk checks |
+| `systemd/socreeel-bugcheck.service` | Systemd service for the daily bugcheck |
+| `systemd/socreeel-bugcheck.timer` | 03:00 IST daily timer |
 | `backup_media_offsite.py` | Weekly media copy to pCloud |
 | `postgres_readcheck.py` | Read-only live PostgreSQL page/count check |
 | `postgres_smoke.py` | Write-capable PostgreSQL runtime smoke test (rehearsal only) |
