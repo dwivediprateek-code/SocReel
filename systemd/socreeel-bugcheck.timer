@@ -1,0 +1,10 @@
+[Unit]
+Description=Run SocReel bugcheck at 03:00 IST
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Kolkata
+Persistent=true
+Unit=socreeel-bugcheck.service
+
+[Install]
+WantedBy=timers.target

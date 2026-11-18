@@ -1,0 +1,11 @@
+[Unit]
+Description=SocReel bugcheck (tests, health, queue, backups)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/personal-poster
+ExecStart=/usr/bin/python3 %h/personal-poster/bugcheck.py
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=1800
+Nice=10
