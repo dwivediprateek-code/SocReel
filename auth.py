@@ -9,6 +9,7 @@ new install (and create the first account) to require a session.
 """
 
 import base64
+import sys
 import hashlib
 import hmac
 import os
@@ -44,7 +45,7 @@ else:
 PUBLIC_PATHS = frozenset({
     "/login", "/register", "/verify", "/reset", "/reset/confirm", "/healthz", "/health",
 })
-PUBLIC_PREFIXES = ("/fonts/", "/media/", "/thumbs/")
+PUBLIC_PREFIXES = ("/fonts/", "/assets/", "/media/", "/thumbs/")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -906,5 +907,5 @@ def audit(db, workspace_id, user_id, action, target="", detail="", ip=""):
             ),
         )
         db.commit()
-    except Exception:
-        pass
+    except Exception as error:
+        print("audit:", error, file=sys.stderr)

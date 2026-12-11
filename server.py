@@ -91,15 +91,23 @@ QUEUE_PAUSE_SECONDS = 30
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 OLLAMA_MODEL = "gemma4:12b"
 OLLAMA_TIMEOUT = 90
-QC_MODEL = "qwen3-vl:8b"
+QC_MODEL = str(os.environ.get("SOCREEL_QC_MODEL") or "qwen3-vl:8b").strip() or "qwen3-vl:8b"
 QC_FPS = 2
 QC_BAD_SHARE = 0.40
 QC_MAX_LOOKS = 24
+QC_SEQUENCE_MAX = 5
+QC_AUDIT_FRAMES = 3
+QC_MIN_SECONDS = 2.0
+QC_MAX_UNCHECKED_SHARE = 0.25
+QC_STATES = {"", "passed", "review", "failed"}
+QC_PROMPT_VERSION = "qc-2026-11-30"
 YUNET_PATH = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
+FACE_EMBED_PATH = ROOT / "models" / "face_embedding.onnx"
 WHISPER_BIN = ROOT / ".vendor" / "whisper" / "whisper-cli"
 WHISPER_MODEL = ROOT / "models" / "ggml-small.bin"
 WHISPER_BYTES = 487601967
 HASH_CLOSE = 8
+ANALYTICS_RETENTION_DAYS = 730
 FACE_MATCH = 0.75
 FACE_TRACK = 0.55
 SAME_BOX_IOU = 0.5
@@ -109,6 +117,14 @@ QC_PROMPT = (
     "a smear across the face, a face that is torn away, or a hard seam through the face. "
     "A normal frame with no person is not bad. A clear single face is not bad. "
     'Reply with JSON only: {"bad": false}'
+)
+QC_SEQUENCE_PROMPT = (
+    "These are numbered frames from one reel, in time order. The reel already has a new face. "
+    "Look for face-swap damage: a melted or smeared face, half a face, a face torn away, "
+    "a hard seam through the face, a face that changes shape or identity from one frame to the next, "
+    "or a mouth and chin that jitter between frames. A normal frame with no person is fine. "
+    "A steady clear face is fine. "
+    'Reply with JSON only: {"bad": [numbers of the broken frames]} using an empty list when all are fine.'
 )
 PREPARE_LOCK = threading.Lock()
 COMMENT_LOCK = threading.Lock()
@@ -260,6 +276,31 @@ def format_ist(value):
     if moment is None:
         return ""
     return moment.astimezone(IST).strftime("%d %b %Y, %H:%M IST")
+
+
+STALE_STATS_AFTER = timedelta(hours=12)
+
+
+def age_text(value, now=None):
+    """Plain relative age, like "3 hours ago"."""
+    moment = parse_iso(value)
+    if moment is None:
+        return ""
+    seconds = max(0, int((utc_now(now) - moment).total_seconds()))
+    if seconds < 90:
+        return "just now"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} minutes ago"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    return f"{hours // 24} days ago"
+
+
+def is_stale(value, now=None):
+    moment = parse_iso(value)
+    return moment is not None and utc_now(now) - moment > STALE_STATS_AFTER
 
 
 def utc_now(value=None):
@@ -793,8 +834,9 @@ def hidden_network(network):
 def home_after(fields):
     raw = posted_network(fields)
     if raw:
-        return "/?network=" + raw
-    return "/"
+        return "/insights?network=" + raw
+    target = ((fields or {}).get("next") or [""])[0]
+    return "/" if target == "/" else "/insights"
 
 
 def adopted_location(page, query):
@@ -1406,6 +1448,8 @@ def avatar_menu_html():
         '<details class="avatar-menu">'
         f'<summary class="avatar-summary" aria-label="Account menu"><span class="avatar">{initial}</span></summary>'
         '<div class="avatar-pop">'
+        '<a href="/settings">Settings</a>'
+        '<a href="/studio">Reel Studio</a>'
         '<a href="/settings/account">Account settings</a>'
         '<a href="/settings/workspaces">Workspaces</a>'
         '<a href="/settings/plan">Plan &amp; usage</a>'
@@ -1424,23 +1468,6 @@ def notifications_html():
         '<path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.5 21a2 2 0 0 0 3 0"/>'
         '</svg></a>'
     )
-
-
-def rail_plan_html():
-    if not auth.enabled():
-        return ""
-    try:
-        with db_session() as db:
-            key = plans.workspace_plan(db, current_workspace_id() or 1)
-            spec = plans.plan_spec(key)
-        return (
-            '<a class="rail-plan" href="/settings/plan">'
-            f'<b>{html.escape(spec["label"])} plan</b>'
-            '<span>Private beta · usage and billing</span>'
-            '</a>'
-        )
-    except Exception:
-        return ""
 
 
 def workspace_switch_html():
@@ -1491,15 +1518,8 @@ def account_switch_html(title):
         options.append(
             f'<option value="{int(row["id"])}"{chosen}>{html.escape(label)}</option>'
         )
-    active_row = next(
-        (row for row in facebook_rows if highlight is not None and row.get("id") == highlight),
-        facebook_rows[0],
-    )
-    initial_name = active_row.get("page_name") if isinstance(active_row, dict) else active_row["page_name"]
-    initial = connection_initial(initial_name)
     return (
         '<div class="ws-switch">'
-        f'<span class="ws-avatar" aria-hidden="true">{html.escape(initial)}</span>'
         '<form class="account-switch" method="post" action="/account">'
         '<select name="account_id" aria-label="Account" onchange="this.form.submit()">'
         + "".join(options)
@@ -1783,7 +1803,7 @@ def update_saved_post(db, post_id, caption, media_path, media_kind, public_image
     if status not in {"queued", "draft"}:
         return False
     current = db.execute(
-        "SELECT media_path, audio_label, hook, cover_ms, frame_ms, prepare_note FROM post WHERE id = ?",
+        "SELECT media_path, source_media, audio_label, hook, cover_ms, frame_ms, prepare_note FROM post WHERE id = ?",
         (post_id,),
     ).fetchone()
     same_file = current is not None and current["media_path"] == media_path
@@ -1823,6 +1843,8 @@ def update_saved_post(db, post_id, caption, media_path, media_kind, public_image
     if cursor.rowcount != 1:
         return False
     db.execute("DELETE FROM delivery WHERE post_id = ? AND status != 'published'", (post_id,))
+    if not same_file and current is not None:
+        clear_source_copy(db, post_id)
     owner = db.execute("SELECT workspace_id FROM post WHERE id = ?", (post_id,)).fetchone()
     workspace_id = int(owner["workspace_id"] or 1) if owner else 1
     if status == "queued":
@@ -1872,6 +1894,7 @@ def claim_due(db, moment, owner=None):
         SELECT post.id FROM post
         LEFT JOIN connection ON connection.id = post.account_id
         WHERE post.status IN ('queued', 'retrying')
+          AND COALESCE(post.qc_state, '') != 'failed'
           AND post.publish_at <= ?
           AND (connection.id IS NULL OR COALESCE(connection.active, 1) = 1)
         ORDER BY post.publish_at, post.id
@@ -3083,8 +3106,25 @@ def next_open_times(hours, taken, count, now=None):
     return found
 
 
-def move_post(db, post_id, day, account_id=None):
-    """Move a draft or queued post onto another day. The clock time stays."""
+def parse_clock(value):
+    """An India clock time from a form, or None when the field is empty or unusable."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    match = re.fullmatch(r"(\d{2}):(\d{2})(?::\d{2})?", text)
+    if not match:
+        return False
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return False
+    return hour, minute
+
+
+def move_post(db, post_id, day, account_id=None, clock=None):
+    """Move a draft or queued post onto another day.
+
+    clock is an optional HH:MM in India time. Without it, the old clock time stays.
+    """
     if not str(post_id).isdigit():
         return "That post can no longer be changed."
     if account_id is not None and not post_on_account(db, int(post_id), account_id):
@@ -3103,7 +3143,11 @@ def move_post(db, post_id, day, account_id=None):
     if current is None:
         return "That post can no longer be changed."
     local = current.astimezone(IST)
-    moved = datetime(target.year, target.month, target.day, local.hour, local.minute, tzinfo=IST)
+    chosen = parse_clock(clock)
+    if chosen is False:
+        return "Pick a time."
+    hour, minute = chosen if chosen else (local.hour, local.minute)
+    moved = datetime(target.year, target.month, target.day, hour, minute, tzinfo=IST)
     if moved <= datetime.now(IST) + timedelta(minutes=1):
         return "Pick a time that is still ahead."
     key = minute_key(moved)
@@ -3184,7 +3228,8 @@ def fill_reels(db, count, labels, slots, now=None, progress=None, account_id=Non
         wanted = int(count)
     except (TypeError, ValueError):
         wanted = 7
-    wanted = max(1, min(wanted, 14))
+    if wanted < 0:
+        wanted = 7
     if account_id is None:
         account_id = selected_account_id(db)
     inbox = read_setting(db, "reel_inbox", account_id) or ""
@@ -3201,6 +3246,9 @@ def fill_reels(db, count, labels, slots, now=None, progress=None, account_id=Non
     candidates = [name for name in names if name not in drafted_sources(db, account_id)]
     if not candidates:
         return [], [{"file": "", "error": "Every video in the folder already has a draft."}]
+    if wanted <= 0:
+        wanted = len(candidates)
+    wanted = min(wanted, len(candidates))
     mode = music_mode(db, account_id)
     if music_mix_on(db, account_id) and mode == "random":
         random.shuffle(candidates)
@@ -4032,7 +4080,7 @@ def render_plan(current, usage, notice="", can_change=True):
         )
     return f"""
     <div class="page-head"><div><h1>Plan and usage</h1>
-      <p class="sub">{html.escape(current_spec["label"])} plan · changing a plan never deletes content</p></div>
+      <p class="sub">{html.escape(current_spec["label"])} plan. Changing a plan never deletes content.</p></div>
       <div class="head-actions"><a class="pill" href="/settings/workspaces">Workspace settings</a></div>
     </div>
     {f'<p class="hint">{html.escape(notice)}</p>' if notice else ''}
@@ -4107,7 +4155,7 @@ def render_brand(account, profile, sources, notice="", caption_prompt=""):
     </section>"""
     return f"""
     <div class="page-head"><div><h1>Brand</h1>
-      <p class="sub">{page_name} · this profile is used only for this Page’s captions and ideas</p></div>
+      <p class="sub">Used only for {page_name}’s captions and ideas.</p></div>
     </div>
     <div class="two-col brand-grid">
       <div>
@@ -4437,11 +4485,11 @@ def face_chip(frame, row):
     chip = None
     if usable:
         try:
-            matrix, _inliers = cv2.estimateAffinePartial2D(src, template, method=cv2.LMEDS)
+            matrix, _inliers = cv2.estimateAffinePartial2D(src, template * 3.5, method=cv2.LMEDS)
         except cv2.error:
             matrix = None
         if matrix is not None:
-            chip = cv2.warpAffine(frame, matrix, (32, 32), flags=cv2.INTER_LINEAR)
+            chip = cv2.warpAffine(frame, matrix, (112, 112), flags=cv2.INTER_LINEAR)
     if chip is None or getattr(chip, "size", 0) == 0:
         x, y, w, h = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
         if w < 2 or h < 2:
@@ -4452,22 +4500,75 @@ def face_chip(frame, row):
         bottom = min(height, int(y + h))
         if right - left < 2 or bottom - top < 2:
             return None
-        chip = cv2.resize(frame[top:bottom, left:right], (32, 32), interpolation=cv2.INTER_AREA)
+        chip = cv2.resize(frame[top:bottom, left:right], (112, 112), interpolation=cv2.INTER_AREA)
+    embedding = face_embedding(chip)
+    if embedding is not None:
+        return embedding
     gray = cv2.cvtColor(chip, cv2.COLOR_BGR2GRAY) if len(chip.shape) == 3 else chip
     small = cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA)
     return unit_vector(float(item) - float(small.mean()) for item in small.reshape(-1))
 
 
+_FACE_EMBED_NET = None
+
+
+def face_embedding_net():
+    """The optional face-recognition model. None keeps the built-in patch."""
+    global _FACE_EMBED_NET
+    if _FACE_EMBED_NET is not None:
+        return _FACE_EMBED_NET or None
+    if not FACE_EMBED_PATH.is_file():
+        _FACE_EMBED_NET = False
+        return None
+    try:
+        import cv2
+        _FACE_EMBED_NET = cv2.dnn.readNetFromONNX(str(FACE_EMBED_PATH))
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        _FACE_EMBED_NET = False
+        return None
+    return _FACE_EMBED_NET
+
+
+def face_embedding(chip):
+    """A 112x112 aligned face as a unit vector, when a recognition model is installed."""
+    net = face_embedding_net()
+    if net is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+        blob = cv2.dnn.blobFromImage(
+            np.asarray(chip, dtype=np.uint8), 1.0 / 128.0, (112, 112),
+            (127.5, 127.5, 127.5), swapRB=True,
+        )
+        net.setInput(blob)
+        vector = [float(item) for item in net.forward().reshape(-1)]
+        return unit_vector(vector)
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return None
+
+
 def describe_faces(image):
     frame = align_frame(image)
+    height, width = frame.shape[:2]
     found = []
     for row in detect_face_rows(frame):
         box = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+        points = []
+        for point in range(5):
+            try:
+                points.append((float(row[4 + (2 * point)]), float(row[5 + (2 * point)])))
+            except (IndexError, TypeError, ValueError):
+                points.append((box[0] + box[2] / 2, box[1] + box[3] / 2))
         found.append({
             "vector": face_chip(frame, row),
             "clear": face_is_clear(frame, row),
             "area": max(0.0, box[2] * box[3]),
             "box": box,
+            "points": points,
+            "frame": (width, height),
         })
     return found
 
@@ -4763,16 +4864,229 @@ def read_reel_samples(path):
             image = cv2.imread(str(item))
             found.append(None if image is None else describe_faces(image))
             jpegs.append(data)
-        return label_reel_faces(found), jpegs
+        return label_reel_faces(found), jpegs, found
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def face_shape(face):
+    """Landmarks relative to the face box, so a moving camera does not count as a change."""
+    box = tuple(face.get("box") or (0, 0, 0, 0))
+    if box[2] <= 1 or box[3] <= 1:
+        return None
+    return tuple(
+        ((float(x) - box[0]) / box[2], (float(y) - box[1]) / box[3])
+        for x, y in face.get("points") or ()
+    )
+
+
+def temporal_face_jitter(faces):
+    """Frame indexes where the face shape jumps between neighbouring samples."""
+    shapes = []
+    for frame in faces or []:
+        best = None
+        for face in frame or []:
+            shape = face_shape(face)
+            if shape is None or len(shape) != 5:
+                continue
+            area = float(face.get("area") or 0)
+            if best is None or area > best[0]:
+                best = (area, shape)
+        shapes.append(None if best is None else best[1])
+    deltas = []
+    for index in range(1, len(shapes)):
+        before = shapes[index - 1]
+        after = shapes[index]
+        if before is None or after is None:
+            continue
+        delta = sum(
+            abs(after[point][axis] - before[point][axis])
+            for point in range(5)
+            for axis in range(2)
+        ) / 10.0
+        deltas.append((index, delta))
+    if not deltas:
+        return set()
+    ordered = sorted(delta for _index, delta in deltas)
+    quartile = ordered[max(0, len(ordered) // 4 - 1)] if len(ordered) > 1 else ordered[0]
+    limit = max(0.025, 3.0 * quartile)
+    return {index for index, delta in deltas if delta > limit}
+
+
+def contact_sheet(jpegs, indexes):
+    """One JPEG holding the numbered frames, in time order."""
+    import cv2
+    import numpy as np
+    tiles = []
+    for number, index in enumerate(indexes, start=1):
+        try:
+            raw = jpegs[index]
+        except (IndexError, TypeError):
+            return None
+        image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            return None
+        height = 320
+        width = max(96, int(round(image.shape[1] * height / max(1, image.shape[0]))))
+        tile = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(tile, (0, 0), (tile.shape[1] - 1, tile.shape[0] - 1), (255, 255, 255), 2)
+        cv2.putText(tile, str(number), (6, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(tile, str(number), (6, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+        tiles.append(tile)
+    if not tiles:
+        return None
+    gap = 8
+    width = sum(tile.shape[1] for tile in tiles) + gap * (len(tiles) - 1)
+    sheet = np.full((320, width, 3), 255, dtype=np.uint8)
+    left = 0
+    for tile in tiles:
+        sheet[: tile.shape[0], left:left + tile.shape[1]] = tile
+        left += tile.shape[1] + gap
+    ok, buffer = cv2.imencode(".jpg", sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    return buffer.tobytes() if ok else None
+
+
+def parse_sequence_flag(text, count):
+    matches = list(re.finditer(r"\{[^{}]*\}", str(text or "")))
+    if not matches:
+        raise RuntimeError("The reel check did not return an answer.")
+    for candidate in reversed(matches):
+        try:
+            parsed = json.loads(candidate.group(0))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict) or "bad" not in parsed:
+            continue
+        raw = parsed["bad"]
+        if isinstance(raw, bool):
+            return list(range(count)) if raw else []
+        numbers = set()
+        for item in raw if isinstance(raw, list) else []:
+            try:
+                value = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= value <= count:
+                numbers.add(value - 1)
+        return sorted(numbers)
+    raise RuntimeError("The reel check did not return an answer.")
+
+
+def qwen_sequence_bad(sheet, count):
+    payload = {
+        "model": QC_MODEL,
+        "stream": False,
+        "format": "json",
+        "think": False,
+        "keep_alive": "3m",
+        "messages": [{
+            "role": "user",
+            "content": QC_SEQUENCE_PROMPT,
+            "images": [base64.b64encode(sheet).decode("ascii")],
+        }],
+        "options": {"temperature": 0, "num_predict": 300},
+    }
+    request = Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with MODEL_GATE.hold(reply=False):
+        try:
+            with urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+                body = json.loads(response.read().decode(errors="replace"))
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(scrub(error)) from None
+    message = body.get("message") if isinstance(body, dict) else {}
+    content = (message or {}).get("content") or ""
+    if not str(content).strip():
+        content = (message or {}).get("thinking") or ""
+    return parse_sequence_flag(content, count)
+
+
+def audit_frames(kinds, limit=QC_AUDIT_FRAMES):
+    """Evenly spaced clear frames to spot-check, so a confident detector is not trusted blindly."""
+    clear = [index for index, kind in enumerate(kinds) if kind == "clear"]
+    if not clear or limit <= 0:
+        return []
+    if len(clear) <= limit:
+        return clear
+    step = len(clear) / float(limit)
+    return [clear[min(len(clear) - 1, int(step * position))] for position in range(limit)]
+
+
+def review_groups(kinds):
+    groups = []
+    index = 0
+    count = len(kinds)
+    while index < count:
+        if kinds[index] != "odd":
+            index += 1
+            continue
+        end = index
+        while end < count and kinds[end] == "odd":
+            end += 1
+        for start in range(index, end, QC_SEQUENCE_MAX):
+            groups.append(("face", list(range(start, min(end, start + QC_SEQUENCE_MAX)))))
+        index = end
+    audit = audit_frames(kinds)
+    if audit:
+        groups.append(("audit", audit))
+    return groups
+
+
+def judge_sequences(kinds, jpegs, ask_sequence, limit, progress=None):
+    """Review numbered contact sheets. Returns (flags, unchecked, reviewed, sheets, errors)."""
+    flags = [kind == "bad" for kind in kinds]
+    groups = review_groups(kinds)
+    planned = sum(len(indexes) for _kind, indexes in groups)
+    planned = min(planned, max(0, int(limit or 0)))
+    unchecked = 0
+    errors = 0
+    reviewed = []
+    sheets = []
+    used = 0
+    for kind, indexes in groups:
+        if used >= limit:
+            unchecked += len(indexes)
+            continue
+        take = indexes[: limit - used]
+        unchecked += len(indexes) - len(take)
+        if not take:
+            continue
+        sheet = contact_sheet(jpegs, take)
+        if sheet is None:
+            unchecked += len(take)
+            errors += len(take)
+            continue
+        try:
+            bad = set(ask_sequence(sheet, len(take)))
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            unchecked += len(take)
+            errors += len(take)
+            continue
+        sheets.append(sheet)
+        for position, index in enumerate(take):
+            reviewed.append(index)
+            if position in bad:
+                flags[index] = True
+        used += len(take)
+        if progress:
+            progress(f"Looked at {used} of {planned} frames.", look=used, looks=planned)
+    return flags, unchecked, reviewed, sheets, errors
+
+
 def rewrite_kept(path, keeps):
+    rewrite_kept_into(path, keeps, Path(path))
+
+
+def rewrite_kept_into(source, keeps, target):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is not available")
-    has_audio = file_has_audio(path)
+    has_audio = file_has_audio(source)
     chains = []
     labels = []
     for index, (start, end) in enumerate(keeps):
@@ -4792,10 +5106,11 @@ def rewrite_kept(path, keeps):
     else:
         chains.append(f"{''.join(labels)}concat=n={len(keeps)}:v=1:a=0[v]")
         maps = ["-map", "[v]"]
-    dest = path.parent / (".qc-" + secrets.token_hex(4) + ".mp4")
+    target = Path(target)
+    dest = target.parent / (".qc-" + secrets.token_hex(4) + ".mp4")
     command = [
         ffmpeg, "-nostdin", "-y",
-        "-i", str(path),
+        "-i", str(source),
         "-filter_complex", ";".join(chains),
         *maps,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
@@ -4815,13 +5130,76 @@ def rewrite_kept(path, keeps):
         detail = (result.stderr or b"").decode(errors="replace")[-400:]
         raise RuntimeError(detail or "ffmpeg failed")
     os.chmod(dest, 0o600)
-    os.replace(dest, path)
-    os.chmod(path, 0o600)
+    os.replace(dest, target)
+    os.chmod(target, 0o600)
 
 
-def check_reel(path, ask=None, progress=None):
-    """Cut bad stretches from a media copy. The reel folder is never this path."""
+def empty_face_report():
+    return {
+        "state": "",
+        "note": "",
+        "reasons": [],
+        "cuts": [],
+        "duration_before": 0.0,
+        "duration_after": 0.0,
+        "samples": 0,
+        "looks": {"planned": 0, "used": 0, "unchecked": 0},
+        "jitter": 0,
+        "bad_ms": [],
+        "sheets": [],
+    }
+
+
+def face_report_state(action, unchecked, planned, jitter, flagged, seconds, remaining, errors=0):
+    """Turn the frame findings into pass / review / fail.
+
+    Only observed damage fails a reel. Frames that could not be checked, or a
+    local model that went away, are left as a review so an outage never pulls a
+    scheduled post by itself. A shape jump only decides what the review looks
+    at; it is kept as a metric.
+    """
+    reasons = []
+    if action == "leave":
+        reasons.append({
+            "code": "too_broken",
+            "text": "Too much of this reel showed two people or a broken face, so the edits could not rescue it.",
+        })
+    if action == "cut" and remaining < QC_MIN_SECONDS:
+        reasons.append({
+            "code": "too_short",
+            "text": f"Only {remaining:.1f} seconds would remain after the cuts.",
+        })
+    if reasons:
+        return "failed", reasons
+    planned = max(1, planned)
+    if unchecked and unchecked / planned > QC_MAX_UNCHECKED_SHARE:
+        if errors and errors >= unchecked // 2:
+            reasons.append({
+                "code": "model_unreachable",
+                "text": f"The local quality model could not check {unchecked} of {planned} frames. The reel stays queued.",
+            })
+        else:
+            reasons.append({
+                "code": "not_fully_checked",
+                "text": f"{unchecked} of {planned} frames were left unchecked. The reel stays queued.",
+            })
+    if flagged:
+        reasons.append({"code": "frames", "text": f"{flagged} frame{'s' if flagged != 1 else ''} looked odd but did not form a cut."})
+    if unchecked:
+        reasons.append({"code": "partly_checked", "text": f"{unchecked} frames were left unchecked."})
+    if reasons:
+        return "review", reasons
+    return "passed", reasons
+
+
+def inspect_reel(path, ask=None, progress=None, dest=None, post_id=None, ask_sequence=None):
+    """Review and repair one media copy. Returns a structured report.
+
+    ``path`` is the source when ``dest`` is given; edits are written to ``dest``.
+    ``ask`` keeps the per-frame check used by tests; the default reviews contact sheets.
+    """
     path = Path(path)
+    report = empty_face_report()
 
     def tell(step, **extra):
         if progress:
@@ -4832,42 +5210,105 @@ def check_reel(path, ask=None, progress=None):
     except OSError:
         inside = False
     if not inside:
-        tell("Could not check the reel.")
-        return "Could not check the reel. The draft is still usable."
+        report["state"] = "failed"
+        report["note"] = "Could not check the reel. The draft is still usable."
+        report["reasons"] = [{"code": "unreadable", "text": "The reel is not in the media folder."}]
+        tell(report["note"])
+        return report
     seconds = media_seconds(path)
+    report["duration_before"] = round(float(seconds or 0), 3)
+    report["duration_after"] = report["duration_before"]
     if not seconds or seconds < 1:
         tell("The reel is too short to check.")
-        return ""
-    ask = ask or qwen_frame_bad
+        return report
     tell("Sampling frames.")
     try:
-        kinds, jpegs = read_reel_samples(path)
+        kinds, jpegs, faces = read_reel_samples(path)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
-        tell("Could not check the reel.")
-        return "Could not check the reel. The draft is still usable."
+        report["state"] = "failed"
+        report["note"] = "Could not check the reel. The draft is still usable."
+        report["reasons"] = [{"code": "unreadable", "text": "The frames could not be read for the quality check."}]
+        tell(report["note"])
+        return report
+    report["samples"] = len(kinds)
     if len(kinds) < 2:
         tell("The reel is too short to check.")
-        return ""
+        return report
     tell(face_sample_step(kinds))
-    flags, unchecked = judge_samples(kinds, jpegs, ask, QC_MAX_LOOKS, progress=progress)
+    jitter = temporal_face_jitter(faces)
+    report["jitter"] = len(jitter)
+    for index in jitter:
+        if kinds[index] == "clear":
+            kinds[index] = "odd"
+    errors = 0
+    if ask is not None:
+        flags, unchecked = judge_samples(kinds, jpegs, ask, QC_MAX_LOOKS, progress=progress)
+        planned = min(planned_looks(kinds, QC_MAX_LOOKS), QC_MAX_LOOKS)
+        reviewed = []
+        sheets = []
+    else:
+        ask_sequence = ask_sequence or qwen_sequence_bad
+        flags, unchecked, reviewed, sheets, errors = judge_sequences(
+            kinds, jpegs, ask_sequence, QC_MAX_LOOKS, progress=progress,
+        )
+        planned = sum(len(indexes) for _kind, indexes in review_groups(kinds))
+    report["looks"] = {
+        "planned": planned,
+        "used": len(reviewed) or (planned - unchecked),
+        "unchecked": unchecked,
+        "errors": errors,
+    }
     action, keeps, note = keep_spans(flags, seconds)
     if action == "cut" and unchecked:
         note = f"{note} Some odd frames were not checked."
     elif action == "keep" and unchecked:
         note = "Some odd frames were not checked."
+    remaining = seconds
+    if action == "cut":
+        removed = 0.0
+        for start, end in keeps:
+            removed += max(0.0, end - start)
+        remaining = max(0.0, seconds - removed)
+        if remaining < QC_MIN_SECONDS:
+            action = "leave"
+            note = "Too much of this reel looks bad, so the video was left as it is."
+    flagged = sum(1 for flag in flags if flag)
+    state, reasons = face_report_state(
+        action, unchecked, planned, len(jitter), flagged, seconds, remaining, errors,
+    )
+    report.update({
+        "state": state,
+        "note": note,
+        "reasons": reasons,
+        "duration_after": round(remaining, 3),
+        "bad_ms": [int(index * 1000 / QC_FPS) for index, flag in enumerate(flags) if flag],
+    })
+    if state == "failed":
+        tell(note or "This reel did not pass the quality check.")
+        return report
     if action != "cut":
         tell(note or "Keeping this reel.")
-        return note
+        return report
+    report["cuts"] = [[round(start, 3), round(end, 3)] for start, end in keeps]
     tell("Cutting the bad stretches.")
+    target = Path(dest) if dest is not None else path
     try:
-        rewrite_kept(path, keeps)
+        rewrite_kept_into(path, keeps, target)
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
+        report["state"] = "review"
+        report["reasons"].append({"code": "edit_failed", "text": "The bad frames could not be cut out."})
         tell("Could not cut the bad frames.")
-        return "Could not cut the bad frames. The draft is still usable."
+        return report
     tell(note)
-    return note
+    return report
+
+
+def check_reel(path, ask=None, progress=None):
+    """Cut bad stretches from a media copy. The reel folder is never this path."""
+    report = inspect_reel(path, ask=ask, progress=progress)
+    return report.get("note") or ""
 
 
 def face_sample_step(kinds):
@@ -4912,6 +5353,21 @@ def jpeg_face_kind(data):
         return ""
 
 
+def review_cover_frames(frames, ask_sequence=None):
+    """Frame positions that look broken in a contact sheet of the cover candidates."""
+    if len(frames) < 2:
+        return set()
+    ask_sequence = ask_sequence or qwen_sequence_bad
+    sheet = contact_sheet([data for _ms, data in frames], list(range(len(frames))))
+    if sheet is None:
+        return set()
+    try:
+        return set(ask_sequence(sheet, len(frames)))
+    except Exception as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return set()
+
+
 def pick_cover_index(frames, asker):
     """Use the one clear face. Gemma breaks a tie, or chooses when none is clear."""
     kinds = [jpeg_face_kind(data) for _ms, data in frames]
@@ -4924,6 +5380,137 @@ def pick_cover_index(frames, asker):
     choice = asker(cover_prompt(len(pool)), [frames[index][1] for index in pool])
     picked = chosen_index(choice.get("frame", 0) if isinstance(choice, dict) else 0, len(pool))
     return pool[picked]
+
+
+def qc_value(row, key, default=""):
+    try:
+        value = row[key]
+    except (IndexError, KeyError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def qc_summary(report):
+    for item in report.get("reasons") or []:
+        text = str((item or {}).get("text") or "").strip()
+        if text:
+            return text
+    state = report.get("state") or ""
+    if state == "passed":
+        return "The quality check passed."
+    if state == "review":
+        return "The quality check wants a look."
+    return "No problems found."
+
+
+def save_qc_report(db, post_id, report):
+    """Store one verdict with its report, and move the reel to that state."""
+    row = db.execute(
+        "SELECT workspace_id, account_id, status FROM post WHERE id = ?", (int(post_id),)
+    ).fetchone()
+    if row is None:
+        return
+    state = report.get("state") or ""
+    if state not in QC_STATES:
+        state = "review"
+    summary = qc_summary(report)[:400]
+    db.execute(
+        """
+        INSERT INTO qc_report
+            (workspace_id, account_id, post_id, state, summary, payload_json, model, prompt_version, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(row["workspace_id"] or 1),
+            int(row["account_id"] or 1),
+            int(post_id),
+            state,
+            summary,
+            json.dumps(report, default=str),
+            QC_MODEL,
+            QC_PROMPT_VERSION,
+            now_iso(),
+        ),
+    )
+    db.execute(
+        "UPDATE post SET qc_state = ?, updated_at = ? WHERE id = ?",
+        (state, now_iso(), int(post_id)),
+    )
+    db.commit()
+
+
+def latest_qc_report(db, post_id):
+    return db.execute(
+        "SELECT * FROM qc_report WHERE post_id = ? ORDER BY id DESC LIMIT 1",
+        (int(post_id),),
+    ).fetchone()
+
+
+def ensure_source_media(db, row):
+    """Keep one untouched copy so cuts can always be re-run from the original."""
+    current = qc_value(row, "source_media")
+    if current and safe_media_name(current) and (MEDIA_DIR / current).is_file():
+        return MEDIA_DIR / current
+    name = qc_value(row, "media_path")
+    if not safe_media_name(name):
+        return None
+    path = MEDIA_DIR / name
+    if not path.is_file():
+        return None
+    copy_name = secrets.token_hex(8) + path.suffix
+    try:
+        shutil.copyfile(path, MEDIA_DIR / copy_name)
+        os.chmod(MEDIA_DIR / copy_name, 0o600)
+    except OSError as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return None
+    db.execute(
+        "UPDATE post SET source_media = ?, updated_at = ? WHERE id = ?",
+        (copy_name, now_iso(), int(row["id"])),
+    )
+    db.commit()
+    return MEDIA_DIR / copy_name
+
+
+def restore_copy(source, target):
+    try:
+        shutil.copyfile(source, target)
+        os.chmod(target, 0o600)
+        return True
+    except OSError as error:
+        print("prepare:", scrub(error), file=sys.stderr)
+        return False
+
+
+def drop_source_media(db, post_id, name):
+    if not name:
+        return
+    db.execute("UPDATE post SET source_media = '' WHERE id = ?", (int(post_id),))
+    db.commit()
+    rows = db.execute(
+        "SELECT id FROM post WHERE source_media = ?",
+        (str(name),),
+    ).fetchall()
+    if rows:
+        return
+    path = MEDIA_DIR / str(name)
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+    unlink_thumb("media:" + str(name))
+
+
+def clear_source_copy(db, post_id):
+    """A new media file makes the untouched copy stale."""
+    row = db.execute("SELECT source_media FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    name = qc_value(row, "source_media") if row is not None else ""
+    if not name:
+        return
+    db.execute("UPDATE post SET source_media = '' WHERE id = ?", (int(post_id),))
+    db.commit()
+    drop_source_media(db, post_id, name)
 
 
 def prepare_draft(db, post_id, asker=None, progress=None):
@@ -4951,6 +5538,10 @@ def prepare_draft(db, post_id, asker=None, progress=None):
     phases = job_phases("prepare", {"qc_face": face_on, "qc_quiet": quiet_on, "qc_caption": caption_on})
     db.commit()
 
+    source = ensure_source_media(db, row)
+    if source is not None and source != path:
+        restore_copy(source, path)
+
     def tell(step, name, look=None, looks=None):
         if not progress or not step:
             return
@@ -4964,28 +5555,43 @@ def prepare_draft(db, post_id, asker=None, progress=None):
             phases=len(phases),
         )
 
-    qc_note = ""
+    notes = []
+    checks = {}
+    face_report = empty_face_report()
     if face_on:
         def face_progress(step, look=None, looks=None):
             tell(step, "face", look=look, looks=looks)
 
         try:
-            if progress:
-                qc_note = check_reel(path, progress=face_progress) or ""
-            else:
-                qc_note = check_reel(path) or ""
+            face_report = inspect_reel(
+                source or path, progress=face_progress if progress else None,
+                dest=path, post_id=post_id,
+            )
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
-            qc_note = "Could not check the reel. The draft is still usable."
-            tell(qc_note, "face")
-    note = qc_note
+            face_report = empty_face_report()
+            face_report["state"] = "failed"
+            face_report["note"] = "Could not check the reel. The draft is still usable."
+            face_report["reasons"] = [{"code": "unreadable", "text": "The reel could not be checked."}]
+            tell(face_report["note"], "face")
+        if face_report.get("note"):
+            notes.append(face_report["note"])
+        checks["face"] = {
+            "state": face_report.get("state") or "skipped",
+            "note": face_report.get("note") or "",
+            "cuts": face_report.get("cuts") or [],
+            "looks": face_report.get("looks") or {},
+            "jitter": face_report.get("jitter") or 0,
+            "samples": face_report.get("samples") or 0,
+        }
     silence_note = ""
     if quiet_on:
         tell("Checking quiet edges.", "quiet")
         silence_note = trim_edge_silence(path) or ""
         tell(silence_note or "Quiet edges look fine.", "quiet")
-    if silence_note:
-        note = f"{note} {silence_note}".strip()
+        if silence_note:
+            notes.append(silence_note)
+        checks["quiet"] = {"state": "edited" if silence_note else "passed", "note": silence_note}
     hook = ""
     caption = ""
     tags = ""
@@ -5001,16 +5607,25 @@ def prepare_draft(db, post_id, asker=None, progress=None):
     if not frames:
         video_still(path, "media:" + path.name, MEDIA_DIR)
         extra = "Could not grab cover frames. The draft is still usable."
-        note = f"{note} {extra}".strip() if note else extra
+        notes.append(extra)
         tell("Could not grab cover frames.", "frames")
+        report = {
+            "state": "review" if face_report.get("state") in {"", "passed"} else face_report.get("state") or "review",
+            "reasons": list(face_report.get("reasons") or []) + [{"code": "frames", "text": extra}],
+            "checks": checks,
+            "cuts": face_report.get("cuts") or [],
+            "source": "prepare",
+        }
         store_prepare_fields(
-            db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], row["frame_ms"], note,
+            db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], row["frame_ms"],
+            " ".join(notes),
         )
-        return note
+        save_qc_report(db, post_id, report)
+        return " ".join(notes)
     for index, (ms, data) in enumerate(frames):
         write_thumb(f"frame:{post_id}:{index}", data)
     frame_ms = ",".join(str(ms) for ms, _data in frames)
-    if not store_prepare_fields(db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], frame_ms, note):
+    if not store_prepare_fields(db, post_id, row["hook"], row["caption"], row["tags"], row["cover_ms"], frame_ms, " ".join(notes)):
         return "That draft is no longer editable."
     chosen = 0
     tell("Choosing a cover.", "cover")
@@ -5020,8 +5635,26 @@ def prepare_draft(db, post_id, asker=None, progress=None):
         print("prepare:", scrub(error), file=sys.stderr)
         chosen = 0
         extra = "Could not choose a cover. The first frame is used."
-        note = f"{note} {extra}".strip() if note else extra
+        notes.append(extra)
         tell("Could not choose a cover.", "cover")
+    cover_bad = set()
+    if face_on and asker is ollama_chat:
+        cover_bad = review_cover_frames(frames)
+    bad_ms = face_report.get("bad_ms") or []
+
+    def safe_cover(index):
+        if index in cover_bad:
+            return False
+        moment = frames[index][0]
+        return all(abs(moment - int(bad)) > 500 for bad in bad_ms)
+
+    if not safe_cover(chosen):
+        safer = [index for index in range(len(frames)) if safe_cover(index)]
+        if safer:
+            chosen = safer[0]
+            extra = "The cover moved off a frame that looked broken."
+            notes.append(extra)
+            tell(extra, "cover")
     cover_ms = frames[chosen][0]
     cover_bytes = frames[chosen][1]
     fresh = db.execute("SELECT status FROM post WHERE id = ?", (post_id,)).fetchone()
@@ -5049,24 +5682,54 @@ def prepare_draft(db, post_id, asker=None, progress=None):
     except Exception as error:
         print("prepare:", scrub(error), file=sys.stderr)
         extra = "Could not write a caption. The draft is still usable."
-        note = f"{note} {extra}".strip() if note else extra
+        notes.append(extra)
         hook = ""
         caption = ""
         tags = ""
         comment_ask = ""
         tell("Could not write a caption.", "caption")
+    caption_warning = ""
     if caption_on and (hook or caption):
         tell("Checking the caption.", "match")
         try:
             verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
             if not caption_matches(verdict):
-                extra = "The caption may not match this reel."
-                note = f"{note} {extra}".strip() if note else extra
-                tell("The caption may not match this reel.", "match")
+                caption_warning = "The caption may not match this reel."
+                notes.append(caption_warning)
+                tell(caption_warning, "match")
             else:
                 tell("The caption matches.", "match")
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
+    if caption_on and (hook or caption):
+        checks["caption"] = {
+            "state": "warn" if caption_warning else "passed",
+            "note": caption_warning,
+        }
+    state = face_report.get("state") or ""
+    reasons = list(face_report.get("reasons") or [])
+    if caption_warning:
+        if state in {"", "passed"}:
+            state = "review"
+        reasons.append({"code": "caption", "text": caption_warning})
+    if not state:
+        state = "passed"
+    report = {
+        "state": state,
+        "reasons": reasons,
+        "checks": checks,
+        "cuts": face_report.get("cuts") or [],
+        "duration_before": face_report.get("duration_before") or 0,
+        "duration_after": face_report.get("duration_after") or 0,
+        "samples": face_report.get("samples") or 0,
+        "looks": face_report.get("looks") or {},
+        "jitter": face_report.get("jitter") or 0,
+        "source": "prepare",
+        "model": QC_MODEL,
+        "prompt_version": QC_PROMPT_VERSION,
+    }
+    if state == "failed":
+        notes.append("Held by QC: " + qc_summary(report))
     digest = image_dhash(cover_bytes)
     if digest:
         db.execute(
@@ -5081,8 +5744,12 @@ def prepare_draft(db, post_id, asker=None, progress=None):
         write_thumb(f"cover:{post_id}", cover_bytes)
     else:
         cover_ms = fresh["cover_ms"]
+    note = " ".join(bit for bit in notes if bit).strip()
     if not store_prepare_fields(db, post_id, hook, caption, tags, cover_ms, frame_ms, note, comment_ask=comment_ask):
         return "That draft is no longer editable."
+    save_qc_report(db, post_id, report)
+    if source is not None and not report["cuts"] and not silence_note:
+        drop_source_media(db, post_id, qc_value(row, "source_media") or source.name)
     return note or None
 
 
@@ -5137,11 +5804,14 @@ def queue_drafts(db, ids, now=None, account_id=None):
             continue
         seen.add(post_id)
         row = db.execute(
-            "SELECT id, status, publish_at, networks, account_id, workspace_id FROM post WHERE id = ?",
+            "SELECT id, status, publish_at, networks, account_id, workspace_id, qc_state FROM post WHERE id = ?",
             (post_id,),
         ).fetchone()
         if row is None or row["status"] != "draft":
             skipped.append({"id": post_id, "error": "Only a draft can be queued."})
+            continue
+        if (row["qc_state"] or "") == "failed":
+            skipped.append({"id": post_id, "error": "Held by QC. Open the quality report to fix or keep it anyway."})
             continue
         if account_id is not None and int(row["account_id"] or 1) != int(account_id):
             skipped.append({"id": post_id, "error": "Only a draft can be queued."})
@@ -5197,7 +5867,7 @@ def unlink_thumb(key):
         return
 
 
-def remove_draft_files(db, post_id, media_path, frame_ms):
+def remove_draft_files(db, post_id, media_path, frame_ms, source_media=""):
     try:
         delete_media(media_path, db)
     except OSError:
@@ -5205,10 +5875,14 @@ def remove_draft_files(db, post_id, media_path, frame_ms):
     safe = Path(media_path).name if media_path else ""
     if safe_media_name(safe) and not (MEDIA_DIR / safe).is_file():
         unlink_thumb("media:" + safe)
+    if source_media:
+        drop_source_media(db, post_id, source_media)
     unlink_thumb(f"cover:{post_id}")
     parts = [part for part in (frame_ms or "").split(",") if part.strip()]
     for index in range(max(len(parts), 8)):
         unlink_thumb(f"frame:{post_id}:{index}")
+    for index in range(8):
+        unlink_thumb(f"qc:{post_id}:{index}")
 
 
 def delete_drafts(db, ids, account_id=None):
@@ -5224,7 +5898,7 @@ def delete_drafts(db, ids, account_id=None):
             continue
         seen.add(post_id)
         row = db.execute(
-            "SELECT id, status, media_path, frame_ms, account_id FROM post WHERE id = ?",
+            "SELECT id, status, media_path, source_media, frame_ms, account_id FROM post WHERE id = ?",
             (post_id,),
         ).fetchone()
         if row is None or row["status"] != "draft":
@@ -5239,11 +5913,15 @@ def delete_drafts(db, ids, account_id=None):
             continue
         db.execute("DELETE FROM post_variant WHERE post_id = ?", (post_id,))
         db.execute("DELETE FROM delivery WHERE post_id = ?", (post_id,))
-        cleanup.append((post_id, row["media_path"] or "", row["frame_ms"] or ""))
+        db.execute("DELETE FROM qc_report WHERE post_id = ?", (post_id,))
+        cleanup.append((
+            post_id, row["media_path"] or "", row["frame_ms"] or "",
+            qc_value(row, "source_media"),
+        ))
         deleted.append(post_id)
     db.commit()
-    for post_id, media_path, frame_ms in cleanup:
-        remove_draft_files(db, post_id, media_path, frame_ms)
+    for post_id, media_path, frame_ms, source_media in cleanup:
+        remove_draft_files(db, post_id, media_path, frame_ms, source_media)
     return deleted, skipped
 
 
@@ -5287,6 +5965,9 @@ def mark_drafts(db, ids, action, account_id=None):
         row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
         if row is None or row["status"] != "draft":
             skipped.append({"id": post_id, "error": "Only a draft can be marked."})
+            continue
+        if qc_value(row, "qc_state") == "failed":
+            skipped.append({"id": post_id, "error": "Held by QC. Open the quality report to fix or keep it anyway."})
             continue
         if account_id is not None and int(row["account_id"] or 1) != int(account_id):
             skipped.append({"id": post_id, "error": "Only a draft can be marked."})
@@ -5471,9 +6152,12 @@ def start_prepare(count):
         return False
     account_id = None
     try:
-        wanted = 14 if int(count) == 14 else 7
+        wanted = int(count)
     except (TypeError, ValueError):
         wanted = 7
+    if wanted <= 0:
+        wanted = 7
+    wanted = max(1, min(wanted, 999))
     try:
         with db_session() as db:
             account_id = selected_account_id(db)
@@ -5583,7 +6267,10 @@ def run_prepare_job(count, account_id=None):
         except Exception:
             pass
     finally:
-        PREPARE_LOCK.release()
+        try:
+            PREPARE_LOCK.release()
+        except RuntimeError:
+            pass
 
 
 def queued_video_open(row, margin=None):
@@ -5598,7 +6285,7 @@ def queued_video_open(row, margin=None):
 
 
 def recheck_queued_post(db, post_id, asker=None, progress=None):
-    """Run the Page's quality checks on one queued video. Caption, cover, time, and status stay."""
+    """Run the Page's quality checks on one queued video. Caption, cover, and time stay."""
     asker = asker or ollama_chat
     row = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
     owner = row["account_id"] if row and row["account_id"] else 1
@@ -5637,54 +6324,76 @@ def recheck_queued_post(db, post_id, asker=None, progress=None):
         )
         db.commit()
         return "checked", note
+    source = ensure_source_media(db, row)
+    if source is not None and source != path:
+        restore_copy(source, path)
     notes = []
+    checks = {}
+    duplicate = False
     if qc_enabled(db, "qc_duplicate", owner):
         tell("Checking for a duplicate reel.", "duplicate")
         digest = reel_frame_hash(path)
         if digest and reel_hash_taken(db, owner, digest, except_id=row["id"]):
+            duplicate = True
             notes.append("Duplicate reel.")
             tell("Duplicate reel.", "duplicate")
         else:
             tell("Not a duplicate.", "duplicate")
+        checks["duplicate"] = {"state": "warn" if duplicate else "passed"}
     fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
     if not queued_video_open(fresh):
         tell("That reel is already due.")
         return "skipped", "That reel is already due."
+    face_report = empty_face_report()
     if qc_enabled(db, "qc_face", owner):
         def face_progress(step, look=None, looks=None):
             tell(step, "face", look=look, looks=looks)
 
         try:
-            if progress:
-                face_note = check_reel(path, progress=face_progress) or ""
-            else:
-                face_note = check_reel(path) or ""
+            face_report = inspect_reel(
+                source or path, progress=face_progress if progress else None,
+                dest=path, post_id=post_id,
+            )
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
-            face_note = "Could not check the reel. The draft is still usable."
-            tell(face_note, "face")
-        if face_note:
-            notes.append(face_note)
+            face_report = empty_face_report()
+            face_report["state"] = "review"
+            face_report["note"] = "Could not check the reel. The draft is still usable."
+            face_report["reasons"] = [{"code": "unreadable", "text": "The reel could not be checked."}]
+            tell(face_report["note"], "face")
+        if face_report.get("note"):
+            notes.append(face_report["note"])
+        checks["face"] = {
+            "state": face_report.get("state") or "skipped",
+            "note": face_report.get("note") or "",
+            "cuts": face_report.get("cuts") or [],
+            "looks": face_report.get("looks") or {},
+            "jitter": face_report.get("jitter") or 0,
+            "samples": face_report.get("samples") or 0,
+        }
     fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
     if not queued_video_open(fresh):
         tell("That reel is already due.")
         return "skipped", "That reel is already due."
+    silence_note = ""
     if qc_enabled(db, "qc_quiet", owner):
         tell("Checking quiet edges.", "quiet")
         try:
-            quiet_note = trim_edge_silence(path) or ""
+            silence_note = trim_edge_silence(path) or ""
         except Exception as error:
             print("prepare:", scrub(error), file=sys.stderr)
-            quiet_note = ""
-        tell(quiet_note or "Quiet edges look fine.", "quiet")
-        if quiet_note:
-            notes.append(quiet_note)
+            silence_note = ""
+        tell(silence_note or "Quiet edges look fine.", "quiet")
+        if silence_note:
+            notes.append(silence_note)
+        checks["quiet"] = {"state": "edited" if silence_note else "passed", "note": silence_note}
     fresh = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
     if not queued_video_open(fresh):
         tell("That reel is already due.")
         return "skipped", "That reel is already due."
     hook = fresh["hook"] or ""
     caption = fresh["caption"] or ""
+    caption_warning = ""
     if "match" in phases and (hook.strip() or caption.strip()):
         tell("Checking the caption.", "match")
         try:
@@ -5696,27 +6405,328 @@ def recheck_queued_post(db, post_id, asker=None, progress=None):
             try:
                 verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
                 if not caption_matches(verdict):
-                    notes.append("The caption may not match this reel.")
-                    tell("The caption may not match this reel.", "match")
+                    caption_warning = "The caption may not match this reel."
+                    notes.append(caption_warning)
+                    tell(caption_warning, "match")
                 else:
                     tell("The caption matches.", "match")
             except Exception as error:
                 print("prepare:", scrub(error), file=sys.stderr)
         else:
             tell("Could not check the caption.", "match")
-    note = " ".join(bit for bit in notes if bit).strip()
+    if "match" in phases:
+        checks["caption"] = {"state": "warn" if caption_warning else "passed", "note": caption_warning}
+    state = face_report.get("state") or ""
+    reasons = list(face_report.get("reasons") or [])
+    if duplicate:
+        if state in {"", "passed"}:
+            state = "review"
+        reasons.append({"code": "duplicate", "text": "This reel was already posted before."})
+    if caption_warning:
+        if state in {"", "passed"}:
+            state = "review"
+        reasons.append({"code": "caption", "text": caption_warning})
+    if not state:
+        state = "passed"
+    report = {
+        "state": state,
+        "reasons": reasons,
+        "checks": checks,
+        "cuts": face_report.get("cuts") or [],
+        "duration_before": face_report.get("duration_before") or 0,
+        "duration_after": face_report.get("duration_after") or 0,
+        "samples": face_report.get("samples") or 0,
+        "looks": face_report.get("looks") or {},
+        "jitter": face_report.get("jitter") or 0,
+        "source": "recheck",
+        "model": QC_MODEL,
+        "prompt_version": QC_PROMPT_VERSION,
+    }
     digest = reel_frame_hash(path)
+    note = " ".join(bit for bit in notes if bit).strip()
+    if state == "failed":
+        summary = qc_summary(report)
+        held_note = f"{note} Held by QC: {summary}".strip()
+        cursor = db.execute(
+            """
+            UPDATE post SET status = 'draft', prepare_note = ?, qc_state = 'failed',
+                   frame_hash = COALESCE(NULLIF(?, ''), frame_hash), updated_at = ?
+            WHERE id = ? AND status = 'queued'
+            """,
+            (held_note, digest or "", now_iso(), int(post_id)),
+        )
+        db.commit()
+        if cursor.rowcount != 1:
+            return "skipped", "That reel is already due."
+        db.execute(
+            """
+            UPDATE delivery SET status = 'cancelled', error = ?, updated_at = ?
+            WHERE post_id = ? AND status IN ('queued', 'retry', 'failed')
+            """,
+            (scrub("Held by the quality check."), now_iso(), int(post_id)),
+        )
+        db.commit()
+        save_qc_report(db, post_id, report)
+        if source is not None and not report["cuts"] and not silence_note:
+            drop_source_media(db, post_id, qc_value(row, "source_media") or source.name)
+        tell(held_note)
+        return "held", held_note
+    if note:
+        notes = [note]
     cursor = db.execute(
         """
-        UPDATE post SET prepare_note = ?, frame_hash = COALESCE(NULLIF(?, ''), frame_hash), updated_at = ?
+        UPDATE post SET prepare_note = ?, qc_state = ?, frame_hash = COALESCE(NULLIF(?, ''), frame_hash), updated_at = ?
         WHERE id = ? AND status = 'queued'
         """,
-        (note, digest or "", now_iso(), int(post_id)),
+        (note, state, digest or "", now_iso(), int(post_id)),
     )
     db.commit()
     if cursor.rowcount != 1:
         return "skipped", "That reel is already due."
+    save_qc_report(db, post_id, report)
+    if source is not None and not report["cuts"] and not silence_note:
+        drop_source_media(db, post_id, qc_value(row, "source_media") or source.name)
     return "checked", note
+
+
+def check_draft_post(db, post_id, asker=None, progress=None):
+    """Run the Page's quality checks on one draft, without touching its caption or cover."""
+    asker = asker or ollama_chat
+    row = db.execute("SELECT * FROM post WHERE id = ?", (int(post_id),)).fetchone()
+    if row is None or row["status"] != "draft":
+        return "skipped", "That reel is no longer a draft."
+    owner = row["account_id"] if row["account_id"] else 1
+    phases = job_phases("recheck", qc_choices(db, owner))
+    hook = row["hook"] or ""
+    caption = row["caption"] or ""
+    if "match" in phases and not (hook.strip() or caption.strip()):
+        phases = [name for name in phases if name != "match"]
+    if not safe_media_name(row["media_path"]):
+        return "skipped", "No video to check."
+    path = MEDIA_DIR / row["media_path"]
+    if not path.is_file():
+        note = "The video file is missing."
+        db.execute(
+            "UPDATE post SET prepare_note = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
+            (note, now_iso(), int(post_id)),
+        )
+        db.commit()
+        return "checked", note
+
+    def tell(step, name="", look=None, looks=None):
+        if not progress or not step:
+            return
+        phase = phases.index(name) if name and name in phases else None
+        progress(
+            step, phase=phase, phase_name=name if phase is not None else "",
+            look=look, looks=looks, phases=len(phases),
+        )
+
+    source = ensure_source_media(db, row)
+    if source is not None and source != path:
+        restore_copy(source, path)
+    notes = []
+    checks = {}
+    duplicate = False
+    if qc_enabled(db, "qc_duplicate", owner):
+        tell("Checking for a duplicate reel.", "duplicate")
+        digest = reel_frame_hash(path)
+        if digest and reel_hash_taken(db, owner, digest, except_id=row["id"]):
+            duplicate = True
+            notes.append("Duplicate reel.")
+            tell("Duplicate reel.", "duplicate")
+        else:
+            tell("Not a duplicate.", "duplicate")
+        checks["duplicate"] = {"state": "warn" if duplicate else "passed"}
+    face_report = empty_face_report()
+    if qc_enabled(db, "qc_face", owner):
+        def face_progress(step, look=None, looks=None):
+            tell(step, "face", look=look, looks=looks)
+
+        try:
+            face_report = inspect_reel(
+                source or path, progress=face_progress if progress else None,
+                dest=path, post_id=post_id,
+            )
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+            face_report = empty_face_report()
+            face_report["state"] = "review"
+            face_report["reasons"] = [{"code": "unreadable", "text": "The reel could not be checked."}]
+        if face_report.get("note"):
+            notes.append(face_report["note"])
+        checks["face"] = {
+            "state": face_report.get("state") or "skipped",
+            "note": face_report.get("note") or "",
+            "cuts": face_report.get("cuts") or [],
+            "looks": face_report.get("looks") or {},
+            "jitter": face_report.get("jitter") or 0,
+            "samples": face_report.get("samples") or 0,
+        }
+    silence_note = ""
+    if qc_enabled(db, "qc_quiet", owner):
+        tell("Checking quiet edges.", "quiet")
+        try:
+            silence_note = trim_edge_silence(path) or ""
+        except Exception as error:
+            print("prepare:", scrub(error), file=sys.stderr)
+        tell(silence_note or "Quiet edges look fine.", "quiet")
+        if silence_note:
+            notes.append(silence_note)
+        checks["quiet"] = {"state": "edited" if silence_note else "passed", "note": silence_note}
+    caption_warning = ""
+    if "match" in phases:
+        tell("Checking the caption.", "match")
+        try:
+            frames = grab_frames(path)
+        except (OSError, subprocess.SubprocessError):
+            frames = []
+        if frames:
+            try:
+                verdict = asker(match_prompt(hook, caption), [data for _ms, data in frames])
+                if not caption_matches(verdict):
+                    caption_warning = "The caption may not match this reel."
+                    notes.append(caption_warning)
+                    tell(caption_warning, "match")
+                else:
+                    tell("The caption matches.", "match")
+            except Exception as error:
+                print("prepare:", scrub(error), file=sys.stderr)
+        checks["caption"] = {"state": "warn" if caption_warning else "passed", "note": caption_warning}
+    state = face_report.get("state") or ""
+    reasons = list(face_report.get("reasons") or [])
+    if duplicate:
+        if state in {"", "passed"}:
+            state = "review"
+        reasons.append({"code": "duplicate", "text": "This reel was already posted before."})
+    if caption_warning:
+        if state in {"", "passed"}:
+            state = "review"
+        reasons.append({"code": "caption", "text": caption_warning})
+    if not state:
+        state = "passed"
+    report = {
+        "state": state,
+        "reasons": reasons,
+        "checks": checks,
+        "cuts": face_report.get("cuts") or [],
+        "duration_before": face_report.get("duration_before") or 0,
+        "duration_after": face_report.get("duration_after") or 0,
+        "samples": face_report.get("samples") or 0,
+        "looks": face_report.get("looks") or {},
+        "jitter": face_report.get("jitter") or 0,
+        "source": "draft-check",
+        "model": QC_MODEL,
+        "prompt_version": QC_PROMPT_VERSION,
+    }
+    digest = reel_frame_hash(path)
+    note = " ".join(bit for bit in notes if bit).strip()
+    if state == "failed":
+        note = f"{note} Held by QC: {qc_summary(report)}".strip()
+    cursor = db.execute(
+        """
+        UPDATE post SET prepare_note = ?, qc_state = ?, frame_hash = COALESCE(NULLIF(?, ''), frame_hash), updated_at = ?
+        WHERE id = ? AND status = 'draft'
+        """,
+        (note, state, digest or "", now_iso(), int(post_id)),
+    )
+    db.commit()
+    if cursor.rowcount != 1:
+        return "skipped", "That reel is no longer a draft."
+    save_qc_report(db, post_id, report)
+    if source is not None and not report["cuts"] and not silence_note:
+        drop_source_media(db, post_id, qc_value(row, "source_media") or source.name)
+    return ("held" if state == "failed" else "checked"), note
+
+
+def start_draft_check(post_id, account_id=None):
+    """Check one held or edited draft again in the background."""
+    if not PREPARE_LOCK.acquire(blocking=False):
+        return False
+    name = "Draft"
+    try:
+        with db_session() as db:
+            row = db.execute(
+                "SELECT id, source_name, account_id FROM post WHERE id = ? AND status = 'draft'",
+                (int(post_id),),
+            ).fetchone()
+            if row is None:
+                PREPARE_LOCK.release()
+                return False
+            account = account_id or row["account_id"]
+            name = row["source_name"] or "Draft"
+            set_prepare_status(db, {
+                "stage": "recheck",
+                "kind": "draft",
+                "file": name,
+                "done": 0,
+                "total": 1,
+                "when": "",
+                "created": [],
+                "skipped": [],
+                **progress_fields("Starting this reel.", len(job_phases("recheck", qc_choices(db, account)))),
+            }, account)
+        thread = threading.Thread(
+            target=run_draft_check_job,
+            args=(int(post_id), account, name),
+            name="personal-poster-draft-check",
+            daemon=True,
+        )
+        thread.start()
+    except Exception:
+        try:
+            with db_session() as db:
+                set_prepare_status(db, {
+                    "stage": "done",
+                    "kind": "draft",
+                    "file": name,
+                    "done": 0,
+                    "total": 1,
+                    "created": [],
+                    "skipped": [{"file": name, "error": "The check stopped. Run it again."}],
+                }, account_id)
+        except Exception:
+            pass
+        PREPARE_LOCK.release()
+        raise
+    return True
+
+
+def run_draft_check_job(post_id, account_id=None, name="Draft"):
+    try:
+        with db_session() as db:
+            def tell(step, phase=None, phase_name="", look=None, looks=None, phases=None):
+                try:
+                    note_progress(
+                        db, account_id, step,
+                        phase=phase, phase_name=phase_name, look=look, looks=looks, phases=phases,
+                    )
+                except Exception as error:
+                    print("prepare:", scrub(error), file=sys.stderr)
+
+            try:
+                outcome, note = check_draft_post(db, post_id, progress=tell)
+            except Exception as error:
+                print("prepare:", scrub(error), file=sys.stderr)
+                outcome, note = "skipped", "Could not check the reel."
+            skipped = []
+            if outcome in {"held", "skipped"} or note:
+                skipped.append({"file": name, "error": note})
+            set_prepare_status(db, {
+                "stage": "done",
+                "kind": "draft",
+                "file": name,
+                "done": 1,
+                "total": 1,
+                "when": "",
+                "created": [],
+                "skipped": skipped,
+            }, account_id)
+    finally:
+        try:
+            PREPARE_LOCK.release()
+        except RuntimeError:
+            pass
 
 
 def scheduled_video_ids(db, account_id):
@@ -5845,7 +6855,10 @@ def run_recheck_job(account_id=None):
         except Exception:
             pass
     finally:
-        PREPARE_LOCK.release()
+        try:
+            PREPARE_LOCK.release()
+        except RuntimeError:
+            pass
 
 
 def clear_stale_prepare():
@@ -6689,65 +7702,77 @@ SHELL_CSS = r"""
   /* ============ design tokens ============ */
   :root {
     color-scheme: light;
-    --ink: #16131F;
-    --ink-2: #241F33;
-    --body: #393347;
-    --muted: #6E6880;
-    --muted-2: #8B859C;
-    --line: #EAE8F1;
-    --line-strong: #D6D2E2;
-    --control-border: #B7B1C6;
-    --bg: #F6F6F9;
+    --ink: #16181D;
+    --ink-2: #2B2E36;
+    --on-ink: #FFFFFF;
+    --body: #2B2E36;
+    --muted: #5C6170;
+    --muted-2: #676C7A;
+    --line: #E3E5EA;
+    --line-strong: #D3D6DD;
+    --control-border: #C3C7CF;
+    --bg: #F3F4F6;
     --card: #FFFFFF;
-    --surface-2: #FBFAFE;
-    --surface-3: #F1EFF7;
-    --primary: #5B4CF5;
-    --primary-hover: #4A3BE0;
-    --primary-soft: #EEECFF;
-    --primary-ring: rgba(91, 76, 245, .26);
-    --spark: #DFFF4F;
-    --lime: var(--spark);
-    --both: var(--primary);
+    --surface-2: #F8F9FA;
+    --surface-3: #ECEEF1;
+    --primary: #16181D;
+    --primary-hover: #2E323B;
+    --primary-soft: #ECEEF1;
+    --primary-ring: rgba(22, 24, 29, .22);
+    --marigold: #F2A007;
+    --marigold-soft: #FDF0CF;
+    --spark: var(--marigold);
+    --lime: var(--marigold);
+    --both: var(--ink);
     --fb: #1877F2;
     --ig: #E1306C;
-    --ok: #0E9F6E;  --ok-bg: #E6F7F1;
-    --warn: #B45309; --warn-bg: #FEF3C7;
-    --err: #DC2626; --err-bg: #FEE2E2;
-    --info: #2563EB; --info-bg: #EFF6FF;
-    --draft: #7C3AED; --draft-bg: #F3E8FF;
-    --good: #8CC63F; --good-2: #DDF2B8;
-    --pink: #F7D7EA; --pink-strong: #E56AA4;
-    --r-xs: 6px; --r-sm: 10px; --r-md: 14px; --r-lg: 18px; --r-xl: 24px; --r-full: 999px;
-    --sh-1: 0 1px 2px rgba(22, 19, 31, .04), 0 1px 3px rgba(22, 19, 31, .03);
-    --sh-2: 0 4px 12px rgba(22, 19, 31, .05), 0 1px 3px rgba(22, 19, 31, .03);
-    --sh-3: 0 18px 44px rgba(22, 19, 31, .10), 0 4px 12px rgba(22, 19, 31, .05);
+    --ok: #1F7A4D;  --ok-bg: #E6F3EC;
+    --warn: #8A5300; --warn-bg: #FDF0CF;
+    --err: #C8331F; --err-bg: #FBEAE7;
+    --info: #2B5FA8; --info-bg: #EAF0F8;
+    --draft: #5C6170; --draft-bg: #ECEEF1;
+    --good: #1F7A4D; --good-2: #E6F3EC;
+    --pink: #F6E3EA; --pink-strong: #C2416F;
+    --r-xs: 8px; --r-sm: 8px; --r-md: 12px; --r-lg: 12px; --r-xl: 12px; --r-full: 999px;
+    --sh-1: none;
+    --sh-2: none;
+    --sh-3: 0 18px 44px rgba(22, 24, 29, .14), 0 2px 6px rgba(22, 24, 29, .06);
     --ease: 160ms cubic-bezier(.2, 0, 0, 1);
-    --font: "Inter", "Inter var", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font: "Anek Latin", "Anek Devanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Devanagari", sans-serif;
   }
   @font-face {
-    font-family: "Inter";
+    font-family: "Anek Latin";
     font-style: normal;
-    font-weight: 100 900;
+    font-weight: 400 700;
+    font-stretch: 75% 100%;
     font-display: swap;
-    src: url("/fonts/inter-var.woff2") format("woff2");
+    src: url("/fonts/anek-latin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Anek Devanagari";
+    font-style: normal;
+    font-weight: 400 700;
+    font-stretch: 75% 100%;
+    font-display: swap;
+    src: url("/fonts/anek-devanagari.woff2") format("woff2");
+    unicode-range: U+0900-097F, U+1CD0-1CF9, U+200C-200D, U+20F0, U+25CC, U+A830-A839, U+A8E0-A8FF;
   }
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
   body {
     margin: 0;
     background: var(--bg);
-    background-image: radial-gradient(900px 300px at 62% -180px, rgba(91, 76, 245, .06), transparent 70%);
     color: var(--ink);
-    font: 450 14px/1.5 var(--font);
+    font: 400 15px/1.5 var(--font);
+    font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
-  ::selection { background: var(--primary-soft); color: var(--primary); }
+  ::selection { background: var(--marigold-soft); color: var(--ink); }
   a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible,
   select:focus-visible, summary:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 3px var(--primary-ring);
-    border-radius: var(--r-sm);
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
   }
   a { color: inherit; }
   svg { flex: none; }
@@ -6765,36 +7790,36 @@ SHELL_CSS = r"""
   .brand {
     display: inline-flex; align-items: center; gap: 10px;
     color: var(--ink); text-decoration: none;
-    font-weight: 650; font-size: 15px; letter-spacing: -0.02em;
+    font-weight: 600; font-size: 15px; letter-spacing: -0.02em;
     white-space: nowrap;
   }
   .brand i {
-    width: 30px; height: 30px; border-radius: 9px;
+    width: 30px; height: 30px; border-radius: var(--r-sm);
     background: var(--ink);
     display: inline-block; position: relative; flex: none;
-    box-shadow: 0 1px 2px rgba(22, 19, 31, .25);
+    box-shadow: none;
   }
   .brand i::after {
     content: ""; position: absolute; left: 9px; top: 9px;
-    width: 11px; height: 11px; border-radius: 4px; background: var(--spark);
+    width: 11px; height: 11px; border-radius: var(--r-sm); background: var(--spark);
   }
   .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
   .ws-switch { display: flex; align-items: center; gap: 8px; }
   .ws-avatar {
-    width: 28px; height: 28px; border-radius: 9px;
-    background: linear-gradient(135deg, #A79DFB, #5B4CF5);
-    color: #fff; display: grid; place-items: center;
-    font-size: 10px; font-weight: 700; flex: none;
+    width: 28px; height: 28px; border-radius: var(--r-sm);
+    background: var(--ink);
+    color: var(--on-ink); display: grid; place-items: center;
+    font-size: 12px; font-weight: 600; flex: none;
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .22);
   }
   .account-switch { display: flex; align-items: center; gap: 8px; margin: 0; }
   .account-switch select {
     max-width: 15rem; height: 36px;
-    background: #fff; color: var(--ink);
+    background: var(--card); color: var(--ink);
     border: 1px solid var(--line-strong);
-    border-radius: 10px;
+    border-radius: var(--r-sm);
     padding: 0 30px 0 12px;
-    font: 550 12.5px var(--font);
+    font: 600 13px var(--font);
     appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%236E6880' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
@@ -6810,33 +7835,33 @@ SHELL_CSS = r"""
   /* ============ buttons ============ */
   button, .create {
     height: 34px; padding: 0 13px;
-    background: var(--primary); color: #fff;
+    background: var(--primary); color: var(--on-ink);
     border: 1px solid transparent; border-radius: var(--r-sm);
-    font: 600 12.5px var(--font);
+    font: 600 13px var(--font);
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
     cursor: pointer; text-decoration: none; white-space: nowrap; flex: none;
-    box-shadow: 0 1px 2px rgba(91, 76, 245, .32);
+    box-shadow: none;
     transition: background-color var(--ease), border-color var(--ease), color var(--ease),
                 box-shadow var(--ease), transform var(--ease);
   }
-  button:hover, .create:hover { background: var(--primary-hover); color: #fff; transform: translateY(-1px); box-shadow: 0 5px 14px rgba(91, 76, 245, .28); }
+  button:hover, .create:hover { background: var(--primary-hover); color: var(--on-ink);  box-shadow: none; }
   button:active, .create:active { transform: translateY(0); }
   button:disabled, .connect-btn:disabled { opacity: .5; cursor: not-allowed; transform: none; box-shadow: none; }
   button.quiet, button.pill, a.pill {
     height: 30px; padding: 0 11px;
-    background: #fff; color: var(--ink);
+    background: var(--card); color: var(--ink);
     border: 1px solid var(--line-strong); border-radius: var(--r-full);
-    font: 600 12px var(--font);
+    font: 600 13px var(--font);
     box-shadow: none;
   }
   button.pill:hover, a.pill:hover, .quiet:hover {
     background: var(--surface-2); border-color: var(--muted-2); color: var(--ink);
     transform: none; box-shadow: none;
   }
-  a.pill.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+  a.pill.on { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
   a.pill.on:hover { background: var(--ink-2); }
   button.danger {
-    background: #fff; color: var(--err);
+    background: var(--card); color: var(--err);
     border: 1px solid #F3C2C2; border-radius: var(--r-full);
     box-shadow: none;
   }
@@ -6850,19 +7875,18 @@ SHELL_CSS = r"""
     height: calc(100vh - 62px);
     padding: 18px 14px 16px;
     display: flex; flex-direction: column;
-    background: #fff; border-right: 1px solid var(--line);
+    background: var(--card); border-right: 1px solid var(--line);
   }
   .rail-label {
     display: block; padding: 0 10px; margin: 0 0 7px;
-    font-size: 10.5px; font-weight: 650; letter-spacing: .09em;
-    text-transform: uppercase; color: var(--muted-2);
+    font-size: 12px; font-weight: 600; color: var(--muted-2);
   }
   .rail-label + .rail-label, .sidenav .rail-label { margin-top: 14px; }
   .sidenav { display: flex; flex-direction: column; gap: 2px; }
   .sidenav a {
     display: flex; align-items: center; gap: 10px;
     height: 38px; padding: 0 10px; border-radius: var(--r-sm);
-    color: var(--muted); font-weight: 550; font-size: 13.5px;
+    color: var(--muted); font-weight: 600; font-size: 13px;
     text-decoration: none;
     transition: background-color var(--ease), color var(--ease);
   }
@@ -6872,8 +7896,8 @@ SHELL_CSS = r"""
   .rail-foot { margin-top: auto; }
   .rail-note {
     margin: 0; padding: 10px 11px;
-    background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px;
-    color: var(--muted-2); font-size: 10.5px; line-height: 1.5;
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md);
+    color: var(--muted-2); font-size: 12px; line-height: 1.5;
     display: flex; gap: 9px; align-items: flex-start;
   }
   .rail-note::before {
@@ -6882,19 +7906,19 @@ SHELL_CSS = r"""
     box-shadow: 0 0 0 3px var(--ok-bg);
   }
   main { width: min(1240px, calc(100% - 3rem)); margin: 0 auto; padding: 26px 0 64px; }
-  h1 { margin: 0; font-size: 30px; line-height: 1.2; font-weight: 650; letter-spacing: -0.028em; }
-  h2 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -0.012em; }
-  h3 { margin: 12px 0 8px; font-size: 14px; font-weight: 600; }
+  h1 { margin: 0; font-size: 36px; line-height: 1.2; font-weight: 600; letter-spacing: -0.028em; }
+  h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.012em; }
+  h3 { margin: 12px 0 8px; font-size: 15px; font-weight: 600; }
   .page-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 18px; }
   .page-head h1 + p, .page-head h1 + .hint, .page-head h1 + .muted { margin: 6px 0 0; }
-  .page-head .sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin: 6px 0 0; font-size: 12.5px; color: var(--muted); }
+  .page-head .sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin: 6px 0 0; font-size: 13px; color: var(--muted); }
   .page-head .sub .sep { color: var(--line-strong); }
   .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 18px; }
   .filter-row .network-strip { margin-top: 0; }
-  .status-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 11.5px; color: var(--muted-2); margin: 8px 0 0; }
-  .status-line p { margin: 0; font-size: 11.5px; }
-  .status-line .muted, .status-line .hint { color: var(--muted-2); font-size: 11.5px; }
-  .status-line .warn { display: inline-flex; margin: 0; padding: 2px 8px; font-size: 11px; border-radius: var(--r-full); background: var(--warn-bg); border-color: #FDE68A; color: var(--warn); }
+  .status-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted-2); margin: 8px 0 0; }
+  .status-line p { margin: 0; font-size: 13px; }
+  .status-line .muted, .status-line .hint { color: var(--muted-2); font-size: 13px; }
+  .status-line .warn { display: inline-flex; margin: 0; padding: 2px 8px; font-size: 12px; border-radius: var(--r-full); background: var(--warn-bg); border-color: #FDE68A; color: var(--warn); }
   .status-line p:first-child::before {
     content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
     background: var(--ok); margin-right: 6px; vertical-align: 1px;
@@ -6903,13 +7927,13 @@ SHELL_CSS = r"""
   .status-line p.warn::before { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
   .head-actions { display: flex; gap: 8px; align-items: center; flex: none; padding-top: 4px; }
   .muted { color: var(--muted); }
-  .hint { color: var(--muted); font-size: 12.5px; }
+  .hint { color: var(--muted); font-size: 13px; }
   p.muted, p.hint { line-height: 1.55; }
 
   /* banners + progress */
   .error, .warn {
-    display: block; border-radius: 12px; padding: 10px 13px; margin: 0 0 14px;
-    font-size: 12.5px; overflow-wrap: anywhere; border: 1px solid;
+    display: block; border-radius: var(--r-md); padding: 10px 13px; margin: 0 0 14px;
+    font-size: 13px; overflow-wrap: anywhere; border: 1px solid;
   }
   .error { background: var(--err-bg); border-color: #F5C2C2; color: #7F1D1D; }
   .warn { background: var(--warn-bg); border-color: #FDE68A; color: #78350F; }
@@ -6918,7 +7942,7 @@ SHELL_CSS = r"""
   .progress-step { margin-top: 5px; }
   .progress-bar { height: 7px; margin-top: 10px; background: var(--surface-3); border-radius: var(--r-full); overflow: hidden; }
   .progress-bar span { display: block; height: 100%; background: var(--primary); border-radius: var(--r-full); }
-  .progress-log { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+  .progress-log { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
   .progress-log li { margin: 2px 0; }
 
   /* ============ cards / panels ============ */
@@ -6939,11 +7963,11 @@ SHELL_CSS = r"""
   .panel.youtube { border-left: 3px solid #FF0033; }
   .tool-fold {
     border: 1px solid var(--line); border-radius: var(--r-md);
-    background: #fff; margin: 0 0 10px; padding: 2px 14px 4px;
+    background: var(--card); margin: 0 0 10px; padding: 2px 14px 4px;
   }
-  .tool-fold > summary { cursor: pointer; font-weight: 600; font-size: 13.5px; padding: 10px 0; list-style: none; }
+  .tool-fold > summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 10px 0; list-style: none; }
   .tool-fold > summary::-webkit-details-marker { display: none; }
-  .tool-fold > summary::after { content: "+"; margin-left: auto; color: var(--muted-2); font-weight: 450; float: right; }
+  .tool-fold > summary::after { content: "+"; margin-left: auto; color: var(--muted-2); font-weight: 400; float: right; }
   .tool-fold[open] > summary { border-bottom: 1px solid var(--line); margin-bottom: 8px; }
   .tool-fold[open] > summary::after { content: "–"; }
   .tool-fold .panel { border: 0; box-shadow: none; padding: 0 0 8px; margin: 0; background: transparent; }
@@ -6951,17 +7975,17 @@ SHELL_CSS = r"""
   .settings-fold { margin: 0 0 14px; }
   .settings-fold > summary {
     cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted);
-    padding: 10px 13px; border: 1px solid var(--line); border-radius: 12px; background: #fff;
+    padding: 10px 13px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card);
     list-style: none; transition: border-color var(--ease), color var(--ease);
   }
   .settings-fold > summary:hover { border-color: var(--muted-2); color: var(--ink); }
   .settings-fold > summary::-webkit-details-marker { display: none; }
   .settings-fold > summary::before { content: "▸ "; color: var(--muted-2); }
   .settings-fold[open] > summary::before { content: "▾ "; }
-  .settings-fold[open] > summary { border-radius: 12px 12px 0 0; border-bottom: 0; }
+  .settings-fold[open] > summary { border-radius: var(--r-md) var(--r-md) 0 0; border-bottom: 0; }
   .settings-fold .settings-body {
-    border: 1px solid var(--line); border-top: 0; border-radius: 0 0 12px 12px;
-    background: #fff; padding: 4px 14px 14px;
+    border: 1px solid var(--line); border-top: 0; border-radius: 0 0 var(--r-md) var(--r-md);
+    background: var(--card); padding: 4px 14px 14px;
   }
   .settings-fold .settings-body > .panel { border: 0; box-shadow: none; padding: 0 0 8px; margin: 0; }
 
@@ -6971,62 +7995,62 @@ SHELL_CSS = r"""
   .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
   .kpi {
     position: relative;
-    background: #fff; border: 1px solid var(--line); border-radius: var(--r-md);
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
     padding: 13px 14px 12px; min-height: 92px;
     display: flex; flex-direction: column; gap: 4px;
     transition: box-shadow var(--ease), border-color var(--ease), transform var(--ease);
   }
   .kpi .badge {
     position: absolute; top: 12px; right: 12px;
-    width: 20px; height: 20px; font-size: 9px;
-    color: #fff; letter-spacing: 0; text-transform: none;
+    width: 20px; height: 20px; font-size: 12px;
+    color: var(--on-ink); letter-spacing: 0; text-transform: none;
   }
   .kpi > span:not(.badge) { padding-right: 24px; }
   .kpi .badge svg { width: 11px; height: 11px; }
-  .kpi:hover { box-shadow: var(--sh-2); border-color: var(--line-strong); transform: translateY(-1px); }
-  .kpi span { color: var(--muted-2); font-size: 10.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
-  .kpi strong { margin-top: auto; font-size: 26px; line-height: 1.15; font-weight: 650; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+  .kpi:hover { box-shadow: var(--sh-2); border-color: var(--line-strong);  }
+  .kpi span { color: var(--muted-2); font-size: 12px; font-weight: 600; }
+  .kpi strong { margin-top: auto; font-size: 24px; line-height: 1.15; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
   .kpi em {
     display: inline-flex; align-items: center; gap: 4px;
     width: fit-content; margin-top: 6px; padding: 3px 8px;
     border-radius: var(--r-full);
-    font-style: normal; font-size: 10.5px; font-weight: 650;
+    font-style: normal; font-size: 12px; font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--muted-2); background: var(--surface-3);
   }
   .kpi em.up { color: var(--ok); background: var(--ok-bg); }
   .kpi em.down { color: var(--err); background: var(--err-bg); }
-  .kpi em.up::before { content: "↑"; font-weight: 700; }
-  .kpi em.down::before { content: "↓"; font-weight: 700; }
-  .kpi em.none { color: var(--muted-2); background: var(--surface-3); font-weight: 550; }
+  .kpi em.up::before { content: "↑"; font-weight: 600; }
+  .kpi em.down::before { content: "↓"; font-weight: 600; }
+  .kpi em.none { color: var(--muted-2); background: var(--surface-3); font-weight: 600; }
 
   /* ============ network strip (segmented filter) ============ */
   .network-strip {
     display: inline-flex; flex-wrap: wrap; gap: 3px;
-    background: var(--surface-3); border-radius: 12px; padding: 3px;
+    background: var(--surface-3); border-radius: var(--r-md); padding: 3px;
     margin-top: 14px;
   }
   .network-strip a {
     display: inline-flex; align-items: center; gap: 6px;
     border: 0; background: transparent; color: var(--muted);
-    border-radius: 9px; padding: 6px 11px;
-    font-weight: 550; font-size: 12.5px; text-decoration: none;
+    border-radius: var(--r-sm); padding: 6px 11px;
+    font-weight: 600; font-size: 13px; text-decoration: none;
     transition: background-color var(--ease), color var(--ease), box-shadow var(--ease);
   }
   .network-strip a:hover { color: var(--ink); }
-  .network-strip a.on { background: #fff; color: var(--ink); font-weight: 600; box-shadow: var(--sh-1); }
+  .network-strip a.on { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: var(--sh-1); }
   .network-strip .badge { width: 15px; height: 15px; }
   .net-picks { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin-top: 8px; }
-  .net-picks label { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; }
+  .net-picks label { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
   .badge {
     width: 18px; height: 18px; border-radius: 50%;
     display: inline-flex; align-items: center; justify-content: center;
-    color: #fff; font-size: 10px; font-weight: 800;
+    color: var(--on-ink); font-size: 12px; font-weight: 600;
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .22);
   }
   .badge svg { width: 11px; height: 11px; display: block; }
   .badge.facebook { background: var(--fb); }
-  .badge.instagram { background: linear-gradient(135deg, #F9CE34, #EE2A7B 55%, #6228D7); }
+  .badge.instagram { background: linear-gradient(135deg, #F9CE34, #EE2A7B 55%, var(--ink)); }
   .badge.youtube { background: #FF0033; }
   .badge.linkedin { background: #0A66C2; }
   .badge.x { background: #111; }
@@ -7036,7 +8060,7 @@ SHELL_CSS = r"""
   .status, .mini {
     display: inline-flex; align-items: center; gap: 5px;
     border-radius: var(--r-full); padding: 3px 8px;
-    font-size: 10.5px; font-weight: 650; line-height: 1.4;
+    font-size: 12px; font-weight: 600; line-height: 1.4;
     background: var(--surface-3); color: var(--muted);
     text-transform: capitalize;
   }
@@ -7053,7 +8077,7 @@ SHELL_CSS = r"""
   .post-list { display: grid; gap: 10px; }
   .post-card, .plan-card {
     display: flex; gap: 11px; align-items: flex-start;
-    color: var(--ink); background: #fff;
+    color: var(--ink); background: var(--card);
     border: 1px solid var(--line); border-left: 3px solid var(--line-strong);
     border-radius: var(--r-md); padding: 11px 13px;
     text-decoration: none;
@@ -7066,7 +8090,7 @@ SHELL_CSS = r"""
   .post-card.facebook, .plan-card.facebook { border-left-color: var(--fb); }
   .post-card.instagram, .plan-card.instagram { border-left-color: var(--ig); }
   .plan-card.both { border-left-color: var(--primary); }
-  .post-card img, .plan-card img { width: 60px; height: 60px; object-fit: cover; border-radius: 10px; flex: none; }
+  .post-card img, .plan-card img { width: 60px; height: 60px; object-fit: cover; border-radius: var(--r-sm); flex: none; }
   .post-top, .plan-main { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
   .post-card strong, .plan-card strong { display: block; margin-top: 5px; font-size: 13px; font-weight: 600; line-height: 1.4; }
   .post-card > .stats {
@@ -7076,14 +8100,14 @@ SHELL_CSS = r"""
   }
   .stat {
     background: var(--surface-2); border: 1px solid var(--line);
-    border-radius: 10px; padding: 6px 9px 7px; min-width: 0;
+    border-radius: var(--r-sm); padding: 6px 9px 7px; min-width: 0;
   }
-  .stat span { display: block; color: var(--muted-2); font-size: 9px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+  .stat span { display: block; color: var(--muted-2); font-size: 12px; font-weight: 600; }
   .post-card .stat strong { display: block; margin: 2px 0 0; font-size: 15px; letter-spacing: -0.02em; line-height: 1.2; font-variant-numeric: tabular-nums; }
   .stat.views { background: var(--ok-bg); border-color: #B9E8D3; }
   .plan-card { display: flex; justify-content: space-between; gap: 14px; align-items: center; margin-bottom: 10px; }
   .plan-actions { display: flex; gap: 6px; align-items: center; flex: none; }
-  .post-block { border: 1px solid var(--line); border-left: 3px solid var(--line-strong); border-radius: var(--r-md); background: #fff; overflow: hidden; }
+  .post-block { border: 1px solid var(--line); border-left: 3px solid var(--line-strong); border-radius: var(--r-md); background: var(--card); overflow: hidden; }
   .post-block.facebook { border-left-color: var(--fb); }
   .post-block.instagram { border-left-color: var(--ig); }
   .post-block > .post-card { border: 0; border-radius: 0; }
@@ -7091,38 +8115,38 @@ SHELL_CSS = r"""
   .comment { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
   .thread .comment:first-child { border-top: 0; }
   .comment > div { min-width: 0; flex: 1; }
-  .comment p { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 12.5px; }
+  .comment p { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; }
   .avatar {
     width: 32px; height: 32px; border-radius: 50%;
     background: var(--primary-soft); color: var(--primary);
-    font-size: 11px; font-weight: 700;
+    font-size: 12px; font-weight: 600;
     display: inline-flex; align-items: center; justify-content: center; flex: none;
     box-shadow: inset 0 0 0 1px rgba(22, 19, 31, .05);
   }
   .avatar.ig { background: #FDE8EF; color: var(--ig); }
-  .reply { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; }
+  .reply { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md); padding: 8px 10px; }
   .trend-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   .trend-head h2 { margin: 0; }
   .trend-head .hint { margin: 4px 0 0; }
-  .trend-tabs { display: inline-flex; align-items: center; gap: 2px; background: var(--surface-3); border-radius: 9px; padding: 2px; flex: none; }
+  .trend-tabs { display: inline-flex; align-items: center; gap: 2px; background: var(--surface-3); border-radius: var(--r-sm); padding: 2px; flex: none; }
   .trend-tabs input { position: absolute; opacity: 0; pointer-events: none; }
   .trend-tabs label {
-    padding: 5px 9px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    padding: 5px 9px; border-radius: var(--r-sm); font-size: 12px; font-weight: 600;
     color: var(--muted); cursor: pointer; white-space: nowrap;
     transition: background-color var(--ease), color var(--ease), box-shadow var(--ease);
   }
   .trend-tabs label:hover { color: var(--ink); }
-  .trend-tabs input:checked + label { background: #fff; color: var(--ink); box-shadow: var(--sh-1); }
+  .trend-tabs input:checked + label { background: var(--card); color: var(--ink); box-shadow: var(--sh-1); }
   .trend-view { display: none; }
   .trend-card:has(.trend-tabs input[value="followers"]:checked) .trend-view[data-metric="followers"],
   .trend-card:has(.trend-tabs input[value="views"]:checked) .trend-view[data-metric="views"],
   .trend-card:has(.trend-tabs input[value="interactions"]:checked) .trend-view[data-metric="interactions"] { display: block; }
-  .trend-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 10px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .trend-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 10px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .chart-plot { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 10px; align-items: stretch; margin-top: 4px; }
-  .chart-y { display: flex; flex-direction: column; justify-content: space-between; padding: 2px 0 3px; text-align: right; font-size: 10px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
+  .chart-y { display: flex; flex-direction: column; justify-content: space-between; padding: 2px 0 3px; text-align: right; font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
   .chart-canvas { min-width: 0; }
   .chart-canvas svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .chart-x { display: flex; justify-content: space-between; margin: 5px 0 0 50px; font-size: 10px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
+  .chart-x { display: flex; justify-content: space-between; margin: 5px 0 0 50px; font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
   .chart-dot { cursor: default; transition: r var(--ease), stroke-width var(--ease); }
   .chart-dot:hover { r: 6; stroke-width: 2.8; }
   .trend-note { margin: 8px 0 0; }
@@ -7134,33 +8158,33 @@ SHELL_CSS = r"""
   .best-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; margin: 12px 0 10px; }
   .best-grid .day {
     display: block; min-height: 0; padding: 8px 3px; text-align: center;
-    background: var(--surface-2); border-radius: 8px; border: 1px solid var(--line);
+    background: var(--surface-2); border-radius: var(--r-sm); border: 1px solid var(--line);
   }
-  .best-grid .day span { display: block; font-size: 8.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: var(--muted-2); }
-  .best-grid .day b { display: block; margin-top: 3px; font-size: 9.5px; font-weight: 600; color: var(--body); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .best-grid .day.good { background: var(--primary-soft); border-color: #DAD5FF; }
+  .best-grid .day span { display: block; font-size: 12px; font-weight: 600; color: var(--muted-2); }
+  .best-grid .day b { display: block; margin-top: 3px; font-size: 12px; font-weight: 600; color: var(--body); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .best-grid .day.good { background: var(--primary-soft); border-color: var(--line-strong); }
   .best-grid .day.good b { color: var(--primary); }
-  .best-grid .day b.none { color: var(--line-strong); font-weight: 450; }
-  .peak { display: flex; align-items: center; gap: 9px; background: var(--primary-soft); border-radius: 10px; padding: 9px 10px; margin-top: auto; }
-  .peak .peak-ico { width: 26px; height: 26px; border-radius: 8px; background: #fff; display: grid; place-items: center; color: var(--primary); flex: none; box-shadow: var(--sh-1); }
-  .peak b { display: block; font-size: 11px; font-weight: 600; }
-  .peak span { display: block; font-size: 10px; color: var(--muted); }
-  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .best-grid .day b.none { color: var(--line-strong); font-weight: 400; }
+  .peak { display: flex; align-items: center; gap: 9px; background: var(--primary-soft); border-radius: var(--r-sm); padding: 9px 10px; margin-top: auto; }
+  .peak .peak-ico { width: 26px; height: 26px; border-radius: var(--r-sm); background: var(--card); display: grid; place-items: center; color: var(--primary); flex: none; box-shadow: var(--sh-1); }
+  .peak b { display: block; font-size: 12px; font-weight: 600; }
+  .peak span { display: block; font-size: 12px; color: var(--muted); }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: var(--r-sm); margin-right: 5px; vertical-align: -1px; }
   .week-lines { list-style: none; padding: 0; margin: 0; display: grid; }
-  .week-lines li { border-bottom: 1px solid var(--line); font-size: 12.5px; }
+  .week-lines li { border-bottom: 1px solid var(--line); font-size: 13px; }
   .week-lines li:last-child { border-bottom: 0; }
   .week-lines li.week-row {
     display: grid; grid-template-columns: 30px minmax(0, 1fr) auto;
-    align-items: center; gap: 10px; padding: 9px 8px; border-radius: 9px;
+    align-items: center; gap: 10px; padding: 9px 8px; border-radius: var(--r-sm);
   }
   .week-lines li.week-row:hover { background: var(--surface-2); }
-  .week-lines li.on { background: #FBFAFF; box-shadow: inset 2px 0 0 var(--primary); }
-  .week-row .avatar { width: 30px; height: 30px; font-size: 10px; }
+  .week-lines li.on { background: var(--surface-2); box-shadow: inset 2px 0 0 var(--primary); }
+  .week-row .avatar { width: 30px; height: 30px; font-size: 12px; }
   .week-who { min-width: 0; }
-  .week-who b { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .week-who span { display: block; font-size: 10.5px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .week-who b { display: block; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .week-who span { display: block; font-size: 12px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .week-nums { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
-  .week-delta { font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .week-delta { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .week-delta.up { color: var(--ok); }
   .week-delta.down { color: var(--err); }
   .week-delta.flat { color: var(--muted-2); }
@@ -7172,52 +8196,52 @@ SHELL_CSS = r"""
   .month { display: flex; flex-direction: column; gap: 8px; }
   .month .day { min-height: 96px; }
   .view-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin: 4px 0 10px; }
-  .view-head h2 { margin: 0; font-size: 17px; letter-spacing: -0.015em; }
+  .view-head h2 { margin: 0; font-size: 18px; letter-spacing: -0.015em; }
   .view-head .hint { margin: 3px 0 0; }
   .view-head .draft-tools { margin: 0; }
-  .draft-tools { display: inline-flex; gap: 3px; align-items: center; background: var(--surface-3); border-radius: 11px; padding: 3px; }
-  .draft-tools .pill { border: 0; background: transparent; height: 28px; border-radius: 8px; }
+  .draft-tools { display: inline-flex; gap: 3px; align-items: center; background: var(--surface-3); border-radius: var(--r-md); padding: 3px; }
+  .draft-tools .pill { border: 0; background: transparent; height: 28px; border-radius: var(--r-sm); }
   .draft-tools .pill:hover { background: transparent; color: var(--ink); }
-  .draft-tools .pill.on, .draft-tools a.pill.on { background: #fff; color: var(--ink); box-shadow: var(--sh-1); }
+  .draft-tools .pill.on, .draft-tools a.pill.on { background: var(--card); color: var(--ink); box-shadow: var(--sh-1); }
   .draft-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .drafts { margin-top: 20px; }
   .drafts > h2, .planner h2.section-label { margin: 0 0 10px; }
   .draft-card { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
-  .card-delete { margin-top: 6px; padding: 4px 10px; font-size: 11px; }
+  .card-delete { margin-top: 6px; padding: 4px 10px; font-size: 12px; }
   .day {
-    background: #fff; border: 1px solid var(--line); border-radius: var(--r-md);
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
     min-height: 128px; padding: 7px;
     display: flex; flex-direction: column; gap: 5px;
     transition: border-color var(--ease), box-shadow var(--ease);
   }
   .day.past { background: var(--surface-2); }
   .day.past .day-name b { color: var(--muted-2); }
-  .day.today { background: #FBFAFF; border-color: #DAD5FF; box-shadow: 0 0 0 1px #E4E0FF inset; }
+  .day.today { background: var(--surface-2); border-color: var(--line-strong); box-shadow: 0 0 0 1px var(--line) inset; }
   .day.good .day-name::after {
-    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 2px;
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: var(--r-sm);
     background: var(--spark); margin-left: 5px; vertical-align: 1px;
-    box-shadow: 0 0 0 2px rgba(223, 255, 79, .3);
+    box-shadow: 0 0 0 2px rgba(242, 160, 7, .3);
   }
   .today-mark {
     display: inline-flex; align-items: center; margin-left: 4px;
     padding: 1px 6px; border-radius: var(--r-full);
     background: var(--primary-soft); color: var(--primary);
-    font-size: 9px; font-weight: 650; letter-spacing: .04em; vertical-align: 2px;
+    font-size: 12px; font-weight: 600; letter-spacing: .04em; vertical-align: 2px;
   }
-  .day-name { color: var(--muted-2); font-size: 9.5px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; margin-bottom: 2px; }
+  .day-name { color: var(--muted-2); font-size: 12px; font-weight: 600; margin-bottom: 2px; }
   .day-name a { color: inherit; text-decoration: none; }
   .day-name a:hover b { color: var(--primary); }
   .day-name b { color: var(--ink); font-size: 15px; font-weight: 600; letter-spacing: -0.02em; margin-left: 4px; font-variant-numeric: tabular-nums; }
   .day.today .day-name b { color: var(--primary); }
-  .day-month { display: block; margin-top: 1px; font-size: 9px; letter-spacing: .05em; }
+  .day-month { display: block; margin-top: 1px; font-size: 12px; letter-spacing: .05em; }
   .day.drop { outline: 2px dashed var(--primary); outline-offset: -2px; }
   .heat .day { min-height: 0; padding: 8px 6px; text-align: center; }
   .day.good { box-shadow: none; }
 
   /* calendar post chips */
   .week-card {
-    display: block; background: #fff; color: var(--ink);
-    border: 1px solid var(--line); border-radius: 9px;
+    display: block; background: var(--card); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
     padding: 6px; text-decoration: none;
     transition: border-color var(--ease), box-shadow var(--ease), transform var(--ease);
   }
@@ -7227,22 +8251,22 @@ SHELL_CSS = r"""
     column-gap: 7px; row-gap: 3px; align-items: center;
     color: inherit; text-decoration: none;
   }
-  .week-card img { grid-area: img; width: 32px; height: 36px; object-fit: cover; border-radius: 6px; display: block; background: var(--surface-3); }
+  .week-card img { grid-area: img; width: 32px; height: 36px; object-fit: cover; border-radius: var(--r-sm); display: block; background: var(--surface-3); }
   .week-card .wc-top { grid-area: top; display: flex; align-items: center; gap: 3px; min-width: 0; }
-  .week-card .wc-time { font-size: 9.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; font-weight: 550; }
+  .week-card .wc-time { font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; font-weight: 600; }
   .week-card .wc-top .badge { width: 12px; height: 12px; margin-left: auto; }
   .week-card .wc-top .badge + .badge { margin-left: 2px; }
   .week-card .wc-top .badge svg { width: 7px; height: 7px; }
   .week-card .wc-state { grid-area: state; display: flex; align-items: center; min-height: 15px; }
-  .week-card .wc-state .status { padding: 1px 6px; font-size: 8.5px; gap: 3px; }
+  .week-card .wc-state .status { padding: 1px 6px; font-size: 12px; gap: 3px; }
   .week-card .wc-state .status::before { width: 4px; height: 4px; }
   .week-card strong {
     grid-area: cap; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden; font-size: 10.5px; font-weight: 550; line-height: 1.35; overflow-wrap: anywhere;
+    overflow: hidden; font-size: 12px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere;
   }
   .week-card .wc-song { display: none; }
   .week-card .mini {
-    grid-column: 1 / -1; justify-self: stretch; padding: 1px 6px; font-size: 8.5px; margin-top: 2px;
+    grid-column: 1 / -1; justify-self: stretch; padding: 1px 6px; font-size: 12px; margin-top: 2px;
     display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .week-card.failed { background: #FFF9F8; border-color: #F5D3D3; }
@@ -7251,15 +8275,31 @@ SHELL_CSS = r"""
   .draft-filter { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 0 0 12px; }
   .draft-filter input[type="search"] { max-width: 260px; }
   .overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 12px; }
-  .overview-stat { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--surface-2); }
-  .overview-stat b { display: block; font-size: 22px; line-height: 1.1; color: var(--ink); }
-  .overview-stat span { font-size: 11.5px; color: var(--muted-2); }
+  .overview-stat { border: 1px solid var(--line); border-radius: var(--r-md); padding: 10px 12px; background: var(--surface-2); }
+  .overview-stat b { display: block; font-size: 24px; line-height: 1.1; color: var(--ink); }
+  .overview-stat span { font-size: 13px; color: var(--muted-2); }
   .overview-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; margin-top: 12px; }
   .overview-columns ul { margin: 6px 0 0; padding-left: 18px; }
+  .overview-columns .overview-list { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+  .overview-list li { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 4px 0; }
+  .overview-thumb {
+    width: 40px; height: 40px; flex: none; border-radius: var(--r-sm); overflow: hidden;
+    background: var(--surface-3); border: 1px solid var(--line);
+    display: grid; place-items: center; color: var(--muted-2);
+  }
+  .overview-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .overview-thumb svg { width: 17px; height: 17px; }
+  .overview-thumb.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+  .overview-thumb.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+  .overview-thumb.err { color: var(--err); background: var(--err-bg); border-color: transparent; }
+  .overview-copy { min-width: 0; display: grid; gap: 2px; }
+  .overview-copy a { font-weight: 600; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+  .overview-copy a:hover { color: var(--primary); }
+  .overview-copy .hint { font-size: 12px; line-height: 1.35; margin: 0; }
   @media (max-width: 700px) { .overview-columns { grid-template-columns: 1fr; } }
   .week-card.dragging { opacity: .45; }
   .week-card form { margin: 5px 0 0; }
-  .week-card form button { height: 22px; padding: 0 9px; font-size: 9.5px; border-radius: var(--r-full); box-shadow: none; background: #fff; color: var(--ink); border: 1px solid var(--line-strong); }
+  .week-card form button { height: 22px; padding: 0 9px; font-size: 12px; border-radius: var(--r-full); box-shadow: none; background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); }
   .week-card form button:hover { background: var(--surface-2); color: var(--ink); transform: none; box-shadow: none; border-color: var(--muted-2); }
   .month .week-card img { height: 30px; }
 
@@ -7267,19 +8307,19 @@ SHELL_CSS = r"""
   .idea-strip { display: flex; gap: 10px; overflow-x: auto; margin: 0 0 14px; padding-bottom: 4px; }
   .idea-card {
     min-width: 150px; max-width: 180px;
-    background: #fff; color: var(--ink);
+    background: var(--card); color: var(--ink);
     border: 1px solid var(--line); border-radius: var(--r-md);
     padding: 8px; text-decoration: none;
     transition: border-color var(--ease), box-shadow var(--ease), transform var(--ease);
   }
-  .idea-card img { width: 100%; height: 104px; object-fit: cover; border-radius: 8px; display: block; margin-bottom: 7px; }
-  .library-card { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #fff; }
+  .idea-card img { width: 100%; height: 104px; object-fit: cover; border-radius: var(--r-sm); display: block; margin-bottom: 7px; }
+  .library-card { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r-sm); overflow: hidden; background: var(--card); }
   .library-card img, .reel-row img { width: 56px; height: 56px; object-fit: cover; display: block; }
   .reel-file { display: flex; gap: 8px; align-items: center; min-width: 0; }
   .reel-file span { min-width: 0; overflow-wrap: anywhere; }
   .reel-row { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 6px 0; }
   .library { margin-top: 26px; }
-  .library > h2 { color: var(--muted-2); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 4px; }
+  .library > h2 { color: var(--muted-2); font-size: 12px; margin: 0 0 4px; }
   .library > .hint { margin: 0 0 12px; }
 
   /* ============ planner layout ============ */
@@ -7290,15 +8330,15 @@ SHELL_CSS = r"""
   .queue-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
   .queue-card {
     display: flex; flex-direction: column; background: var(--card);
-    border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden;
     box-shadow: var(--sh-1); padding: 0;
   }
   .queue-thumb { position: relative; aspect-ratio: 16 / 10; background: var(--surface-2); overflow: hidden; }
   .queue-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .queue-thumb .status { position: absolute; top: 10px; left: 10px; }
   .queue-body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px; }
-  .queue-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
-  .queue-title { color: var(--ink); font-weight: 600; font-size: 13.5px; line-height: 1.4; text-decoration: none; }
+  .queue-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+  .queue-title { color: var(--ink); font-weight: 600; font-size: 13px; line-height: 1.4; text-decoration: none; }
   .queue-title:hover { color: var(--primary); }
   .queue-nets { display: flex; flex-wrap: wrap; gap: 6px; }
   .queue-actions { display: flex; gap: 8px; margin-top: auto; align-items: center; flex-wrap: wrap; }
@@ -7310,15 +8350,15 @@ SHELL_CSS = r"""
   .upload-drawer-body {
     position: absolute; right: 0; top: 46px; z-index: 35;
     width: min(460px, 92vw); background: var(--card); border: 1px solid var(--line);
-    border-radius: 16px; box-shadow: var(--sh-3); padding: 18px;
+    border-radius: var(--r-md); box-shadow: var(--sh-3); padding: 18px;
   }
-  .upload-drop { border: 1.5px dashed var(--line-strong); border-radius: 12px; padding: 14px; background: var(--surface-2); }
+  .upload-drop { border: 1.5px dashed var(--line-strong); border-radius: var(--r-md); padding: 14px; background: var(--surface-2); }
   .media-card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
     overflow: hidden; box-shadow: var(--sh-1); padding: 0 0 8px; gap: 0;
   }
   .media-card .meta { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 4px; }
-  .media-card .name { font-size: 12px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .media-card .name { font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .media-card .media-tags { padding: 4px 10px; }
   .media-card .media-delete { padding: 4px 10px 8px; }
   @media (max-width: 600px) {
@@ -7327,13 +8367,13 @@ SHELL_CSS = r"""
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-    min-height: 36px; padding: 7px 14px; border-radius: 10px;
+    min-height: 36px; padding: 7px 14px; border-radius: var(--r-sm);
     border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
-    font: 600 12.5px var(--font); cursor: pointer; text-decoration: none;
+    font: 600 13px var(--font); cursor: pointer; text-decoration: none;
   }
   .btn:hover { border-color: var(--primary); color: var(--primary); text-decoration: none; }
-  .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .btn-primary:hover { background: var(--primary-hover); color: #fff; }
+  .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-ink); }
+  .btn-primary:hover { background: var(--primary-hover); color: var(--on-ink); }
   .queue-table td:first-child .mini { background: none; padding: 0; color: var(--muted-2); }
 
   .queue-table td:first-child a { display: block; color: var(--ink); }
@@ -7341,7 +8381,7 @@ SHELL_CSS = r"""
   .queue-nets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .queue-net { display: inline-flex; align-items: center; gap: 4px; }
   .queue-detail { margin-top: 6px; }
-  .queue-detail summary { cursor: pointer; font-size: 10.5px; color: var(--muted); }
+  .queue-detail summary { cursor: pointer; font-size: 12px; color: var(--muted); }
   .queue-detail .queue-delivery { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
   .queue-detail form { margin: 0; }
 
@@ -7362,20 +8402,20 @@ SHELL_CSS = r"""
   .mix-more { margin-top: 8px; }
   .tool-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
   .tool-grid .panel { margin: 0; background: var(--surface-2); box-shadow: none; }
-  .tool-grid .panel.accent { background: #fff; box-shadow: inset 3px 0 0 var(--primary); }
-  .tool-grid h2 { font-size: 14.5px; }
+  .tool-grid .panel.accent { background: var(--card); box-shadow: inset 3px 0 0 var(--primary); }
+  .tool-grid h2 { font-size: 15px; }
   .tool-grid textarea { min-height: 4.6rem; }
   .tool-grid textarea.caption-prompt { min-height: 8.5rem; }
   .planner > *, .tool-grid > * { min-width: 0; }
 
   /* ============ forms ============ */
-  .field { display: block; margin: 14px 0; font-weight: 600; font-size: 12.5px; color: var(--body); }
+  .field { display: block; margin: 14px 0; font-weight: 600; font-size: 13px; color: var(--body); }
   .qc-list .field { margin: 6px 0; }
   textarea, input[type="url"], input[type="text"], input[type="datetime-local"], input[type="file"], input[type="number"], input[type="search"], input[type="password"] {
     width: 100%; min-width: 0; margin-top: 6px;
     border: 1px solid var(--control-border); border-radius: var(--r-sm);
-    padding: 10px 12px; font: 450 13.5px/1.5 var(--font);
-    background: #fff; color: var(--ink);
+    padding: 10px 12px; font: 400 13px/1.5 var(--font);
+    background: var(--card); color: var(--ink);
     transition: border-color var(--ease), box-shadow var(--ease);
   }
   textarea { min-height: 118px; resize: vertical; }
@@ -7387,24 +8427,24 @@ SHELL_CSS = r"""
   .path-line > a.pill, .path-line > button.pill, .path-line > .file-browse { margin-bottom: 0; flex: none; }
   .file-browse { position: relative; overflow: hidden; cursor: pointer; }
   .file-browse input[type="file"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
-  .browser { border: 1px solid var(--control-border); border-radius: 12px; padding: 12px 14px; margin: 4px 0 12px; background: #fff; }
-  .browser a:not(.pill) { display: block; padding: 4px 0; overflow-wrap: anywhere; font-size: 12.5px; }
-  .browser-path { margin: 2px 0 8px; font-weight: 600; overflow-wrap: anywhere; font-size: 12.5px; }
+  .browser { border: 1px solid var(--control-border); border-radius: var(--r-md); padding: 12px 14px; margin: 4px 0 12px; background: var(--card); }
+  .browser a:not(.pill) { display: block; padding: 4px 0; overflow-wrap: anywhere; font-size: 13px; }
+  .browser-path { margin: 2px 0 8px; font-weight: 600; overflow-wrap: anywhere; font-size: 13px; }
   .net-row, .segment { display: flex; flex-wrap: wrap; gap: 8px; }
   .net-toggle, .segment label {
     display: inline-flex; align-items: center; gap: 8px;
-    border: 1px solid var(--line-strong); background: #fff;
+    border: 1px solid var(--line-strong); background: var(--card);
     border-radius: var(--r-full); padding: 8px 13px;
-    font-weight: 600; font-size: 12.5px; cursor: pointer;
+    font-weight: 600; font-size: 13px; cursor: pointer;
     transition: border-color var(--ease), background-color var(--ease), color var(--ease), box-shadow var(--ease);
   }
   .net-toggle input, .segment input { position: absolute; opacity: 0; pointer-events: none; }
   .net-toggle.facebook:has(input:checked) { background: #EFF5FF; border-color: var(--fb); }
   .net-toggle.instagram:has(input:checked) { background: #FDF0F5; border-color: var(--ig); }
-  .segment { background: var(--surface-3); border-radius: 11px; padding: 3px; gap: 2px; }
-  .segment label { border: 0; border-radius: 8px; padding: 6px 12px; color: var(--muted); }
+  .segment { background: var(--surface-3); border-radius: var(--r-md); padding: 3px; gap: 2px; }
+  .segment label { border: 0; border-radius: var(--r-sm); padding: 6px 12px; color: var(--muted); }
   .segment label:hover { color: var(--ink); }
-  .segment label:has(input:checked) { background: #fff; color: var(--ink); box-shadow: var(--sh-1); }
+  .segment label:has(input:checked) { background: var(--card); color: var(--ink); box-shadow: var(--sh-1); }
   .net-toggle:has(input:disabled) { opacity: .45; }
   .check-row { display: flex; gap: 8px; align-items: flex-start; }
   .check-row input { margin-top: 8px; flex: none; }
@@ -7412,7 +8452,7 @@ SHELL_CSS = r"""
   .thanks-row .field { margin: 0; }
   .thanks-row button { flex: none; }
   .field-help { margin: 4px 0 12px; padding: 0 13px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); }
-  .field-help > summary { cursor: pointer; font-weight: 600; font-size: 12px; padding: 9px 0; color: var(--muted); list-style: none; }
+  .field-help > summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 9px 0; color: var(--muted); list-style: none; }
   .field-help > summary::-webkit-details-marker { display: none; }
   .field-help > summary::before { content: "▸ "; }
   .field-help[open] > summary::before { content: "▾ "; }
@@ -7422,49 +8462,49 @@ SHELL_CSS = r"""
   .composer { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.75fr); gap: 16px; align-items: start; }
   .composer > form.panel { margin-bottom: 0; }
   .preview-col { position: sticky; top: 84px; align-self: start; display: flex; flex-direction: column; gap: 10px; }
-  .preview-tabs { display: inline-flex; gap: 3px; background: var(--surface-3); border-radius: 11px; padding: 3px; }
-  .preview-tab { border: 0; background: transparent; color: var(--muted); border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all var(--ease); }
+  .preview-tabs { display: inline-flex; gap: 3px; background: var(--surface-3); border-radius: var(--r-md); padding: 3px; }
+  .preview-tab { border: 0; background: transparent; color: var(--muted); border-radius: var(--r-sm); padding: 6px 11px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all var(--ease); }
   .preview-tab:hover { color: var(--ink); }
-  .preview-tab.on { background: #fff; color: var(--ink); box-shadow: var(--sh-1); }
+  .preview-tab.on { background: var(--card); color: var(--ink); box-shadow: var(--sh-1); }
   .preview-platforms { display: flex; flex-wrap: wrap; margin-bottom: 6px; }
-  .preview-platform { border: 0; background: transparent; color: var(--muted); border-radius: 8px; padding: 5px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .preview-platform { border: 0; background: transparent; color: var(--muted); border-radius: var(--r-sm); padding: 5px 9px; font-size: 12px; font-weight: 600; cursor: pointer; }
   .preview-platform:hover { color: var(--ink); }
-  .preview-platform.on { background: #fff; color: var(--ink); box-shadow: var(--sh-1); }
+  .preview-platform.on { background: var(--card); color: var(--ink); box-shadow: var(--sh-1); }
   .week-single { grid-template-columns: minmax(0, 1fr); }
   .day-full { min-height: 220px; }
-  .day-card { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin-top: 8px; background: #fff; }
+  .day-card { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; background: var(--card); }
   .day-card p { margin: 6px 0 0; }
-  .campaign-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; color: var(--ink); background: color-mix(in srgb, var(--campaign, #7C6CF0) 18%, white); border: 1px solid color-mix(in srgb, var(--campaign, #7C6CF0) 40%, white); }
+  .campaign-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 7px; border-radius: var(--r-md); font-size: 12px; font-weight: 600; color: var(--ink); background: color-mix(in srgb, var(--campaign, var(--muted)) 18%, white); border: 1px solid color-mix(in srgb, var(--campaign, var(--muted)) 40%, white); }
   .campaign-list { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 6px; }
   .campaign-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .phone {
-    position: static; background: #fff;
-    border: 1px solid var(--line); border-radius: 20px;
+    position: static; background: var(--card);
+    border: 1px solid var(--line); border-radius: var(--r-md);
     box-shadow: var(--sh-2); overflow: hidden;
     max-width: 340px;
   }
   .phone-head { display: flex; align-items: center; gap: 9px; padding: 10px 12px; }
-  .phone-head .avatar { width: 28px; height: 28px; font-size: 9.5px; }
+  .phone-head .avatar { width: 28px; height: 28px; font-size: 12px; }
   .phone-who { min-width: 0; flex: 1; line-height: 1.25; }
-  .phone-who b { display: block; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .phone-who span { display: block; font-size: 9.5px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .phone-dots { color: var(--muted-2); font-size: 14px; letter-spacing: 1px; }
+  .phone-who b { display: block; font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .phone-who span { display: block; font-size: 12px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .phone-dots { color: var(--muted-2); font-size: 15px; letter-spacing: 1px; }
   .phone-media {
     height: auto; aspect-ratio: 4 / 5;
     background: linear-gradient(150deg, var(--surface-3), var(--surface-2));
     display: flex; align-items: center; justify-content: center;
-    overflow: hidden; font-weight: 600; font-size: 12px; color: var(--muted);
+    overflow: hidden; font-weight: 600; font-size: 13px; color: var(--muted);
   }
   .phone-media span { padding: 12px; text-align: center; }
   .phone-media img, .phone-media video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .frame-square .phone-media { aspect-ratio: 1 / 1; }
   .frame-story .phone-media { aspect-ratio: 9 / 16; max-height: 420px; }
   .phone-meta { display: flex; justify-content: space-between; align-items: center; margin: 0; padding: 8px 12px 0; }
-  .phone-meta + strong { display: block; padding: 2px 12px 0; font-size: 11px; line-height: 1.45; }
-  .phone-meta + strong + p { padding: 4px 12px 12px; margin: 0; font-size: 9.5px; text-transform: uppercase; letter-spacing: .04em; }
-  #caption-count { font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; margin: 6px 0 0; }
-  #caption-count.over { color: var(--err); font-weight: 700; }
-  .hash-insert { height: 26px; padding: 0 9px; font-size: 11px; }
+  .phone-meta + strong { display: block; padding: 2px 12px 0; font-size: 12px; line-height: 1.45; }
+  .phone-meta + strong + p { padding: 4px 12px 12px; margin: 0; font-size: 12px;  }
+  #caption-count { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; margin: 6px 0 0; }
+  #caption-count.over { color: var(--err); font-weight: 600; }
+  .hash-insert { height: 26px; padding: 0 9px; font-size: 12px; }
   .composer-actions {
     position: sticky; bottom: 0; z-index: 10;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -7473,57 +8513,57 @@ SHELL_CSS = r"""
     border-top: 1px solid var(--line);
     border-radius: 0 0 var(--r-lg) var(--r-lg);
   }
-  .composer-actions .hint { font-size: 11.5px; }
+  .composer-actions .hint { font-size: 13px; }
   .composer-actions .head-actions { margin: 0; padding-top: 0; }
   .composer-actions .create { height: 36px; padding: 0 16px; }
 
   /* composer: section labels, network cards, upload, action bar */
   .sec-label {
-    font-size: 10.5px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase;
+    font-size: 12px; font-weight: 600;
     color: var(--muted-2); margin: 20px 0 9px;
   }
   .sec-label:first-of-type { margin-top: 0; }
   .net-stack { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
   .net-card {
     position: relative; display: flex; align-items: center; gap: 9px;
-    border: 1px solid var(--line); border-radius: 11px; padding: 9px 10px;
+    border: 1px solid var(--line); border-radius: var(--r-md); padding: 9px 10px;
     background: var(--surface-2); cursor: pointer;
     transition: border-color var(--ease), background-color var(--ease), box-shadow var(--ease);
   }
-  .net-card:hover { border-color: var(--line-strong); background: #fff; }
+  .net-card:hover { border-color: var(--line-strong); background: var(--card); }
   .net-card input { position: absolute; opacity: 0; pointer-events: none; }
-  .net-card .badge { width: 28px; height: 28px; border-radius: 9px; }
+  .net-card .badge { width: 28px; height: 28px; border-radius: var(--r-sm); }
   .net-card .badge svg { width: 13px; height: 13px; }
-  .net-card:has(input:checked) { border-color: #CFC8FF; background: #FAF9FF; box-shadow: inset 0 0 0 1px #E4E0FF; }
+  .net-card:has(input:checked) { border-color: var(--line-strong); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); }
   .net-copy { min-width: 0; flex: 1; }
-  .net-copy b { display: block; font-size: 12px; font-weight: 600; line-height: 1.25; }
-  .net-copy span { display: block; font-size: 10px; color: var(--muted-2); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .net-copy b { display: block; font-size: 13px; font-weight: 600; line-height: 1.25; }
+  .net-copy span { display: block; font-size: 12px; color: var(--muted-2); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .net-check {
     width: 17px; height: 17px; border-radius: 50%; border: 1.5px solid var(--line-strong);
     color: transparent; display: grid; place-items: center; flex: none;
     transition: background-color var(--ease), border-color var(--ease), color var(--ease);
   }
   .net-check svg { width: 10px; height: 10px; }
-  .net-card:has(input:checked) .net-check { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .net-card:has(input:checked) .net-check { background: var(--primary); border-color: var(--primary); color: var(--on-ink); }
   .net-card:has(input:disabled) { opacity: .5; cursor: not-allowed; }
   .field-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
-  .field-head label { font-size: 12px; font-weight: 600; color: var(--body); }
-  .field-head span { font-size: 10.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
+  .field-head label { font-size: 13px; font-weight: 600; color: var(--body); }
+  .field-head span { font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
   #caption-count { margin: 0; text-align: right; }
   .upload-row {
     display: flex; align-items: center; gap: 11px;
-    border: 1.5px dashed var(--line-strong); border-radius: 12px;
+    border: 1.5px dashed var(--line-strong); border-radius: var(--r-md);
     background: var(--surface-2); padding: 13px; margin-bottom: 10px;
     transition: border-color var(--ease), background-color var(--ease);
   }
-  .upload-row:hover { border-color: var(--primary); background: #FBFAFF; }
+  .upload-row:hover { border-color: var(--primary); background: var(--surface-2); }
   .upload-ico {
-    width: 36px; height: 36px; border-radius: 10px; background: #fff; border: 1px solid var(--line);
+    width: 36px; height: 36px; border-radius: var(--r-sm); background: var(--card); border: 1px solid var(--line);
     display: grid; place-items: center; color: var(--primary); flex: none; box-shadow: var(--sh-1);
   }
   .upload-copy { min-width: 0; flex: 1; }
-  .upload-copy b { display: block; font-size: 12px; font-weight: 600; }
-  .upload-copy span { display: block; font-size: 10.5px; color: var(--muted-2); margin-top: 1px; overflow-wrap: anywhere; }
+  .upload-copy b { display: block; font-size: 13px; font-weight: 600; }
+  .upload-copy span { display: block; font-size: 12px; color: var(--muted-2); margin-top: 1px; overflow-wrap: anywhere; }
   .upload-row .pill { flex: none; }
   .when-field { max-width: 260px; }
   .actions-bar {
@@ -7531,25 +8571,25 @@ SHELL_CSS = r"""
     display: flex; align-items: center; gap: 12px;
     margin-top: 2px; padding: 11px 14px;
     background: rgba(255, 255, 255, .96); backdrop-filter: blur(12px);
-    border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--sh-2);
+    border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--sh-2);
   }
-  .actions-bar .hint { font-size: 11.5px; }
+  .actions-bar .hint { font-size: 13px; }
   .actions-right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
   .actions-bar .create { height: 36px; padding: 0 16px; }
   .phone-actions { display: flex; align-items: center; gap: 12px; padding: 9px 12px 2px; color: var(--ink); }
   .phone-actions svg { width: 18px; height: 18px; }
   .phone-actions .save { margin-left: auto; }
   .phone-body { padding: 0 12px 12px; }
-  .phone-likes { margin: 3px 0; font-size: 10.5px; font-weight: 600; }
-  .phone-caption { margin: 0; font-size: 10.5px; line-height: 1.45; color: var(--body); }
+  .phone-likes { margin: 3px 0; font-size: 12px; font-weight: 600; }
+  .phone-caption { margin: 0; font-size: 12px; line-height: 1.45; color: var(--body); }
   .phone-caption b { color: var(--ink); font-weight: 600; margin-right: 3px; }
-  .phone-caption strong { font-weight: 450; display: inline; white-space: pre-line; }
-  .phone-body .muted { font-size: 9px; text-transform: uppercase; letter-spacing: .04em; margin: 6px 0 0; }
+  .phone-caption strong { font-weight: 400; display: inline; white-space: pre-line; }
+  .phone-body .muted { font-size: 12px;  margin: 6px 0 0; }
 
   /* ============ connections ============ */
   .connect-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
   .connect-card {
-    background: #fff; border: 1px solid var(--line); border-radius: var(--r-lg);
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg);
     box-shadow: var(--sh-1); padding: 15px 16px 14px;
   }
   .conn-head { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; }
@@ -7560,30 +8600,30 @@ SHELL_CSS = r"""
     margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 8px; border-radius: var(--r-full);
     background: var(--surface-3); color: var(--muted-2);
-    font-size: 9.5px; font-weight: 650; white-space: nowrap;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
   }
   .conn-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
   .conn-state.on { background: var(--ok-bg); color: var(--ok); }
   .conn-state.warn { background: var(--warn-bg); color: var(--warn); }
   .expiry-chip {
     display: inline-flex; align-items: center; width: fit-content; margin-top: 4px;
-    padding: 2px 7px; border-radius: 6px;
+    padding: 2px 7px; border-radius: var(--r-sm);
     background: var(--ok-bg); color: var(--ok);
-    font-size: 9px; font-weight: 600; letter-spacing: .01em;
+    font-size: 12px; font-weight: 600; letter-spacing: .01em;
   }
   .expiry-chip.warn { background: var(--warn-bg); color: var(--warn); }
   .login-actions .pill.on { background: var(--primary-soft); color: var(--primary); border-color: transparent; }
-  .connect-card > h3 { margin: 14px 0 8px; font-size: 11px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: var(--muted-2); }
+  .connect-card > h3 { margin: 14px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted-2); }
   a.connect-btn, button.connect-btn {
     display: flex; align-items: center; justify-content: center; gap: 7px;
     width: 100%; min-height: 42px; margin-top: 10px;
     border: 0; border-radius: var(--r-sm);
-    background: var(--primary); color: #fff;
+    background: var(--primary); color: var(--on-ink);
     font-weight: 600; font-size: 13px; text-decoration: none;
-    box-shadow: 0 1px 2px rgba(91, 76, 245, .3);
+    box-shadow: none;
     transition: background-color var(--ease), transform var(--ease), box-shadow var(--ease);
   }
-  a.connect-btn:hover, button.connect-btn:hover { background: var(--primary-hover); transform: translateY(-1px); box-shadow: 0 5px 14px rgba(91, 76, 245, .28); }
+  a.connect-btn:hover, button.connect-btn:hover { background: var(--primary-hover);  box-shadow: none; }
   a.connect-btn.facebook, button.connect-btn.facebook,
   button.connect-btn.instagram, a.connect-btn.youtube, button.connect-btn.youtube,
   a.connect-btn.linkedin, button.connect-btn.linkedin, a.connect-btn.x, button.connect-btn.x { background: var(--primary); }
@@ -7591,46 +8631,46 @@ SHELL_CSS = r"""
   button.connect-btn:disabled { opacity: .5; cursor: default; transform: none; }
   .account-chip {
     display: flex; align-items: center; gap: 10px;
-    border: 1px solid var(--line); border-radius: 12px;
-    padding: 9px 10px; margin: 0 0 8px; background: #fff;
+    border: 1px solid var(--line); border-radius: var(--r-md);
+    padding: 9px 10px; margin: 0 0 8px; background: var(--card);
     transition: background-color var(--ease), border-color var(--ease);
   }
   .account-chip:hover { background: var(--surface-2); border-color: var(--line-strong); }
   .account-chip.is-off { opacity: .6; }
-  .account-chip .avatar { width: 34px; height: 34px; font-size: 11px; }
+  .account-chip .avatar { width: 34px; height: 34px; font-size: 12px; }
   .chip-main { min-width: 0; flex: 1; }
-  .chip-main strong { display: block; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
-  .chip-main .hint { display: block; overflow-wrap: anywhere; font-size: 11px; }
+  .chip-main strong { display: block; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .chip-main .hint { display: block; overflow-wrap: anywhere; font-size: 12px; }
   .chip-main .hint + strong { margin-top: 1px; }
   .chip-main strong + .hint { margin-top: 1px; }
   .login-actions { display: flex; gap: 5px; align-items: center; flex: none; }
   .login-actions form { margin: 0; }
-  .login-actions button, .login-actions .pill { height: 26px; padding: 0 10px; font-size: 11px; }
+  .login-actions button, .login-actions .pill { height: 26px; padding: 0 10px; font-size: 12px; }
   .choose-list { display: grid; gap: 8px; margin: 12px 0 14px; }
   label.choose-chip { position: relative; cursor: pointer; }
   label.choose-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; }
   label.choose-chip .choose-state::before {
     content: "Off"; display: inline-block; margin-top: 6px;
     border-radius: var(--r-full); padding: 3px 11px;
-    border: 1px solid var(--line-strong); background: #fff;
-    font-weight: 600; font-size: 11px;
+    border: 1px solid var(--line-strong); background: var(--card);
+    font-weight: 600; font-size: 12px;
   }
-  label.choose-chip:has(input:checked) .choose-state::before { content: "On"; background: var(--primary); color: #fff; border-color: var(--primary); }
+  label.choose-chip:has(input:checked) .choose-state::before { content: "On"; background: var(--primary); color: var(--on-ink); border-color: var(--primary); }
   label.choose-chip:not(:has(input:checked)) { opacity: .62; }
 
   /* ============ misc ============ */
   .tabs { display: flex; gap: 18px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
-  .tabs span { padding-bottom: 8px; color: var(--muted); font-weight: 600; font-size: 12.5px; }
+  .tabs span { padding-bottom: 8px; color: var(--muted); font-weight: 600; font-size: 13px; }
   .tabs .on { color: var(--ink); border-bottom: 2px solid var(--primary); margin-bottom: -1px; }
   .frame-pick { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
   .frame-pick form { margin: 0; }
-  .frame-pick button { padding: 3px; background: #fff; border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: none; height: auto; }
+  .frame-pick button { padding: 3px; background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--r-sm); box-shadow: none; height: auto; }
   .frame-pick button:hover { transform: none; border-color: var(--primary); }
-  .frame-pick img { width: 64px; height: 85px; object-fit: cover; border-radius: 7px; display: block; }
+  .frame-pick img { width: 64px; height: 85px; object-fit: cover; border-radius: var(--r-sm); display: block; }
   .mini-menu { position: relative; }
   .mini-menu-body {
     position: absolute; right: 0; top: calc(100% + 6px); z-index: 20;
-    background: #fff; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
     box-shadow: var(--sh-3); padding: 8px; min-width: 180px;
   }
   .mix .mini { background: var(--surface-3); }
@@ -7644,7 +8684,7 @@ SHELL_CSS = r"""
     transition-property: background-color, border-color, color, box-shadow, transform, opacity;
     transition-duration: 160ms; transition-timing-function: cubic-bezier(.2, 0, 0, 1);
   }
-  .post-card:hover, .plan-card:hover, .idea-card:hover, .week-card:hover { border-color: var(--line-strong); box-shadow: var(--sh-1); transform: translateY(-1px); }
+  .post-card:hover, .plan-card:hover, .idea-card:hover, .week-card:hover { border-color: var(--line-strong); box-shadow: var(--sh-1);  }
   .week-card.failed:hover { border-color: #E8B4B4; }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; scroll-behavior: auto !important; }
@@ -7653,7 +8693,7 @@ SHELL_CSS = r"""
   /* ============ responsive ============ */
   @media (max-width: 1180px) {
     main { width: min(1180px, calc(100% - 2.5rem)); }
-    .kpi strong { font-size: 23px; }
+    .kpi strong { font-size: 24px; }
   }
   @media (max-width: 1000px) {
     .app { grid-template-columns: minmax(0, 1fr); }
@@ -7691,9 +8731,9 @@ SHELL_CSS = r"""
     .bottomnav::-webkit-scrollbar { display: none; }
     .bottomnav a {
       display: flex; flex-direction: column; align-items: center; gap: 3px;
-      font-size: 9.5px; font-weight: 550; color: var(--muted-2);
-      padding: 5px 6px; border-radius: 10px; text-decoration: none;
-      flex: 0 0 auto; font-size: 9px;
+      font-size: 12px; font-weight: 600; color: var(--muted-2);
+      padding: 5px 6px; border-radius: var(--r-sm); text-decoration: none;
+      flex: 0 0 auto; font-size: 12px;
     }
     .bottomnav a svg { width: 20px; height: 20px; }
     .bottomnav a.on { color: var(--primary); }
@@ -7709,13 +8749,13 @@ SHELL_CSS = r"""
     .composer-actions .hint { display: none; }
   }
   @media (max-width: 760px) {
-    .auth-account, .auth-out button { font-size: 10.5px; padding: 3px 5px; }
+    .auth-account, .auth-out button { font-size: 12px; padding: 3px 5px; }
     .net-stack { grid-template-columns: 1fr; }
     .actions-bar { position: static; }
     .actions-bar, .actions-right { flex-wrap: wrap; }
     .actions-right { margin-left: 0; width: 100%; justify-content: flex-end; }
     .topbar .create span { display: none; }
-    .topbar .create { width: 36px; padding: 0; border-radius: 10px; }
+    .topbar .create { width: 36px; padding: 0; border-radius: var(--r-sm); }
     .ws-avatar { display: none; }
     .account-switch select { max-width: 10.5rem; }
     .kpis { gap: 8px; }
@@ -7727,15 +8767,14 @@ SHELL_CSS = r"""
     .trend-head { flex-wrap: wrap; }
     .trend-tabs { width: 100%; }
     .trend-tabs label { flex: 1; text-align: center; padding: 6px 4px; }
-    .chart-x { font-size: 9px; }
+    .chart-x { font-size: 12px; }
   }
 
   /* ============ tables ============ */
-  .table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .table th {
     text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line-strong);
-    color: var(--muted-2); font-size: 10.5px; font-weight: 700;
-    letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
+    color: var(--muted-2); font-size: 12px; font-weight: 600; white-space: nowrap;
   }
   .table td {
     padding: 9px 10px; border-bottom: 1px solid var(--line);
@@ -7743,19 +8782,19 @@ SHELL_CSS = r"""
   }
   .table tbody tr:last-child td { border-bottom: 0; }
   .table tbody tr:hover td { background: var(--surface-2); }
-  .table code { font-size: 11px; color: var(--muted); }
+  .table code { font-size: 12px; color: var(--muted); }
 
   /* ============ queue and library filters ============ */
   .queue-filters {
     display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0 4px; padding: 4px;
-    border-radius: 11px; background: var(--surface-3); border: 1px solid var(--line);
+    border-radius: var(--r-md); background: var(--surface-3); border: 1px solid var(--line);
   }
   .queue-filters a {
-    padding: 6px 10px; border-radius: 8px; color: var(--muted);
-    font-size: 11.5px; font-weight: 600; text-decoration: none;
+    padding: 6px 10px; border-radius: var(--r-sm); color: var(--muted);
+    font-size: 13px; font-weight: 600; text-decoration: none;
   }
   .queue-filters a:hover { color: var(--ink); background: var(--surface-2); }
-  .queue-filters a.on { color: var(--ink); background: #fff; box-shadow: var(--sh-1); }
+  .queue-filters a.on { color: var(--ink); background: var(--card); box-shadow: var(--sh-1); }
 
   /* ============ queue cards ============ */
   .queue-card { border-left: 3px solid var(--line-strong); }
@@ -7773,21 +8812,21 @@ SHELL_CSS = r"""
   }
   .media-card { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   .media-card > img, .media-card .media-missing {
-    width: 100%; height: 118px; object-fit: cover; border-radius: 8px; display: block;
+    width: 100%; height: 118px; object-fit: cover; border-radius: var(--r-sm); display: block;
   }
   .media-card .media-missing {
     display: grid; place-items: center; background: var(--surface-3);
-    color: var(--muted-2); font-size: 11px;
+    color: var(--muted-2); font-size: 12px;
   }
   .media-card p { margin: 0; }
   .media-card form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0; }
   .media-card input[type="text"] { flex: 1 1 100px; min-width: 0; }
-  .media-card button { padding: 6px 9px; font-size: 11px; }
+  .media-card button { padding: 6px 9px; font-size: 12px; }
 
   /* ============ account menu ============ */
   .auth-account, .auth-out button {
-    font-size: 11px; color: var(--muted); padding: 4px 6px;
-    border-radius: 6px; text-decoration: none;
+    font-size: 12px; color: var(--muted); padding: 4px 6px;
+    border-radius: var(--r-sm); text-decoration: none;
   }
   .auth-account:hover, .auth-out button:hover { color: var(--ink); background: var(--surface-3); }
   .auth-out { margin: 0; }
@@ -7803,6 +8842,49 @@ SHELL_CSS = r"""
   .idea-card > strong { display: block; margin-top: 3px; }
   .idea-card .muted, .idea-card .hint { display: inline-block; margin: 3px 8px 0 0; }
 
+  /* ============ quality check report and held reels ============ */
+  .qc-panel { border-left: 3px solid var(--line-strong); }
+  .qc-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .qc-head h2 { margin: 0; }
+  .qc-reasons { margin: 8px 0; padding-left: 18px; }
+  .qc-reasons li { margin: 3px 0; font-size: 13px; color: var(--body); }
+  .qc-checks { display: grid; gap: 2px; margin: 10px 0; }
+  .qc-row {
+    display: flex; justify-content: space-between; gap: 10px;
+    font-size: 13px; padding: 5px 0; border-bottom: 1px solid var(--line);
+  }
+  .qc-row:last-child { border-bottom: 0; }
+  .qc-mark { font-weight: 600; font-size: 12px; color: var(--muted); }
+  .qc-mark.passed { color: var(--ok); }
+  .qc-mark.warn { color: var(--warn); }
+  .qc-mark.failed { color: var(--err); }
+  .qc-mark.edited { color: var(--primary); }
+  .qc-raw pre {
+    max-height: 220px; overflow: auto; background: var(--surface-2);
+    padding: 10px 12px; border-radius: var(--r-sm); font-size: 12px; line-height: 1.45;
+  }
+  .held-row {
+    display: flex; align-items: center; gap: 12px; padding: 10px 0;
+    border-bottom: 1px solid var(--line); flex-wrap: wrap;
+  }
+  .held-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .held-thumb {
+    position: relative; width: 64px; height: 64px; border-radius: var(--r-sm); overflow: hidden;
+    background: var(--surface-3); border: 1px solid var(--line); flex: none;
+    display: grid; place-items: center; text-decoration: none;
+  }
+  .held-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .held-tag {
+    position: absolute; left: 4px; bottom: 4px;
+    background: var(--err-bg); color: var(--err);
+    font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: var(--r-md);
+  }
+  .held-copy { flex: 1 1 180px; min-width: 0; display: grid; gap: 2px; }
+  .held-copy strong { font-size: 13px; color: var(--ink); }
+  .held-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .held-actions form { margin: 0; }
+  .held-actions .pill, .held-actions button { height: 28px; padding: 0 10px; font-size: 12px; }
+
   .expiry-chip.err { background: var(--err-bg); color: var(--err); }
 
   @media (max-width: 760px) {
@@ -7813,37 +8895,39 @@ SHELL_CSS = r"""
   /* ============ SocReel design system: dark layer + reusable components ============ */
   html[data-theme="dark"] {
     color-scheme: dark;
-    --ink: #F5F2FF;
-    --ink-2: #DDD7F0;
-    --body: #CFC8E2;
-    --muted: #A79FBE;
-    --muted-2: #8F86A8;
-    --line: #2E2740;
-    --line-strong: #463B5E;
-    --control-border: #5A4E73;
-    --bg: #0C0912;
-    --card: #16111F;
-    --surface-2: #1C1628;
-    --surface-3: #241D33;
-    --primary: #9B8CFF;
-    --primary-hover: #B3A7FF;
-    --primary-soft: #2A2350;
-    --primary-ring: rgba(155, 140, 255, .36);
-    --spark: #DFFF4F;
-    --ok-bg: #0D2E25; --warn-bg: #33240B; --err-bg: #351318;
-    --info-bg: #12233F; --draft-bg: #281A42;
-    --good-2: #2A3B16; --pink: #3A1F31;
-    --sh-1: 0 1px 2px rgba(0,0,0,.35); --sh-2: 0 8px 24px rgba(0,0,0,.3); --sh-3: 0 24px 60px rgba(0,0,0,.45);
+    --ink: #F2F3F5;
+    --ink-2: #DCDEE3;
+    --on-ink: #16181D;
+    --body: #D5D8DE;
+    --muted: #A4A9B4;
+    --muted-2: #9095A1;
+    --line: #2A2D35;
+    --line-strong: #3A3E48;
+    --control-border: #4A4F5A;
+    --bg: #0F1114;
+    --card: #181A1F;
+    --surface-2: #1E2026;
+    --surface-3: #262931;
+    --primary: #F2F3F5;
+    --primary-hover: #FFFFFF;
+    --primary-soft: #262931;
+    --primary-ring: rgba(242, 243, 245, .3);
+    --marigold: #F2A007;
+    --marigold-soft: #3A2B0C;
+    --ok-bg: #0F2A1E; --warn-bg: #3A2B0C; --err-bg: #3A1712;
+    --info-bg: #14223A; --draft-bg: #262931;
+    --good-2: #0F2A1E; --pink: #3A1F2B;
+    --warn: #F2B544; --ok: #5CC28E; --err: #F07A66; --info: #8DB3EE;
+    --sh-1: none; --sh-2: none; --sh-3: 0 24px 60px rgba(0,0,0,.5);
   }
   html[data-theme="dark"] body {
     background: var(--bg);
-    background-image: radial-gradient(900px 320px at 65% -180px, rgba(155, 140, 255, .12), transparent 70%);
     color: var(--body);
   }
   html[data-theme="dark"] .topbar,
   html[data-theme="dark"] .rail,
   html[data-theme="dark"] .bottomnav {
-    background: rgba(15, 11, 22, .94);
+    background: rgba(15, 17, 20, .96);
     border-color: var(--line);
     color: var(--body);
   }
@@ -7875,7 +8959,7 @@ SHELL_CSS = r"""
   html[data-theme="dark"] .field select,
   html[data-theme="dark"] .account-switch select,
   html[data-theme="dark"] .ws-pick select {
-    background: #100C18;
+    background: var(--bg);
     color: var(--ink);
     border-color: var(--control-border);
   }
@@ -7890,7 +8974,7 @@ SHELL_CSS = r"""
   html[data-theme="dark"] .preview-platform.on,
   html[data-theme="dark"] .trend-tabs input:checked + label,
   html[data-theme="dark"] .segment input:checked + span {
-    background: #2A2350;
+    background: var(--surface-3);
     color: var(--ink);
   }
   html[data-theme="dark"] .status { border-color: var(--line-strong); }
@@ -7898,18 +8982,22 @@ SHELL_CSS = r"""
   html[data-theme="dark"] .muted,
   html[data-theme="dark"] .sub,
   html[data-theme="dark"] .rail-note { color: var(--muted); }
-  html[data-theme="dark"] a { color: #C9C0FF; }
+  html[data-theme="dark"] a { color: var(--ink); }
+  html[data-theme="dark"] .sidenav a { color: var(--body); }
+  html[data-theme="dark"] .sidenav a.on { color: var(--ink); }
+  html[data-theme="dark"] a.create, html[data-theme="dark"] .create { color: var(--on-ink); }
+  html[data-theme="dark"] .need-bar { color: var(--ink); }
   html[data-theme="dark"] .warn { background: var(--warn-bg); border-color: #6B4A16; color: #F4C56A; }
   html[data-theme="dark"] .error { background: var(--err-bg); border-color: #6B2830; color: #F3A1A8; }
   html[data-theme="dark"] .campaign-badge { color: var(--ink); }
   .theme-toggle { display: inline-flex; }
-  .theme-toggle .pill { padding: 6px 9px; font-size: 11px; }
+  .theme-toggle .pill { padding: 6px 9px; font-size: 12px; }
   .ui-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 20px; box-shadow: var(--sh-1); }
-  .ui-card-title { margin: 0 0 4px; font-size: 18px; font-weight: 650; color: var(--ink); }
-  .ui-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 7px 13px; border-radius: var(--r-sm); border: 1px solid var(--line-strong); background: var(--card); color: var(--ink); font: 600 12.5px var(--font); cursor: pointer; }
+  .ui-card-title { margin: 0 0 4px; font-size: 18px; font-weight: 600; color: var(--ink); }
+  .ui-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 7px 13px; border-radius: var(--r-sm); border: 1px solid var(--line-strong); background: var(--card); color: var(--ink); font: 600 13px var(--font); cursor: pointer; }
   .ui-button:hover { border-color: var(--primary); color: var(--primary); }
-  .ui-button-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .ui-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--r-full); border: 1px solid var(--line-strong); font-size: 10.5px; font-weight: 650; }
+  .ui-button-primary { background: var(--primary); border-color: var(--primary); color: var(--on-ink); }
+  .ui-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--r-full); border: 1px solid var(--line-strong); font-size: 12px; font-weight: 600; }
   .ui-empty { border: 1px dashed var(--line-strong); border-radius: var(--r-md); padding: 18px; color: var(--muted); text-align: center; }
   .ui-loading { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
   .ui-loading::before { content: ""; width: 14px; height: 14px; border: 2px solid var(--line-strong); border-top-color: var(--primary); border-radius: 50%; animation: ui-spin .8s linear infinite; }
@@ -7918,36 +9006,35 @@ SHELL_CSS = r"""
   .ui-modal-card { width: min(520px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--sh-3); padding: 22px; }
   /* ============ SocReel SaaS shell ============ */
   body {
-    background: #F7F6FB;
-    background-image: radial-gradient(900px 320px at 65% -180px, rgba(91,76,245,.06), transparent 70%);
+    background: var(--bg);
   }
   .topbar {
     height: 60px; gap: 18px; padding: 0 20px;
     background: rgba(255,255,255,.92); border-bottom: 1px solid var(--line);
     backdrop-filter: blur(12px);
   }
-  .brand { gap: 10px; font-size: 15px; font-weight: 700; }
+  .brand { gap: 10px; font-size: 15px; font-weight: 600; }
   .brand-mark {
-    width: 28px; height: 28px; border-radius: 9px; flex: none;
-    background: linear-gradient(135deg,#5B4CF5 0%,#8B7CFF 55%,#C7F751 100%);
-    color: #fff; display: grid; place-items: center;
-    font-size: 13px; font-weight: 700; letter-spacing: -.02em;
-    box-shadow: 0 1px 2px rgba(22,19,31,.18);
+    width: 28px; height: 28px; border-radius: var(--r-sm); flex: none;
+    background: linear-gradient(135deg,var(--ink) 0%,var(--muted) 55%,var(--marigold) 100%);
+    color: var(--on-ink); display: grid; place-items: center;
+    font-size: 13px; font-weight: 600; letter-spacing: -.02em;
+    box-shadow: none;
   }
   .global-search {
     flex: 1; max-width: 430px; display: flex; align-items: center; gap: 8px;
     background: var(--surface-2); border: 1px solid var(--line);
-    border-radius: 10px; padding: 7px 10px; color: var(--muted);
+    border-radius: var(--r-sm); padding: 7px 10px; color: var(--muted);
   }
   .global-search svg { width: 16px; height: 16px; flex: none; }
   .global-search input {
     width: 100%; border: 0; outline: none; background: transparent;
-    color: var(--ink); font: 450 13px var(--font); margin: 0; padding: 0;
+    color: var(--ink); font: 400 13px var(--font); margin: 0; padding: 0;
   }
   .global-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-ring); }
   .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
   .icon-btn {
-    width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
+    width: 34px; height: 34px; border-radius: var(--r-sm); display: grid; place-items: center;
     border: 1px solid var(--line); background: var(--surface); color: var(--muted);
     cursor: pointer; padding: 0;
   }
@@ -7956,9 +9043,9 @@ SHELL_CSS = r"""
   .theme-toggle { display: inline-flex; margin: 0; }
   .avatar {
     width: 32px; height: 32px; border-radius: 50%;
-    background: linear-gradient(135deg,#8B7CFF,#5B4CF5);
-    color: #fff; display: grid; place-items: center;
-    font-size: 11px; font-weight: 700; flex: none;
+    background: linear-gradient(135deg,var(--muted),var(--ink));
+    color: var(--on-ink); display: grid; place-items: center;
+    font-size: 12px; font-weight: 600; flex: none;
   }
   .avatar-menu { position: relative; }
   .avatar-summary { list-style: none; cursor: pointer; display: block; }
@@ -7966,22 +9053,22 @@ SHELL_CSS = r"""
   .avatar-pop {
     position: absolute; right: 0; top: calc(100% + 10px); z-index: 70;
     width: 210px; background: var(--card); border: 1px solid var(--line);
-    border-radius: 14px; box-shadow: var(--sh-3); padding: 6px;
+    border-radius: var(--r-md); box-shadow: var(--sh-3); padding: 6px;
   }
   .avatar-pop a, .avatar-pop button {
     display: flex; width: 100%; align-items: center; gap: 8px;
-    padding: 8px 10px; border-radius: 8px; border: 0; background: transparent;
-    color: var(--body); font: 550 12.5px var(--font); text-decoration: none;
+    padding: 8px 10px; border-radius: var(--r-sm); border: 0; background: transparent;
+    color: var(--body); font: 600 13px var(--font); text-decoration: none;
     cursor: pointer; text-align: left;
   }
   .avatar-pop a:hover, .avatar-pop button:hover { background: var(--surface-2); color: var(--ink); }
   .avatar-pop form { margin: 4px 0 0; border-top: 1px solid var(--line); padding-top: 4px; }
   .avatar-pop button { color: var(--err); }
   .ws-switch { display: flex; align-items: center; gap: 7px; }
-  .ws-avatar { width: 30px; height: 30px; border-radius: 9px; font-size: 10px; }
+  .ws-avatar { width: 30px; height: 30px; border-radius: var(--r-sm); font-size: 12px; }
   .account-switch select {
-    max-width: 13.5rem; height: 34px; border-radius: 10px;
-    font: 600 12px var(--font); background-color: var(--surface);
+    max-width: 13.5rem; height: 34px; border-radius: var(--r-sm);
+    font: 600 13px var(--font); background-color: var(--surface);
     border-color: var(--line);
   }
   .app { grid-template-columns: 236px minmax(0,1fr); }
@@ -7991,53 +9078,53 @@ SHELL_CSS = r"""
   }
   .sidenav { gap: 2px; }
   .rail-label {
-    font-size: 10px; letter-spacing: .09em; color: var(--muted-2);
-    margin: 12px 10px 7px; font-weight: 700;
+    font-size: 12px; letter-spacing: .09em; color: var(--muted-2);
+    margin: 12px 10px 7px; font-weight: 600;
   }
   .sidenav a {
-    padding: 8px 10px; border-radius: 9px; color: var(--body);
-    font-size: 13.5px; font-weight: 550; gap: 10px;
+    padding: 8px 10px; border-radius: var(--r-sm); color: var(--body);
+    font-size: 13px; font-weight: 600; gap: 10px;
   }
   .sidenav a svg { width: 17px; height: 17px; opacity: .85; }
   .sidenav a:hover { background: var(--surface-2); color: var(--ink); }
-  .sidenav a.on { background: var(--primary-soft); color: var(--primary); font-weight: 650; }
+  .sidenav a.on { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
   .rail-plan {
     display: flex; flex-direction: column; gap: 2px; margin: 14px 6px 10px;
-    padding: 10px 12px; border-radius: 12px; background: var(--surface-2);
+    padding: 10px 12px; border-radius: var(--r-md); background: var(--surface-2);
     border: 1px solid var(--line); color: var(--body); text-decoration: none;
   }
-  .rail-plan b { font-size: 11.5px; color: var(--ink); }
-  .rail-plan span { font-size: 10.5px; color: var(--muted); }
+  .rail-plan b { font-size: 13px; color: var(--ink); }
+  .rail-plan span { font-size: 12px; color: var(--muted); }
   .rail-plan:hover { border-color: var(--primary); text-decoration: none; }
-  .rail-note { font-size: 10.5px; color: var(--muted-2); line-height: 1.45; }
+  .rail-note { font-size: 12px; color: var(--muted-2); line-height: 1.45; }
   .main { padding: 18px 24px 40px; }
   .page-head { margin-bottom: 16px; }
-  .page-head h1 { font-size: 26px; letter-spacing: -.025em; }
+  .page-head h1 { font-size: 24px; letter-spacing: -.025em; }
   .page-head .sub { font-size: 13px; color: var(--muted); }
   .panel {
-    border-radius: 14px; border-color: var(--line);
-    box-shadow: 0 1px 2px rgba(22,19,31,.05), 0 1px 3px rgba(22,19,31,.03);
+    border-radius: var(--r-md); border-color: var(--line);
+    box-shadow: none;
   }
-  .panel h2 { font-size: 17px; letter-spacing: -.015em; margin-bottom: 12px; }
+  .panel h2 { font-size: 18px; letter-spacing: -.015em; margin-bottom: 12px; }
   .hint { color: var(--muted); }
   .btn, .pill, .create, .connect-btn, button, input, textarea, select, summary {
     font-family: var(--font);
   }
-  .btn { border-radius: 10px; }
-  .pill { border-radius: 999px; }
-  .segmented { background: var(--surface-2); border: 1px solid var(--line); border-radius: 11px; }
-  .segmented a { border-radius: 8px; }
+  .btn { border-radius: var(--r-sm); }
+  .pill { border-radius: var(--r-md); }
+  .segmented { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md); }
+  .segmented a { border-radius: var(--r-sm); }
   .callout {
     border-left: 3px solid var(--primary); background: var(--primary-soft);
-    border-radius: 10px; padding: 10px 12px; font-size: 12.5px; color: var(--body);
+    border-radius: var(--r-sm); padding: 10px 12px; font-size: 13px; color: var(--body);
   }
   .callout.warn { border-color: var(--warn); background: var(--warn-bg); }
   .empty {
-    border: 1.5px dashed var(--line-strong); border-radius: 14px;
+    border: 1.5px dashed var(--line-strong); border-radius: var(--r-md);
     padding: 22px; text-align: center; color: var(--muted); background: var(--surface-2);
   }
   .empty b { display: block; color: var(--ink); margin-bottom: 4px; }
-  .kpi .label { font-size: 10.5px; letter-spacing: .06em; }
+  .kpi .label { font-size: 12px; letter-spacing: .06em; }
   .kpi .value { font-size: 24px; letter-spacing: -.03em; }
   .table th { padding: 9px 10px; }
   .table td { padding: 10px; }
@@ -8047,13 +9134,13 @@ SHELL_CSS = r"""
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .chip {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
-    border-radius: 999px; font-size: 11px; font-weight: 650; text-decoration: none;
+    border-radius: var(--r-md); font-size: 12px; font-weight: 600; text-decoration: none;
   }
   .chip-err { background: var(--err-bg); color: var(--err); }
   .chip-warn { background: var(--warn-bg); color: var(--warn); }
   .chip-ok { background: var(--ok-bg); color: var(--ok); }
   .chip-info { background: var(--info-bg); color: var(--info); }
-  .chip-accent { background: #F2FFD6; color: #3F6212; }
+  .chip-accent { background: var(--marigold-soft); color: #3F6212; }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
   @media (max-width: 1000px) { .two-col { grid-template-columns: 1fr; } }
 
@@ -8066,16 +9153,16 @@ SHELL_CSS = r"""
   .brand-preview { position: sticky; top: 78px; }
   .preview-card {
     background: var(--surface-2); border: 1px solid var(--line);
-    border-radius: 12px; padding: 14px; margin-top: 10px;
+    border-radius: var(--r-md); padding: 14px; margin-top: 10px;
   }
-  .preview-card p { margin: 5px 0 12px; font-size: 12.5px; }
+  .preview-card p { margin: 5px 0 12px; font-size: 13px; }
   .source-card {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px;
+    border: 1px solid var(--line); border-radius: var(--r-md); padding: 10px 12px; margin-bottom: 8px;
     background: var(--surface);
   }
-  .source-card b { display: block; font-size: 12.5px; color: var(--ink); }
-  .source-card .hint { display: block; font-size: 10.5px; }
+  .source-card b { display: block; font-size: 13px; color: var(--ink); }
+  .source-card .hint { display: block; font-size: 12px; }
   .source-card .row { flex: none; }
   @media (max-width: 1000px) {
     .brand-grid { grid-template-columns: 1fr; }
@@ -8101,30 +9188,30 @@ SHELL_CSS = r"""
 
   .plan-usage-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 14px; }
   .plan-usage { display: flex; flex-direction: column; gap: 5px; }
-  .plan-usage span { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted-2); }
+  .plan-usage span { font-size: 12px; font-weight: 600; color: var(--muted-2); }
   .plan-usage b { font-size: 18px; color: var(--ink); font-variant-numeric: tabular-nums; }
-  .usage { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+  .usage { height: 6px; border-radius: var(--r-md); background: var(--surface-2); overflow: hidden; }
   .usage span { display: block; height: 100%; background: var(--primary); }
   .plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); gap: 14px; margin-top: 14px; }
   .plan-card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
     padding: 18px; box-shadow: var(--sh-1); display: flex; flex-direction: column; gap: 9px;
   }
-  .plan-card.recommended { border-color: var(--primary); box-shadow: 0 8px 24px rgba(91,76,245,.14); }
+  .plan-card.recommended { border-color: var(--primary); box-shadow: none; }
   .plan-top { display: flex; align-items: center; gap: 8px; }
   .plan-top b { font-size: 15px; color: var(--ink); }
-  .plan-card .price { font-size: 22px; font-weight: 700; color: var(--ink); letter-spacing: -.03em; }
-  .plan-card ul { margin: 0; padding-left: 18px; color: var(--body); font-size: 12.5px; }
+  .plan-card .price { font-size: 24px; font-weight: 600; color: var(--ink); letter-spacing: -.03em; }
+  .plan-card ul { margin: 0; padding-left: 18px; color: var(--body); font-size: 13px; }
   .plan-card form { margin-top: auto; }
   .plan-card .btn { width: 100%; }
-  .plan-current { margin-top: auto; font-size: 12px; font-weight: 650; color: var(--ok); }
+  .plan-current { margin-top: auto; font-size: 13px; font-weight: 600; color: var(--ok); }
 
   .studio-draft-pick { display: flex; align-items: center; gap: 6px; }
   .studio-draft-pick select { height: 34px; margin: 0; max-width: 15rem; }
 
   .studio-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 14px; }
-  .studio-tabs .pill { cursor: pointer; border-radius: 999px; }
-  .studio-tabs .pill.on { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .studio-tabs .pill { cursor: pointer; border-radius: var(--r-md); }
+  .studio-tabs .pill.on { background: var(--primary); color: var(--on-ink); border-color: var(--primary); }
   .studio-tab[hidden] { display: none; }
   .kpis { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; margin: 12px 0 14px; }
 
@@ -8134,14 +9221,93 @@ SHELL_CSS = r"""
   .attention-strip .chip:hover { text-decoration: none; filter: brightness(.97); }
   .overview-grid { grid-template-columns: repeat(5, minmax(0,1fr)); gap: 12px; }
   .overview-stat {
-    background: var(--card); border-radius: 14px; padding: 14px 16px;
+    background: var(--card); border-radius: var(--r-md); padding: 14px 16px;
     box-shadow: var(--sh-1); border: 1px solid var(--line);
   }
   .overview-stat b { font-size: 24px; letter-spacing: -.03em; }
   .overview-stat:hover { border-color: var(--primary); text-decoration: none; }
-  .section-label { font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted-2); }
+  .section-label { font-size: 12px; font-weight: 600; color: var(--muted-2); }
   .filter-row { margin: 8px 0 4px; }
-  .status-line { color: var(--muted); font-size: 12px; }
+  .status-line { color: var(--muted); font-size: 13px; }
+  .rate-table td { white-space: nowrap; }
+  .rate-table td strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+  .rate-table td .hint { display: block; font-size: 12px; margin: 1px 0 0; }
+  .rate-delta { display: block; font-size: 12px; font-weight: 600; color: var(--muted-2); margin-top: 2px; }
+  .rate-delta.up { color: var(--ok); }
+  .rate-delta.down { color: var(--err); }
+
+  /* ============ redesign: today, pipeline, review, settings ============ */
+  .today-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 900px) { .today-grid { grid-template-columns: 1fr; } }
+  .today-kpis { grid-column: 1 / -1; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+  .panel-head h2 { margin: 0; }
+  .need-row { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .need-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .need-icon { width: 30px; height: 30px; border-radius: var(--r-sm); display: grid; place-items: center; font-weight: 600; flex: none; background: var(--warn-bg); color: var(--warn); }
+  .need-icon.err { background: var(--err-bg); color: var(--err); }
+  .need-icon.ok { background: var(--ok-bg); color: var(--ok); }
+  .need-copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
+  .need-copy strong { font-size: 13px; }
+  .next-row { display: flex; gap: 10px; align-items: center; padding: 8px 0; color: inherit; text-decoration: none; border-bottom: 1px solid var(--line); }
+  .next-row:last-child { border-bottom: 0; }
+  .next-thumb { width: 38px; height: 48px; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); flex: none; display: grid; place-items: center; }
+  .next-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .next-when { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+  .next-copy { display: grid; gap: 1px; min-width: 0; }
+  .next-copy strong { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .today-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 6px 0 12px; }
+  .today-stat { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md); padding: 10px 12px; display: grid; gap: 2px; }
+  .today-stat span { font-size: 12px;  color: var(--muted-2); font-weight: 600; }
+  .today-stat strong { font-size: 24px; letter-spacing: -.02em; }
+  .top-reel { display: flex; gap: 12px; align-items: center; padding: 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); color: inherit; text-decoration: none; }
+  .top-thumb { width: 56px; height: 70px; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); flex: none; display: grid; place-items: center; }
+  .top-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .top-copy { display: grid; gap: 2px; min-width: 0; }
+  .pipeline-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
+  @media (max-width: 1100px) { .pipeline-grid { grid-template-columns: 1fr; } }
+  .pipeline-col { min-width: 0; }
+  .clip-list { margin: 10px 0; }
+  .clip-row { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .clip-row:last-child { border-bottom: 0; }
+  .clip-thumb { width: 34px; height: 44px; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); flex: none; display: grid; place-items: center; }
+  .clip-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .clip-name { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .prepare-strip { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  .dropzone { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 12px; margin: 8px 0; border: 1.5px dashed var(--line-strong); border-radius: var(--r-md); background: var(--surface-2); }
+  .dropzone input[type="file"] { flex: 1 1 140px; min-width: 0; font-size: 13px; }
+  .review-list { display: grid; gap: 2px; margin: 6px 0; }
+  .review-row { display: flex; gap: 9px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-weight: 400; }
+  .review-row:last-child { border-bottom: 0; }
+  .review-thumb { width: 38px; height: 48px; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); flex: none; display: grid; place-items: center; }
+  .review-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .review-copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
+  .review-copy strong { font-size: 13px; font-weight: 600; }
+  .next-list { margin: 10px 0; }
+  .review-page { max-width: 560px; margin: 0 auto; }
+  .review-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .review-top h1 { font-size: 24px; margin: 0; }
+  .review-card { padding: 16px; }
+  .review-media { background: var(--surface-3); border-radius: var(--r-md); overflow: hidden; display: grid; place-items: center; min-height: 280px; }
+  .review-media-thumb img { max-width: 100%; max-height: 60vh; display: block; object-fit: contain; }
+  .review-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0 6px; }
+  .review-caption { font-size: 15px; line-height: 1.5; margin: 4px 0 14px; }
+  .review-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .review-actions form { margin: 0; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .settings-card { display: grid; gap: 3px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); color: inherit; text-decoration: none; box-shadow: var(--sh-1); }
+  .settings-card:hover { border-color: var(--primary); text-decoration: none; }
+  .settings-card strong { font-size: 13px; }
+  .insights-reels details summary { cursor: pointer; font-weight: 600; font-size: 13px; list-style: none; }
+  .insights-reels details summary::-webkit-details-marker { display: none; }
+  .insights-reels details p { margin: 6px 0 0; }
+  .drawer-close { display: none; }
+  @media (min-width: 1001px) {
+    .drawer-backdrop { position: fixed; inset: 0; background: rgba(17, 19, 24, .34); z-index: 55; }
+    .drawer-shell { position: fixed; top: 72px; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); z-index: 60; overflow: auto; }
+    .drawer-shell .side-panel { position: static; max-height: none; box-shadow: var(--sh-3); }
+    .drawer-close { display: inline-flex; margin-left: auto; }
+  }
 
   @media (max-width: 1000px) {
     .topbar { height: auto; flex-wrap: wrap; padding: 10px 14px; gap: 10px; }
@@ -8160,9 +9326,311 @@ SHELL_CSS = r"""
     .plan-usage-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
   }
 
+
+  /* ============ reel rail layer: ink, paper, marigold; posters carry the colour ============ */
+  :root { --surface: var(--card); }
+  body { background: var(--bg); }
+  .mobile-search { display: none; }
+  .sr-only {
+    position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  h1, .page-head h1 { font-weight: 600; font-stretch: 87.5%; letter-spacing: -.01em; }
+  .page-head h1 { font-size: 36px; line-height: 1.1; }
+  h2, .panel h2 { font-weight: 600; letter-spacing: 0; }
+  .page-head .sub { font-size: 15px; color: var(--muted); }
+  .page-head .sub .sep { display: none; }
+
+  /* shell */
+  .topbar { background: var(--card); backdrop-filter: none; }
+  html[data-theme="dark"] .topbar { background: var(--card); }
+  .brand { font-size: 18px; font-weight: 600; font-stretch: 87.5%; letter-spacing: 0; }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: var(--r-sm); background: var(--ink);
+    display: grid; place-items: center; color: transparent;
+  }
+  .brand .brand-mark i { width: 9px; height: 16px; border-radius: 2px; background: var(--marigold); display: block; box-shadow: none; position: static; }
+  .brand .brand-mark i::after { display: none; }
+  .rail { background: var(--card); }
+  .sidenav a { font-size: 15px; font-weight: 400; color: var(--body); padding: 9px 12px; }
+  .sidenav a.on { background: var(--surface-3); color: var(--ink); font-weight: 600; box-shadow: inset 3px 0 0 var(--marigold); }
+  .ws-pick select, .account-switch select, select {
+    appearance: none; -webkit-appearance: none;
+    padding-right: 30px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235C6170' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 8px center; background-size: 16px;
+  }
+  .ws-pick select, .account-switch select {
+    height: 34px; border: 1px solid var(--line); border-radius: var(--r-sm);
+    background-color: var(--card); color: var(--ink); font: 600 13px var(--font); padding-left: 10px;
+  }
+  .ws-pick { margin: 0 0 12px; }
+  .ws-pick select { width: 100%; }
+  .bottomnav { background: var(--card); backdrop-filter: none; }
+  .bottomnav a.on { color: var(--ink); box-shadow: inset 0 3px 0 var(--marigold); border-radius: 0; }
+
+  /* buttons: ink primary, quiet pills */
+  button, .create { font-weight: 600; }
+  .pill, button.pill, a.pill, label.pill { border-radius: var(--r-sm); text-decoration: none; }
+  label.pill {
+    display: inline-flex; align-items: center; height: 30px; padding: 0 11px;
+    background: var(--card); color: var(--ink); border: 1px solid var(--line-strong);
+    font: 600 13px var(--font);
+  }
+  label.pill:hover, summary.pill:hover { background: var(--surface-2); }
+  summary.pill {
+    list-style: none; cursor: pointer; height: 30px; padding: 0 11px;
+    background: var(--card); color: var(--ink); border: 1px solid var(--line-strong);
+    font: 600 13px var(--font);
+  }
+  summary.pill::-webkit-details-marker { display: none; }
+  select { padding-left: 10px; }
+  .create { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
+  .create:hover { background: var(--primary-hover); }
+
+  /* surfaces: rules and space, not boxes */
+  .panel { box-shadow: none; }
+  .kpi, .kpi:hover { box-shadow: none; transform: none; }
+  .chip { font-weight: 600; }
+  a:hover { text-decoration-thickness: 1px; }
+
+  /* lanes */
+  .lane { padding: 22px 0 26px; border-top: 1px solid var(--line); }
+  .lane:first-of-type, .needs + .lane { border-top: 0; }
+  .lane-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 14px; }
+  .lane-head h2 { margin: 0; font-size: 24px; font-stretch: 87.5%; }
+  .lane-head > .hint { flex: 1 1 auto; font-size: 13px; }
+  .lane-head > .pill, .lane-head > form, .lane-head > .import-form { margin-left: auto; }
+  .lane-actions { display: flex; gap: 8px; align-items: center; margin: 0 0 0 auto; }
+  .lane-note { margin: 12px 0 0; font-size: 13px; }
+  .lane-note.err { color: var(--err); }
+  .rail-empty { margin: 0; padding: 26px 0; }
+
+  /* the reel rail */
+  .reel-rail {
+    list-style: none; margin: 0; padding: 0 0 10px;
+    display: grid; grid-auto-flow: column; grid-auto-columns: 128px; gap: 16px;
+    overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: thin;
+  }
+  .reel-rail > .reel {
+    display: flex; flex-direction: column; gap: 6px; min-width: 0;
+    padding: 0; border: 0; scroll-snap-align: start; position: relative;
+  }
+  .reel-poster {
+    position: relative; display: block; width: 100%; aspect-ratio: 9 / 16;
+    border-radius: var(--r-md); overflow: hidden; background: var(--surface-3);
+    color: inherit; text-decoration: none;
+  }
+  .reel-poster img, .reel-poster video { width: 100%; height: 100%; object-fit: cover; display: block; margin: 0; border-radius: 0; max-height: none; }
+  .reel-poster .mini, .reel-poster > span:not(.reel-badge):not(.reel-nets) {
+    width: 100%; height: 100%; display: grid; place-items: center; color: var(--muted); font-size: 13px;
+  }
+  .reel-blank { width: 100%; height: 100%; display: block; background: var(--surface-3); }
+  a.reel-poster:hover img { filter: brightness(1.04); }
+  .reel-badge { position: absolute; left: 6px; top: 6px; }
+  .reel-badge .status { font-size: 12px; }
+  .reel-when { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .reel-title {
+    font-size: 13px; line-height: 1.35; color: var(--muted);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere;
+  }
+  .reel.is-next .reel-poster { outline: 3px solid var(--marigold); outline-offset: 3px; }
+  .reel.is-next .reel-poster::after {
+    content: "Next"; position: absolute; left: 6px; top: 6px;
+    background: var(--marigold); color: #16181D; border-radius: var(--r-sm);
+    padding: 0 7px; font-size: 12px; font-weight: 600; line-height: 20px;
+  }
+  .reel-nets { display: inline-flex; gap: 4px; }
+  .reel-poster .reel-nets {
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 7px 6px;
+    background: linear-gradient(to top, rgba(0,0,0,.55), transparent); color: #fff;
+  }
+  .net-dot { width: 16px; height: 16px; display: grid; place-items: center; color: inherit; }
+  .reel-poster .net-dot { color: #fff; }
+  .net-dot svg { width: 14px; height: 14px; fill: currentColor; }
+  .reel-act { margin: 0; }
+  .reel-act .pill { width: 100%; height: 30px; }
+  .reel-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--body); cursor: pointer; }
+  .reel-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
+  .reel-open { font-size: 13px; color: var(--muted); }
+  .review-row .reel-open { position: absolute; right: 6px; top: 6px; background: var(--card); padding: 0 8px; border-radius: var(--r-sm); line-height: 24px; text-decoration: none; color: var(--ink); }
+  .lane:not(:has(.reel-check input:checked)) #schedule-checked .create { opacity: .45; pointer-events: none; }
+  .import-btn { cursor: pointer; position: relative; }
+  .import-form { margin: 0; }
+  .prepare-strip {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+    margin: 16px 0 0; padding: 14px 0 0; border-top: 1px dashed var(--line);
+  }
+  .prepare-strip select { width: auto; height: 34px; margin: 0; }
+  .prepare-strip label.hint { display: inline-flex; gap: 6px; align-items: center; color: var(--body); font-size: 13px; }
+
+  /* Today */
+  .needs { display: grid; gap: 8px; margin: 0 0 8px; }
+  .need-bar {
+    display: flex; align-items: center; gap: 14px; padding: 12px 14px;
+    background: var(--marigold-soft); border-left: 4px solid var(--marigold); border-radius: var(--r-sm);
+    color: var(--ink);
+  }
+  .need-bar .need-copy { display: grid; gap: 1px; flex: 1; min-width: 0; }
+  .need-bar .need-copy strong { font-size: 15px; }
+  .need-bar .need-copy span { font-size: 13px; color: var(--body); }
+  .need-bar .pill { background: var(--card); border-color: transparent; }
+  .today-line { font-size: 18px; line-height: 1.5; margin: 0 0 16px; color: var(--body); max-width: 60ch; }
+  .today-line b { font-size: 24px; font-weight: 600; color: var(--ink); font-stretch: 87.5%; }
+  .today-line .rate-delta { display: inline; font-size: 15px; margin: 0; }
+  .top-reel { display: flex; gap: 14px; align-items: center; padding: 0; border: 0; background: transparent; max-width: 640px; }
+  .top-reel .top-thumb { width: 72px; aspect-ratio: 9 / 16; height: auto; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); flex: none; display: block; }
+  .top-reel .top-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .top-copy { display: grid; gap: 2px; }
+  .top-label { font-size: 13px; color: var(--muted); }
+  .top-copy strong { font-size: 15px; }
+  .stale { color: var(--warn); }
+
+  /* Review on phones: the poster is the page */
+  .review-media-thumb { display: block; width: min(320px, 100%); aspect-ratio: 9 / 16; margin: 0 auto; border-radius: var(--r-md); overflow: hidden; background: var(--surface-3); }
+  .review-media-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+  /* phone: one-row header */
+  @media (max-width: 1000px) {
+    .topbar { height: 56px; flex-wrap: nowrap; padding: 0 12px; gap: 8px; }
+    .global-search { display: none; }
+    .brand > span:last-child { display: none; }
+    .mobile-search { display: grid; }
+    .account-switch select { max-width: 9.5rem; }
+    .mobile-workspace { display: none; }
+    .page-head h1 { font-size: 24px; }
+    .reel-rail { grid-auto-columns: 112px; gap: 12px; }
+    .lane-head h2 { font-size: 18px; }
+    .today-line b { font-size: 18px; }
+    .today-line { font-size: 15px; }
+  }
+  @media (max-width: 600px) {
+    .need-bar { flex-wrap: wrap; }
+    .lane-head > .hint { flex-basis: 100%; order: 3; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .reel-rail { scroll-behavior: auto; }
+  }
+
+  /* Calendar: one filter bar, posters in the week view */
+  .cal-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin: 0 0 16px; }
+  .cal-bar .network-strip { margin: 0; }
+  .network-strip a svg { width: 14px; height: 14px; fill: currentColor; }
+  .network-strip a.on { box-shadow: none; }
+  .cal-bar .queue-filters { margin: 0; }
+  .cal-bar-end { display: flex; gap: 8px; align-items: center; margin-left: auto; flex-wrap: wrap; }
+  .segmented { display: inline-flex; gap: 2px; padding: 3px; background: var(--surface-3); border: 0; border-radius: var(--r-sm); }
+  .segmented a { padding: 5px 11px; border-radius: 6px; font-size: 13px; font-weight: 600; color: var(--muted); text-decoration: none; }
+  .segmented a.on { background: var(--card); color: var(--ink); }
+  .cal-tip { margin: 12px 0 0; font-size: 13px; }
+  .week-scroll > .week .week-card { padding: 0; overflow: hidden; border-radius: var(--r-md); }
+  .week-scroll > .week .week-card a.week-link {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "img" "top" "state" "cap";
+    row-gap: 4px; padding: 0 0 8px;
+  }
+  .week-scroll > .week .week-card a.week-link > img,
+  .week-scroll > .week .week-card a.week-link > .mini {
+    width: 100%; height: auto; aspect-ratio: 9 / 16; border-radius: 0; object-fit: cover;
+  }
+  .week-scroll > .week .week-card .wc-top,
+  .week-scroll > .week .week-card .wc-state,
+  .week-scroll > .week .week-card strong { padding: 0 8px; }
+  .week-scroll > .week .week-card .wc-time { font-size: 13px; color: var(--ink); }
+  .week-scroll > .week .week-card .wc-top .badge { width: 16px; height: 16px; }
+  .week-scroll > .week .week-card .wc-top .badge svg { width: 10px; height: 10px; }
+  .month .week-card img { width: 40px; height: 56px; }
+  .day-name { font-size: 13px; color: var(--muted); }
+  .day-name b { font-size: 18px; color: var(--ink); font-weight: 600; }
+  .week-card.failed { background: var(--err-bg); border-color: transparent; }
+  .today-mark { background: var(--marigold); color: #16181D; border-radius: var(--r-sm); padding: 0 6px; font-size: 12px; font-weight: 600; }
+
+  /* Create: split button */
+  .split-button { display: inline-flex; position: relative; }
+  .split-button > .create { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .split-more { position: relative; }
+  .split-more > summary { list-style: none; border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 0 9px; border-left: 1px solid rgba(255,255,255,.25); cursor: pointer; }
+  .split-more > summary::-webkit-details-marker { display: none; }
+  .split-menu { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 60; min-width: 170px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--sh-3); padding: 6px; }
+  .split-menu button { width: 100%; justify-content: flex-start; background: transparent; color: var(--ink); border: 0; }
+  .split-menu button:hover { background: var(--surface-2); color: var(--ink); }
+  .variant-fold > summary, .field-help > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--body); }
+
+  /* Settings: four groups */
+  .settings-group { padding: 18px 0 20px; border-top: 1px solid var(--line); display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 12px 24px; }
+  .settings-group:first-of-type { border-top: 0; padding-top: 4px; }
+  .settings-group h2 { margin: 6px 0 0; font-size: 18px; }
+  .settings-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+  .settings-card { border-radius: var(--r-md); }
+  .settings-elsewhere { max-width: 70ch; margin-top: 8px; }
+  @media (max-width: 760px) { .settings-group { grid-template-columns: 1fr; } }
+
+  /* phone pass */
+  a.pill, button.pill, .pill { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+  .reel-grid { grid-auto-flow: row; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); grid-auto-columns: auto; overflow: visible; margin: 12px 0 16px; }
+  @media (max-width: 1000px) {
+    .network-strip, .queue-filters {
+      display: flex; flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none;
+    }
+    .network-strip::-webkit-scrollbar, .queue-filters::-webkit-scrollbar { display: none; }
+    .network-strip a, .queue-filters a { flex: none; white-space: nowrap; }
+    .cal-bar { gap: 8px; }
+    .cal-bar-end { margin-left: 0; width: 100%; justify-content: space-between; }
+    table.table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .bottomnav { justify-content: space-around; }
+    .bottomnav a { flex: 1 1 0; min-width: 0; padding: 5px 2px; }
+    .head-actions { flex-wrap: wrap; }
+    .reel-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+
+  /* phone pass 2: reachable actions, comfortable taps, menus on screen */
+  @media (max-width: 1000px) {
+    .actions-bar {
+      position: sticky; bottom: calc(58px + env(safe-area-inset-bottom)); z-index: 30;
+      flex-wrap: nowrap; padding: 8px 10px; gap: 8px; margin: 12px -2px 0;
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
+    }
+    .actions-bar > .hint { display: none; }
+    .actions-right { margin-left: 0; width: 100%; flex-wrap: nowrap; justify-content: flex-end; }
+    .actions-right > .pill { flex: 1 1 auto; }
+    .pill, a.pill, button.pill, label.pill, button, .create, select, .icon-btn { min-height: 40px; }
+    input:not([type=checkbox]):not([type=radio]):not([type=hidden]), textarea { min-height: 40px; font-size: 16px; }
+    .segmented a, .network-strip a, .queue-filters a { min-height: 36px; display: inline-flex; align-items: center; }
+    .reel-check { min-height: 32px; }
+    .mini-menu-body, .split-menu, .avatar-pop { max-width: calc(100vw - 24px); }
+    .mini-menu-body { right: auto; left: 0; }
+    main { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  }
+
+  @media (max-width: 1000px) {
+    input[type=checkbox], input[type=radio] { width: 20px; height: 20px; }
+    details > summary { min-height: 40px; display: flex; align-items: center; }
+    .avatar-summary, .split-more > summary { min-height: 0; }
+    .day-name a { display: inline-flex; align-items: center; min-height: 36px; padding: 0 4px; }
+    body { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
+    .avatar { width: 36px; height: 36px; }
+    .brand-mark { width: 36px; height: 36px; }
+  }
+
+  /* phone calendar: an agenda, not seven columns */
+  @media (max-width: 700px) {
+    .week-scroll { overflow-x: visible; }
+    .week-scroll .week, .week-scroll > .week { width: auto; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .week-scroll .day { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: start; min-height: 0; }
+    .week-scroll .day > .day-name { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 0; }
+    .week-scroll .day > .day-name .day-month { margin: 0; }
+    .month .day { grid-template-columns: minmax(0, 1fr); }
+    .month .week-card a.week-link { grid-template-columns: 40px minmax(0, 1fr); }
+    .week-scroll .day:not(:has(.week-card)) { opacity: .7; }
+    .week-scroll .day:not(:has(.week-card))::after { content: "Nothing scheduled"; grid-column: 1 / -1; font-size: 13px; color: var(--muted); }
+  }
+
+  @media (max-width: 1000px) { .page-head .head-actions > a.create[href="/compose"] { display: none; } }
 """
 
 
+
+SHELL_CSS_NAME = "app-" + hashlib.sha256(SHELL_CSS.encode()).hexdigest()[:12] + ".css"
 
 
 PLATFORM_GLYPHS = {
@@ -8194,6 +9662,14 @@ PLATFORM_GLYPHS = {
 }
 
 NAV_GLYPHS = {
+    "today": '<path d="M4 18h16M7 18a5 5 0 0 1 10 0M12 6v2.5M5.2 10.2l1.7 1.3M18.8 10.2l-1.7 1.3" '
+             'fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+    "pipeline": '<rect x="3" y="5" width="5" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+                '<rect x="9.5" y="5" width="5" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+                '<rect x="16" y="5" width="5" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+    "review": '<rect x="6.5" y="3" width="11" height="18" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+              '<path d="m9.6 12.2 1.8 1.8 3.4-3.6" fill="none" stroke="currentColor" stroke-width="1.8" '
+              'stroke-linecap="round" stroke-linejoin="round"/>',
     "analytics": '<path d="M4 19V11M10 19V4M16 19v-6M22 19H2" fill="none" '
                  'stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
     "planning": '<rect x="3" y="5" width="18" height="15" rx="2.5" fill="none" '
@@ -8273,11 +9749,17 @@ def theme_toggle_html():
 
 
 def page_shell(title, body, search_value=""):
-    if title in {"Home", "Analytics", "Connect", "Connected"}:
-        active = "analytics"
-    elif title in {"Compose", "Create post"}:
+    if title in {"Home", "Today", "Connect", "Connected"}:
+        active = "today"
+    elif title in {"Insights", "Analytics"}:
+        active = "insights"
+    elif title == "Pipeline":
+        active = "pipeline"
+    elif title == "Review":
+        active = "review"
+    elif title in {"Compose", "Create", "Create post"}:
         active = "compose"
-    elif title in {"Schedule", "Planning"}:
+    elif title in {"Schedule", "Planning", "Calendar"}:
         active = "planning"
     elif title == "Queue":
         active = "queue"
@@ -8286,9 +9768,11 @@ def page_shell(title, body, search_value=""):
     elif title == "Approvals":
         active = "approvals"
     elif title == "Reel Studio":
-        active = "studio"
+        active = "pipeline"
     elif title == "Connections":
         active = "connections"
+    elif title in {"Settings"}:
+        active = "settings"
     elif title == "Plan":
         active = "plan"
     elif title == "Brand":
@@ -8302,7 +9786,7 @@ def page_shell(title, body, search_value=""):
     account_menu = account_switch_html(title)
     can_create = not auth.enabled() or auth.role_allows(current_role(), "content")
     create_side = (
-        f'<a class="{nav_class("compose")}" href="/compose">{nav_glyph("compose")}<span>Create post</span></a>'
+        f'<a class="{nav_class("compose")}" href="/compose">{nav_glyph("compose")}<span>Create</span></a>'
         if can_create else ""
     )
     create_bottom = (
@@ -8315,15 +9799,16 @@ def page_shell(title, body, search_value=""):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f7f6fb">
+<meta name="theme-color" content="#F3F4F6">
 <title>{html.escape(title)} · SocReel</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%235B4CF5'/%3E%3Cstop offset='.55' stop-color='%238B7CFF'/%3E%3Cstop offset='1' stop-color='%23C7F751'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M13 10.5v11l9-5.5z' fill='white'/%3E%3C/svg%3E">
-<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%235B4CF5'/%3E%3Cstop offset='.55' stop-color='%238B7CFF'/%3E%3Cstop offset='1' stop-color='%23C7F751'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M13 10.5v11l9-5.5z' fill='white'/%3E%3C/svg%3E">
-<style>{SHELL_CSS}</style>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2316181D'/%3E%3Crect x='11' y='6' width='10' height='20' rx='2.5' fill='%23F2A007'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2316181D'/%3E%3Crect x='11' y='6' width='10' height='20' rx='2.5' fill='%23F2A007'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/{SHELL_CSS_NAME}">
 </head>
 <body data-theme="{current_theme()}">
 <header class="topbar">
-  <a class="brand" href="/"><span class="brand-mark">S</span><span>SocReel</span></a>
+  <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i></span><span>SocReel</span></a>
   <form class="global-search" method="get" action="/search">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
     <input type="search" name="q" placeholder="Search posts, media, pages" aria-label="Search SocReel" value="{html.escape(search_value, quote=True)}">
@@ -8331,6 +9816,7 @@ def page_shell(title, body, search_value=""):
   <div class="topbar-right">
     <div class="mobile-workspace">{workspace_switch_html()}</div>
     {account_menu}
+    <a class="icon-btn mobile-search" href="/search" aria-label="Search" title="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></a>
     {theme_toggle_html()}
     {notifications_html()}
     {avatar_menu_html()}
@@ -8340,35 +9826,26 @@ def page_shell(title, body, search_value=""):
   <aside class="rail">
     {workspace_switch_html()}
     <nav class="sidenav" aria-label="Sections">
-      <span class="rail-label">Content</span>
-      <a class="{nav_class("analytics")}" href="/">{nav_glyph("analytics")}<span>Analytics</span></a>
-      <a class="{nav_class("planning")}" href="/schedule">{nav_glyph("planning")}<span>Planning</span></a>
-      <a class="{nav_class("studio")}" href="/studio">{nav_glyph("studio")}<span>Reel Studio</span></a>
-      <a class="{nav_class("library")}" href="/library">{nav_glyph("library")}<span>Library</span></a>
+      <a class="{nav_class("today")}" href="/">{nav_glyph("today")}<span>Today</span></a>
+      <a class="{nav_class("pipeline")}" href="/pipeline">{nav_glyph("pipeline")}<span>Pipeline</span></a>
+      <a class="{nav_class("planning")}" href="/schedule">{nav_glyph("planning")}<span>Calendar</span></a>
+      <a class="{nav_class("insights")}" href="/insights">{nav_glyph("analytics")}<span>Insights</span></a>
       {create_side}
-      <span class="rail-label">Operations</span>
-      <a class="{nav_class("queue")}" href="/queue">{nav_glyph("queue")}<span>Queue</span></a>
-      <a class="{nav_class("approvals")}" href="/approvals">{nav_glyph("approvals")}<span>Approvals</span></a>
-      <span class="rail-label">Channels</span>
-      <a class="{nav_class("connections")}" href="/connections">{nav_glyph("connections")}<span>Connections</span></a>
+      <a class="{nav_class("settings")}" href="/settings">{nav_glyph("settings")}<span>Settings</span></a>
     </nav>
-    <div class="rail-foot">
-      {rail_plan_html()}
-      <p class="rail-note">Private by default. Your media stays on this machine until it is published.</p>
-    </div>
+
   </aside>
   <main>
 {body}
   </main>
 </div>
 <nav class="bottomnav" aria-label="Primary">
-  <a class="{nav_class("analytics")}" href="/">{nav_glyph("analytics")}<span>Analytics</span></a>
-  <a class="{nav_class("planning")}" href="/schedule">{nav_glyph("planning")}<span>Planning</span></a>
-  <a class="{nav_class("queue")}" href="/queue">{nav_glyph("queue")}<span>Queue</span></a>
-  <a class="{nav_class("studio")}" href="/studio">{nav_glyph("studio")}<span>Studio</span></a>
-  <a class="{nav_class("approvals")}" href="/approvals">{nav_glyph("approvals")}<span>Approvals</span></a>
+  <a class="{nav_class("today")}" href="/">{nav_glyph("today")}<span>Today</span></a>
+  <a class="{nav_class("pipeline")}" href="/pipeline">{nav_glyph("pipeline")}<span>Pipeline</span></a>
+  <a class="{nav_class("review")}" href="/review">{nav_glyph("review")}<span>Review</span></a>
   {create_bottom}
-  <a class="{nav_class("connections")}" href="/connections">{nav_glyph("connections")}<span>Connections</span></a>
+  <a class="{nav_class("planning")}" href="/schedule">{nav_glyph("planning")}<span>Calendar</span></a>
+  <a class="{nav_class("insights")}" href="/insights">{nav_glyph("analytics")}<span>Insights</span></a>
 </nav>
 {UPDATES_SCRIPT}
 </body>
@@ -8899,7 +10376,8 @@ def render_result_strip(payload, network="all", channel=None, history=None):
         titles.append("Instagram")
     if network in {"all", "facebook"}:
         titles.append("Facebook")
-    spark_colors = {"Instagram": "#6228d7", "Facebook": "#1877f2", "YouTube": "#e11d48"}
+    spark_colors = {"Instagram": "#16181d", "Facebook": "#1877f2", "YouTube": "#e11d48"}
+    missing = []
     for title in titles:
         block = (payload or {}).get(title.lower()) or {}
         if not block:
@@ -8912,8 +10390,14 @@ def render_result_strip(payload, network="all", channel=None, history=None):
         action_spark = metric_spark(history, title.lower(), "interactions", spark_colors[title])
         reach_spark = metric_spark(history, title.lower(), "reach", spark_colors[title])
         tiles.append(kpi(f"{title} followers", block.get("followers"), deltas.get("followers"), fol_spark))
-        tiles.append(kpi(f"{title} {view_name.lower()}", block.get("views"), deltas.get("views"), view_spark))
-        tiles.append(kpi(f"{title} {action_name.lower()}", block.get("interactions"), deltas.get("interactions"), action_spark))
+        for label, value, delta, spark in (
+            (view_name.lower(), block.get("views"), deltas.get("views"), view_spark),
+            (action_name.lower(), block.get("interactions"), deltas.get("interactions"), action_spark),
+        ):
+            if value is None:
+                missing.append(f"{title} {label}")
+            else:
+                tiles.append(kpi(f"{title} {label}", value, delta, spark))
         if block.get("reach") is not None:
             tiles.append(kpi(f"{title} reach", block.get("reach"), deltas.get("reach"), reach_spark))
     if network == "all" and channel is not None:
@@ -8935,7 +10419,13 @@ def render_result_strip(payload, network="all", channel=None, history=None):
             )
     if not tiles:
         return ""
-    return '<section class="panel result-strip"><h2>Last 30 days</h2>' f'<div class="kpis">{"".join(tiles)}</div></section>'
+    gap_note = ""
+    if missing:
+        gap_note = (
+            f'<p class="hint">{html.escape(" and ".join(missing))} did not come back for this period, '
+            "so they are not shown. Refresh later to try again.</p>"
+        )
+    return '<section class="panel result-strip"><h2>Last 30 days</h2>' f'<div class="kpis">{"".join(tiles)}</div>{gap_note}</section>'
 
 
 def render_reply_tone(tone):
@@ -8981,7 +10471,8 @@ def sparkline(points, key):
 METRIC_KEYS = (
     ("followers", "Followers"),
     ("views", "Views"),
-    ("interactions", "Interactions"),
+    ("reach", "Reach"),
+    ("interactions", "Engagement"),
 )
 
 
@@ -9100,7 +10591,7 @@ def trend_metric_view(points, names, key, color_map, label_map, hint, label, met
 
 
 def render_trend(points, network, days=90):
-    colors = {"instagram": "#6228d7", "facebook": "#1877f2", "youtube": "#ff0033"}
+    colors = {"instagram": "#16181d", "facebook": "#1877f2", "youtube": "#ff0033"}
     display = {"instagram": "Instagram", "facebook": "Facebook", "youtube": "YouTube"}
     if network == "all":
         present = [
@@ -9115,6 +10606,7 @@ def render_trend(points, network, days=90):
     hints = {
         "followers": "Followers at each save. One line for each network with a history.",
         "views": "Views saved at the same time. The 30-day total.",
+        "reach": "Accounts reached at each save.",
         "interactions": "Likes, comments, saves and shares at each save.",
     }
     if network == "youtube":
@@ -9124,8 +10616,24 @@ def render_trend(points, network, days=90):
         if network == "youtube" and key == "interactions":
             continue
         view_label = "Subscribers" if network == "youtube" and key == "followers" else label
+        key_names = list(names)
+        hint = hints[key]
+        if len(key_names) > 1:
+            peaks = {
+                name: max((value for _moment, value in metric_series(points, name, key)), default=0)
+                for name in key_names
+            }
+            top = max(peaks.values()) if peaks else 0
+            small = [name for name in key_names if top and peaks[name] < top * 0.05]
+            if small and len(small) < len(key_names):
+                key_names = [name for name in key_names if name not in small]
+                left_out = " and ".join(display[name] for name in small)
+                hint += (
+                    f" {left_out} is left out here because its numbers are too small to read on the same scale."
+                    f" Choose {left_out} above to see it."
+                )
         view = trend_metric_view(
-            points, names, key, colors, display, hints[key],
+            points, key_names, key, colors, display, hint,
             f"{view_label} over {days} days", view_label,
         )
         if view:
@@ -9144,7 +10652,7 @@ def render_trend(points, network, days=90):
     return (
         '<section class="panel trend-card">'
         '<div class="trend-head"><div><h2>Audience growth</h2>'
-        f'<p class="hint">{scope} · Last {days} days</p></div>'
+        f'<p class="hint">{scope}, last {days} days</p></div>'
         f'<div class="trend-tabs" role="tablist">{"".join(tabs)}</div></div>'
         + "".join(view for _key, _label, view in views)
         + "</section>"
@@ -9380,7 +10888,7 @@ def network_strip(current, page, post_id=None, month=False):
     links = []
     for name in NETWORK_CHOICES:
         if page == "home":
-            href = "/?network=" + name
+            href = "/insights?network=" + name
         else:
             href = schedule_href(
                 post_id if str(post_id or "").isdigit() else None,
@@ -9388,7 +10896,8 @@ def network_strip(current, page, post_id=None, month=False):
                 network=name,
             )
         mark = " on" if name == shown else ""
-        links.append(f'<a class="{mark.strip()}" href="{html.escape(href)}">{NETWORK_LABELS[name]}</a>')
+        glyph = platform_glyph(name) if name != "all" else ""
+        links.append(f'<a class="{mark.strip()}" href="{html.escape(href)}">{glyph}<span>{NETWORK_LABELS[name]}</span></a>')
     return '<nav class="network-strip" aria-label="Network">' + "".join(links) + "</nav>"
 
 
@@ -9497,6 +11006,10 @@ def render_attention(attention):
         count = int(attention["drafts"])
         noun = "draft" if count == 1 else "drafts"
         items.append(f'<a class="chip chip-info" href="/schedule"><span class="dot"></span>{count} {noun} not queued</a>')
+    if attention.get("held"):
+        count = int(attention["held"])
+        noun = "reel" if count == 1 else "reels"
+        items.append(f'<a class="chip chip-err" href="/studio#held"><span class="dot"></span>{count} {noun} held by QC</a>')
     if attention.get("connections"):
         count = int(attention["connections"])
         noun = "connection warning" if count == 1 else "connection warnings"
@@ -9512,6 +11025,56 @@ def render_attention(attention):
     )
 
 
+OVERVIEW_PLAY_ICON = (
+    '<svg viewBox="0 0 24 24" aria-hidden="true">'
+    '<rect x="3" y="5" width="18" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+    '<path d="m10 9 5 3-5 3z" fill="currentColor"/></svg>'
+)
+OVERVIEW_CHECK_ICON = (
+    '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>'
+)
+OVERVIEW_ALERT_ICON = (
+    '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" '
+    'stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 8v4.5M12 16v.5"/></svg>'
+)
+OVERVIEW_CLOCK_ICON = (
+    '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" '
+    'stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>'
+)
+
+
+def overview_thumb(post):
+    """A quiet 40px still for the dashboard lists, with a fallback tile."""
+    if post is None:
+        return ""
+    row = post["row"]
+    name = row["media_path"] if "media_path" in row.keys() else None
+    still = None
+    if "cover_ms" in row.keys() and row["cover_ms"] is not None:
+        still = thumb_file(f"cover:{row['id']}")
+    still = still or cover_name(post)
+    if not still and safe_media_name(name):
+        if row["media_kind"] == "image":
+            return f'<span class="overview-thumb"><img src="/media/{html.escape(name)}" alt=""></span>'
+        still = video_still(MEDIA_DIR / name, "media:" + name, MEDIA_DIR)
+    if still:
+        return f'<span class="overview-thumb"><img src="/thumbs/{html.escape(still)}" alt=""></span>'
+    return f'<span class="overview-thumb">{OVERVIEW_PLAY_ICON}</span>'
+
+
+def activity_tile(action):
+    """An action-tinted tile for audit events that do not name a post."""
+    action = str(action or "")
+    if action in {"publish_failed", "publish_blocked"}:
+        return f'<span class="overview-thumb err">{OVERVIEW_ALERT_ICON}</span>'
+    if action == "publish_uncertain":
+        return f'<span class="overview-thumb warn">{OVERVIEW_ALERT_ICON}</span>'
+    if action.startswith("publish_"):
+        return f'<span class="overview-thumb ok">{OVERVIEW_CHECK_ICON}</span>'
+    return f'<span class="overview-thumb">{OVERVIEW_CLOCK_ICON}</span>'
+
+
 def render_overview(overview):
     stats = (
         ("Published", overview.get("published", 0), "/queue?status=published"),
@@ -9525,14 +11088,16 @@ def render_overview(overview):
         for label, value, href in stats
     )
     upcoming = "".join(
-        f'<li><a href="/schedule?post={int(item["id"])}">{html.escape(item["title"])}</a>'
-        f' <span class="hint">{html.escape(item["when"])} · {html.escape(item["status"])}</span></li>'
+        f'<li>{item.get("thumb") or ""}'
+        f'<span class="overview-copy"><a href="/schedule?post={int(item["id"])}">{html.escape(item["title"])}</a>'
+        f'<span class="hint">{html.escape(item["when"])}, {html.escape(item["status"])}</span></span></li>'
         for item in overview.get("upcoming") or []
     ) or '<li class="hint">Nothing scheduled yet.</li>'
     activity = "".join(
-        f'<li><a href="/settings/activity?action={quote(str(item["action"] or ""))}">'
+        f'<li>{item.get("thumb") or activity_tile(item["action"])}'
+        f'<span class="overview-copy"><a href="/settings/activity?action={quote(str(item["action"] or ""))}">'
         f'{html.escape(audit_action_label(item["action"]))}</a>'
-        f' <span class="hint">{html.escape(item["when"])} · {html.escape(item["actor"])}</span></li>'
+        f'<span class="hint">{html.escape(item["when"])}, {html.escape(item["actor"])}</span></span></li>'
         for item in overview.get("activity") or []
     ) or '<li class="hint">No activity yet.</li>'
     return f"""
@@ -9540,14 +11105,740 @@ def render_overview(overview):
       <h2>Workspace overview</h2>
       <div class="overview-grid">{cards}</div>
       <div class="overview-columns">
-        <div><h3>Upcoming</h3><ul>{upcoming}</ul></div>
-        <div><h3>Recent activity</h3><ul>{activity}</ul></div>
+        <div><h3>Upcoming</h3><ul class="overview-list">{upcoming}</ul></div>
+        <div><h3>Recent activity</h3><ul class="overview-list">{activity}</ul></div>
       </div>
     </section>
     """
 
 
-def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, holds=None, tone="", weeks=None, reel_hours=None, own_tags=None, network="", channel=None, attention=None, overview=None, range_days=90, suggestions=None):
+ANALYTICS_RATE_COLUMNS = (
+    ("engagement", "Engagement"),
+    ("save_rate", "Saves"),
+    ("share_rate", "Shares"),
+    ("follows_per_1k", "Follows / 1k"),
+    ("hook", "Hook retention"),
+)
+
+
+def analytics_summary(rows):
+    """Totals and rates for a set of post_stat rows. Rates need a real denominator."""
+    summary = {
+        "posts": len(rows), "reach_posts": 0, "reach": 0, "views": 0,
+        "likes": 0, "comments": 0, "saves": 0, "shares": 0, "follows": 0,
+        "engagement": None, "save_rate": None, "share_rate": None,
+        "follows_per_1k": None, "hook": None,
+    }
+    for row in rows:
+        for key in ("views", "likes", "comments", "saves", "shares", "follows"):
+            value = row[key] if key in row.keys() else None
+            if isinstance(value, int) and not isinstance(value, bool):
+                summary[key] += value
+        reach = row["reach"] if "reach" in row.keys() else None
+        if isinstance(reach, int) and not isinstance(reach, bool) and reach > 0:
+            summary["reach"] += reach
+            summary["reach_posts"] += 1
+    denominator = summary["reach"] or summary["views"]
+    summary["denominator"] = "reach" if summary["reach"] else ("views" if summary["views"] else "")
+    if denominator:
+        interactions = summary["likes"] + summary["comments"] + summary["saves"] + summary["shares"]
+        summary["engagement"] = interactions / denominator * 100
+        summary["save_rate"] = summary["saves"] / denominator * 100
+        summary["share_rate"] = summary["shares"] / denominator * 100
+    if summary["views"]:
+        summary["follows_per_1k"] = summary["follows"] / summary["views"] * 1000
+    hook_weight = 0.0
+    hook_total = 0.0
+    for row in rows:
+        skip = row["skip_rate"] if "skip_rate" in row.keys() else None
+        if isinstance(skip, bool) or not isinstance(skip, (int, float)) or skip < 0:
+            continue
+        number = float(skip)
+        if number <= 1:
+            number *= 100
+        if number > 100:
+            continue
+        weight = row["views"] if ("views" in row.keys() and isinstance(row["views"], int)) else 0
+        weight = max(1, weight)
+        hook_total += (100.0 - number) * weight
+        hook_weight += weight
+    if hook_weight:
+        summary["hook"] = hook_total / hook_weight
+    return summary
+
+
+def analytics_rates(db, account_id, days=30, network=""):
+    days = int(days or 30)
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(days=days)).replace(microsecond=0).isoformat()
+    before = (now - timedelta(days=days * 2)).replace(microsecond=0).isoformat()
+    rows = db.execute(
+        """
+        SELECT network, posted_at, views, reach, likes, comments, saves, shares, skip_rate, follows
+        FROM post_stat
+        WHERE account_id = ? AND posted_at != '' AND posted_at >= ?
+        """,
+        (int(account_id), before),
+    ).fetchall()
+    wanted = [network] if network in {"instagram", "facebook"} else ["instagram", "facebook"]
+    found = []
+    missing = []
+    for name in wanted:
+        current_rows = [
+            row for row in rows
+            if row["network"] == name and (row["posted_at"] or "") >= start
+        ]
+        if not current_rows:
+            continue
+        previous_rows = [
+            row for row in rows
+            if row["network"] == name and before <= (row["posted_at"] or "") < start
+        ]
+        current = analytics_summary(current_rows)
+        if not current["denominator"] and current["follows_per_1k"] is None and current["hook"] is None:
+            missing.append(NETWORK_LABELS.get(name, name.title()))
+            continue
+        found.append({
+            "network": name,
+            "label": NETWORK_LABELS.get(name, name.title()),
+            "current": current,
+            "previous": analytics_summary(previous_rows),
+        })
+    return {"rows": found, "missing": missing, "days": days}
+
+
+def analytics_length_buckets(db, account_id, days=30, network=""):
+    days = int(days or 30)
+    start = (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
+    sql = """
+        SELECT network, views, reach, likes, comments, saves, shares, avg_watch_ms,
+               watch_ms, skip_rate, follows, duration_ms
+        FROM post_stat
+        WHERE account_id = ? AND posted_at != '' AND posted_at >= ?
+    """
+    params = [int(account_id), start]
+    if network in {"instagram", "facebook"}:
+        sql += " AND network = ?"
+        params.append(network)
+    sql += " AND media_kind IN ('reel', 'video')"
+    rows = db.execute(sql, tuple(params)).fetchall()
+    known = [row for row in rows if isinstance(row["duration_ms"], int) and row["duration_ms"] > 0]
+    excluded = len(rows) - len(known)
+    buckets = []
+    for label, low, high in (("Under 30s", 0, 30000), ("30–45s", 30000, 45000), ("45s+", 45000, None)):
+        chosen = [
+            row for row in known
+            if row["duration_ms"] >= low and (high is None or row["duration_ms"] < high)
+        ]
+        summary = analytics_summary(chosen)
+        watch_num = 0.0
+        watch_den = 0.0
+        for row in chosen:
+            watched = row["avg_watch_ms"]
+            if isinstance(watched, bool) or not isinstance(watched, (int, float)) or watched <= 0:
+                total_watch = row["watch_ms"]
+                views = row["views"]
+                if (isinstance(total_watch, (int, float)) and not isinstance(total_watch, bool)
+                        and isinstance(views, int) and views > 0):
+                    watched = float(total_watch) / views
+                else:
+                    continue
+            weight = row["views"] if isinstance(row["views"], int) and row["views"] > 0 else 1
+            watch_num += float(watched) * weight
+            watch_den += float(row["duration_ms"]) * weight
+        buckets.append({
+            "label": label,
+            "reels": len(chosen),
+            "avg_views": (sum(row["views"] or 0 for row in chosen) / len(chosen)) if chosen else None,
+            "watch_through": (watch_num / watch_den * 100) if watch_den else None,
+            "skip": (100.0 - summary["hook"]) if summary["hook"] is not None else None,
+            "engagement": summary["engagement"],
+        })
+    return {"rows": buckets, "excluded": excluded, "days": days}
+
+
+def rate_delta(current, previous):
+    if current is None or previous is None:
+        return None
+    return current - previous
+
+
+def delta_html(delta, unit="pp"):
+    if delta is None:
+        return ""
+    if abs(delta) < 0.05:
+        return '<span class="rate-delta">±0</span>'
+    css = "up" if delta > 0 else "down"
+    sign = "+" if delta > 0 else "−"
+    suffix = f" {unit}" if unit else ""
+    return f'<span class="rate-delta {css}">{sign}{abs(delta):.1f}{suffix}</span>'
+
+
+def rate_cell(value, delta, suffix="%"):
+    if value is None:
+        return '<td class="muted">—</td>'
+    unit = "pp" if suffix == "%" else ""
+    return f'<td><strong>{value:.1f}{suffix}</strong>{delta_html(delta, unit)}</td>'
+
+
+def render_rate_snapshot(rates):
+    rows = (rates or {}).get("rows") or []
+    if not rows:
+        return ""
+    days = int(rates.get("days") or 30)
+    missing = rates.get("missing") or []
+    missing_note = (
+        f'<p class="hint">{" and ".join(missing)} did not return post reach or views in this range, '
+        'so that network has no rate row.</p>'
+        if missing else ""
+    )
+    head = "".join(f"<th>{label}</th>" for _key, label in ANALYTICS_RATE_COLUMNS)
+    body = []
+    for row in rows:
+        current = row["current"]
+        previous = row["previous"]
+        cells = []
+        for key, _label in ANALYTICS_RATE_COLUMNS:
+            suffix = "" if key == "follows_per_1k" else "%"
+            cells.append(rate_cell(current[key], rate_delta(current[key], previous[key]), suffix))
+        basis = "with reach" if current.get("denominator") == "reach" else (
+            "by views, no reach" if current.get("denominator") == "views" else "no denominator"
+        )
+        body.append(
+            '<tr><td><strong>%s</strong><span class="hint">%d posts, %s</span></td>%s</tr>'
+            % (
+                html.escape(row["label"]),
+                current["posts"], basis,
+                "".join(cells),
+            )
+        )
+    return f"""
+    <section class="panel">
+      <h2>Rates, last {days} days</h2>
+      <table class="table rate-table">
+        <thead><tr><th>Network</th>{head}</tr></thead>
+        <tbody>{''.join(body)}</tbody>
+      </table>
+      {missing_note}
+      <p class="hint">Compared with the {days} days before. Saves, shares and engagement use post reach; when a network does not return reach, its views are used instead and the row says so. Post reach is not unique accounts. Hook retention is the share who did not skip.</p>
+    </section>
+    """
+
+
+def render_length_buckets(buckets):
+    rows = (buckets or {}).get("rows") or []
+    if not any(row["reels"] for row in rows):
+        return ""
+    days = int(buckets.get("days") or 30)
+    body = []
+    for row in rows:
+        small = ' <span class="hint">small sample</span>' if 0 < row["reels"] < 3 else ""
+        def cell(value, suffix="", decimals=1):
+            if value is None:
+                return '<td class="muted">—</td>'
+            return f"<td>{value:.{decimals}f}{suffix}</td>"
+        body.append(
+            "<tr><td>%s%s</td><td>%d</td>%s%s%s%s</tr>"
+            % (
+                html.escape(row["label"]), small, row["reels"],
+                cell(row["avg_views"], "", 0),
+                cell(row["watch_through"], "%"),
+                cell(row["skip"], "%"),
+                cell(row["engagement"], "%"),
+            )
+        )
+    excluded = int(buckets.get("excluded") or 0)
+    note = f"{excluded} reel{'s' if excluded != 1 else ''} left out because the length is unknown." if excluded else ""
+    return f"""
+    <section class="panel">
+      <h2>By reel length, last {days} days</h2>
+      <table class="table">
+        <thead><tr><th>Length</th><th>Reels</th><th>Avg views</th><th>Watch-through</th><th>Skip</th><th>Engagement</th></tr></thead>
+        <tbody>{''.join(body)}</tbody>
+      </table>
+      {f'<p class="hint">{html.escape(note)}</p>' if note else ''}
+    </section>
+    """
+
+
+def compact_count(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return "0"
+    if number >= 1_000_000:
+        return f"{number / 1_000_000:.1f}M".replace(".0M", "M")
+    if number >= 1_000:
+        return f"{number / 1_000:.1f}k".replace(".0k", "k")
+    return f"{number:,}"
+
+
+def greeting_now():
+    hour = datetime.now(IST).hour
+    if hour < 12:
+        return "Good morning"
+    if hour < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+
+def login_warnings(db):
+    found = []
+    for account in list_accounts(db, active_only=True):
+        note = login_note(account)
+        if "warn" not in note:
+            continue
+        label = row_value(account, "page_name", "") or "a Page"
+        if "expires" in note:
+            text = f"The Meta login for {label} expires soon"
+        else:
+            text = f"The Meta login for {label} needs a reconnect"
+        found.append({"text": text, "page": label})
+    return found
+
+
+def short_when(value, now=None):
+    """"Today 18:00", "Tomorrow 10:00" or "Sat 13 Dec, 10:00" in India time."""
+    moment = parse_iso(value)
+    if moment is None:
+        return ""
+    local = moment.astimezone(IST)
+    today = utc_now(now).astimezone(IST).date()
+    clock = local.strftime("%H:%M")
+    if local.date() == today:
+        return f"Today {clock}"
+    if local.date() == today + timedelta(days=1):
+        return f"Tomorrow {clock}"
+    if local.date() == today - timedelta(days=1):
+        return f"Yesterday {clock}"
+    return f"{local.strftime('%a')} {local.day} {local.strftime('%b')}, {clock}"
+
+
+def network_icons(names):
+    """Small network marks in place of "Facebook · Instagram" strings."""
+    shown = []
+    for name in names or []:
+        key = str(name or "").strip().lower()
+        if key and key not in shown:
+            shown.append(key)
+    if not shown:
+        return ""
+    spoken = ", ".join(NETWORK_LABELS.get(key, key.title()) for key in shown)
+    marks = "".join(
+        f'<span class="net-dot {key}" aria-hidden="true">{platform_glyph(key)}</span>' for key in shown
+    )
+    return f'<span class="reel-nets" title="{html.escape(spoken)}"><span class="sr-only">{html.escape(spoken)}</span>{marks}</span>'
+
+
+def reel_card(thumb, when="", title="", href="", nets="", badge="", extra="", cls="", label=""):
+    """One poster in a reel rail: a 9:16 frame with its time, networks and caption underneath."""
+    poster = thumb or '<span class="reel-blank" aria-hidden="true"></span>'
+    badge_html = f'<span class="reel-badge">{badge}</span>' if badge else ""
+    if nets:
+        badge_html += nets
+    aria = f' aria-label="{html.escape(label, quote=True)}"' if label else ""
+    frame = (
+        f'<a class="reel-poster" href="{html.escape(href, quote=True)}"{aria}>{poster}{badge_html}</a>'
+        if href else f'<span class="reel-poster">{poster}{badge_html}</span>'
+    )
+    meta = f'<span class="reel-when">{html.escape(when)}</span>' if when else ""
+    caption = f'<span class="reel-title">{html.escape(title)}</span>' if title else ""
+    return f'<li class="reel {cls}">{frame}{meta}{caption}{extra}</li>'
+
+
+def reel_rail(cards, empty):
+    if not cards:
+        return f'<p class="hint rail-empty">{empty}</p>'
+    return f'<ul class="reel-rail">{"".join(cards)}</ul>'
+
+
+
+
+def today_freshness(updated_at, now=None):
+    if not updated_at:
+        return ""
+    label = f"Stats updated {age_text(updated_at, now)}"
+    if not is_stale(updated_at, now):
+        return f'<span class="hint">{html.escape(label)}</span>'
+    return (
+        f'<span class="hint stale">{html.escape(label)}</span>'
+        '<form method="post" action="/analytics/refresh">'
+        '<input type="hidden" name="next" value="/">'
+        '<button class="pill" type="submit">Refresh stats</button></form>'
+    )
+
+
+def render_today(row, data):
+    name = row["page_name"] if row is not None else "there"
+    first = str(name).split(" ")[0] if name else "there"
+    needs = data.get("needs") or []
+    queue_end = data.get("queue_end")
+    summary = (
+        ("One thing needs you." if len(needs) == 1 else f"{len(needs)} things need you.")
+        if needs else "You are all caught up."
+    )
+    if queue_end:
+        summary += f" Your queue is full until {format_ist(queue_end.isoformat()).split(',')[0]}."
+    need_html = "".join(
+        f'<div class="need-bar {item.get("tone") or "warn"}">'
+        f'<div class="need-copy"><strong>{html.escape(item["title"])}</strong>'
+        f'<span>{html.escape(item.get("note") or "")}</span></div>'
+        f'<a class="pill" href="{html.escape(item["href"])}">{html.escape(item["action"])}</a></div>'
+        for item in needs
+    )
+    needs_block = f'<section class="needs" aria-label="Needs you">{need_html}</section>' if need_html else ""
+    upcoming = data.get("upcoming") or []
+    cards = [
+        reel_card(
+            item["thumb"], item.get("short") or item["when"], item["title"],
+            href=f'/schedule?post={item["id"]}', nets=network_icons(item.get("network_keys")),
+            cls="next-row" + (" is-next" if index == 0 else ""), label=item["title"],
+        )
+        for index, item in enumerate(upcoming)
+    ]
+    top = data.get("top") or None
+    top_html = ""
+    if top:
+        top_html = (
+            f'<a class="top-reel" href="/insights">{top["thumb"]}'
+            f'<span class="top-copy"><span class="top-label">Top reel in the last 30 days</span>'
+            f'<strong>{html.escape(top["title"])}</strong>'
+            f'<span class="hint">{html.escape(top["meta"])}</span></span></a>'
+        )
+    delta = data.get("followers_delta") or 0
+    delta_text = f'{"+" if delta >= 0 else "−"}{compact_count(abs(delta))}'
+    delta_class = "up" if delta >= 0 else "down"
+    engagement = data.get("engagement")
+    engagement_text = f"{engagement:.1f}%" if engagement is not None else "no"
+    return f"""
+    <div class="page-head today-head">
+      <div>
+        <h1>{greeting_now()}, {html.escape(first)}</h1>
+        <p class="sub">{html.escape(summary)}</p>
+      </div>
+      <div class="head-actions">
+        {today_freshness(data.get("updated_at"))}
+        <a class="create" href="/compose">Create</a>
+      </div>
+    </div>
+    {needs_block}
+    <section class="lane today-next">
+      <div class="lane-head"><h2>Up next</h2>
+        <span class="hint">{html.escape(data.get("queue_note") or "")}</span>
+        <a class="pill" href="/schedule">Open calendar</a></div>
+      {reel_rail(cards, "Nothing scheduled. Prepare reels in Pipeline or create a post.")}
+    </section>
+    <section class="lane today-month">
+      <div class="lane-head"><h2>Last 30 days</h2><a class="pill" href="/insights">Open insights</a></div>
+      <p class="today-line"><b>{compact_count(data.get("views"))}</b> views,
+        <b>{compact_count(data.get("followers"))}</b> followers
+        <span class="rate-delta {delta_class}">{delta_text}</span>,
+        <b>{engagement_text}</b> engagement of reach.</p>
+      {top_html}
+    </section>
+    """
+
+
+def render_pipeline(data):
+    defaults = data.get("defaults") or {}
+    files = data.get("reel_files") or []
+    clip_cards = [
+        reel_card(
+            item["thumb"], item.get("added") or "", "",
+            extra=(
+                '<form method="post" action="/planner/settings" class="reel-act">'
+                '<input type="hidden" name="action" value="draft_reel">'
+                '<input type="hidden" name="next" value="/pipeline">'
+                f'<input type="hidden" name="filename" value="{html.escape(item["name"], quote=True)}">'
+                f'<button class="pill" type="submit" title="{html.escape(item["name"], quote=True)}">Prepare</button></form>'
+            ),
+            cls="clip-row",
+        )
+        for item in files[:12]
+    ]
+    drafts = data.get("drafts") or []
+    ready = sum(1 for item in drafts if item["state"] == "Ready")
+    draft_cards = [
+        reel_card(
+            item["thumb"], item["when"], item["title"], nets=network_icons(item.get("network_keys")),
+            badge=f'<span class="status {item["state_class"]}">{item["state"]}</span>',
+            extra=(
+                f'<label class="reel-check"><input type="checkbox" name="post_id" value="{item["id"]}" form="schedule-checked"'
+                f'{" checked" if item["state"] == "Ready" else ""}> Schedule</label>'
+                f'<a class="reel-open" href="/studio?draft={item["id"]}">Open</a>'
+            ),
+            cls="review-row",
+        )
+        for item in drafts
+    ]
+    held_note = ""
+    if data.get("held"):
+        count = len(data["held"])
+        held_note = (
+            f'<p class="lane-note err">{count} reel{"s" if count != 1 else ""} Held by QC. '
+            '<a href="/studio#held">Open the reports</a>.</p>'
+        )
+    next_cards = [
+        reel_card(
+            item["thumb"], item.get("short") or item["when"], item["title"],
+            href=f'/schedule?post={item["id"]}', nets=network_icons(item.get("network_keys")),
+            cls="next-row" + (" is-next" if index == 0 else ""), label=item["title"],
+        )
+        for index, item in enumerate(data.get("upcoming") or [])
+    ]
+    inbox = data.get("reel_inbox") or ""
+    if inbox:
+        importer = (
+            '<form class="import-form" method="post" action="/pipeline/upload" enctype="multipart/form-data">'
+            '<label class="pill import-btn">Import videos'
+            '<input class="sr-only" type="file" name="files" accept="video/mp4,video/quicktime" multiple '
+            'onchange="this.form.submit()"></label>'
+            '<noscript><button class="pill" type="submit">Upload</button></noscript></form>'
+        )
+    else:
+        importer = '<a class="pill" href="/studio">Choose a reel folder</a>'
+    schedule_bar = ""
+    if drafts:
+        schedule_bar = (
+            '<form id="schedule-checked" class="lane-actions" method="post" action="/planner/settings">'
+            '<input type="hidden" name="action" value="queue"><input type="hidden" name="next" value="/pipeline">'
+            '<a class="pill" href="/review">Review one by one</a>'
+            f'<button class="create" type="submit">Schedule checked</button></form>'
+        )
+    review_summary = (
+        f"{ready} ready, {len(drafts) - ready} to fix." if drafts else "Nothing waiting."
+    )
+    return f"""
+    <div class="page-head">
+      <div><h1>Pipeline</h1>
+        <p class="sub">Page defaults: {html.escape(defaults.get("networks") or "")}, {html.escape(defaults.get("slots") or "")}, {html.escape(defaults.get("voice") or "")}, {defaults.get("checks", 0)} checks on.</p></div>
+      <div class="head-actions"><a class="pill" href="/studio">Reel Studio</a><a class="create" href="/compose">Create</a></div>
+    </div>
+    {prepare_banner(data.get("prepare_status"))}
+    {f'<p class="hint">{html.escape(data["notice"])}</p>' if data.get("notice") else ""}
+    <section class="lane pipeline-col">
+      <div class="lane-head"><h2>Clips</h2><span class="hint">{html.escape(data.get("reel_note") or "")}</span>
+        {importer}</div>
+      {reel_rail(clip_cards, "No new clips. Import videos or drop them into your reel folder.")}
+      <form method="post" action="/planner/settings" class="prepare-strip">
+        <input type="hidden" name="action" value="prepare"><input type="hidden" name="next" value="/pipeline">
+        <span class="hint">Prepare for</span>
+        {data.get("network_inputs") or ""}
+        <select name="count" aria-label="How many reels">
+          <option value="7">7 reels</option><option value="14">14 reels</option><option value="all">All reels</option>
+        </select>
+        <button class="create" type="submit">Prepare reels</button>
+      </form>
+    </section>
+    <section class="lane pipeline-col">
+      <div class="lane-head"><h2>Review</h2><span class="hint">{review_summary if drafts else ""}</span>{schedule_bar}</div>
+      {reel_rail(draft_cards, "No drafts waiting. Prepare the next reels from your clips.")}
+      {held_note}
+    </section>
+    <section class="lane pipeline-col">
+      <div class="lane-head"><h2>Scheduled</h2><span class="hint">{html.escape(data.get("queue_note") or "")}</span>
+        <a class="pill" href="/schedule">Open calendar</a></div>
+      {reel_rail(next_cards, "Nothing scheduled yet.")}
+    </section>
+    """
+
+
+def render_review(data):
+    item = data.get("item")
+    if item is None:
+        return """
+        <div class="page-head"><div><h1>Review</h1><p class="sub">Nothing to review.</p></div></div>
+        <section class="panel"><p class="hint">Drafts appear here after Prepare. Open Pipeline to prepare the next reels.</p>
+        <a class="create" href="/pipeline">Open Pipeline</a></section>
+        """
+    index = data.get("index", 0)
+    total = data.get("total", 1)
+    next_index = index + 1 if index + 1 < total else 0
+    return f"""
+    <div class="review-page">
+      <div class="review-top"><h1>Review</h1><span class="hint">{index + 1} of {total}</span></div>
+      <section class="panel review-card" id="review-card">
+        <div class="review-media">{item["thumb"]}</div>
+        <div class="review-meta">
+          <span class="status {item["state_class"]}">{item["state"]}</span>
+          <span class="hint">{html.escape(item["when"])}</span>
+          {network_icons(item.get("network_keys")) or f'<span class="hint">{html.escape(item["networks"])}</span>'}
+        </div>
+        <p class="review-caption">{html.escape(item["caption"])}</p>
+        <div class="review-actions">
+          <a class="pill" href="/review?i={next_index}">Skip</a>
+          <a class="pill" href="/compose?id={item["id"]}">Edit caption</a>
+          <a class="pill" href="/schedule?post={item["id"]}">Change time</a>
+          <form method="post" action="/planner/settings" id="review-approve">
+            <input type="hidden" name="action" value="queue"><input type="hidden" name="post_id" value="{item["id"]}">
+            <input type="hidden" name="next" value="/review?i={index}">
+            <button class="create" type="submit">Approve and schedule</button>
+          </form>
+        </div>
+        <p class="hint">Swipe right to approve, left to skip.</p>
+      </section>
+    </div>
+    <script data-review-swipe>
+    (function () {{
+      var card = document.getElementById("review-card");
+      var form = document.getElementById("review-approve");
+      var skip = document.querySelector(".review-actions a[href^='/review?i=']");
+      if (!card || !form || !skip) return;
+      var startX = null;
+      card.addEventListener("touchstart", function (event) {{
+        startX = event.touches[0].clientX;
+      }}, {{passive: true}});
+      card.addEventListener("touchend", function (event) {{
+        if (startX === null) return;
+        var delta = event.changedTouches[0].clientX - startX;
+        startX = null;
+        if (Math.abs(delta) < 70) return;
+        if (delta > 0) form.submit(); else location.href = skip.getAttribute("href");
+      }}, {{passive: true}});
+    }})();
+    </script>
+    """
+
+
+def render_settings_hub(row, solo=False):
+    groups = (
+        ("Channels", (
+            ("Connections", "Facebook, Instagram and YouTube logins.", "/connections"),
+        )),
+        ("Brand and AI", (
+            ("Brand voice", "Tone, audience, hashtags and the caption prompt.", "/settings/brand"),
+        )),
+        ("Automations", (
+            ("Reel Studio", "Reel folder, music, quality checks, posting times and Prepare.", "/studio"),
+        ) + (() if solo else (
+            ("Approvals", "Drafts waiting for a second pair of eyes.", "/approvals"),
+        ))),
+        ("Team and billing", (
+            ("Account", "Email, password and sessions.", "/settings/account"),
+            ("Workspace", "Name, timezone and language.", "/settings/workspace"),
+            ("Plan and usage", "Limits for this workspace.", "/settings/plan"),
+        ) + (() if solo else (
+            ("Members", "Who can open this workspace.", "/settings/members"),
+        )) + (
+            ("Activity", "Everything that changed, and who changed it.", "/settings/activity"),
+        )),
+    )
+    sections = "".join(
+        f'<section class="settings-group"><h2>{html.escape(name)}</h2><div class="settings-list">'
+        + "".join(
+            f'<a class="settings-card" href="{href}"><strong>{html.escape(title)}</strong>'
+            f'<span class="hint">{html.escape(note)}</span></a>'
+            for title, note, href in items
+        )
+        + "</div></section>"
+        for name, items in groups
+    )
+    extra = " Approvals and Members show up here when someone else joins this workspace." if solo else ""
+    return f"""
+    <div class="page-head"><div><h1>Settings</h1>
+      <p class="sub">Settings for {html.escape(row["page_name"])} and this workspace.</p></div></div>
+    {sections}
+    <p class="hint settings-elsewhere">Looking for posts or files? Every post is in the <a href="/queue">queue</a>,
+      media is in the <a href="/library">library</a>, and <a href="/reports">reports</a> has totals and a CSV export.{extra}</p>
+    """
+
+
+def analytics_reels(db, account_id, days=30, network=""):
+    days = int(days or 30)
+    start = (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
+    sql = """
+        SELECT remote_id, network, posted_at, caption, views, saves, shares, likes, comments,
+               skip_rate, duration_ms
+        FROM post_stat
+        WHERE account_id = ? AND posted_at != '' AND posted_at >= ?
+          AND media_kind IN ('reel', 'video') AND views IS NOT NULL
+    """
+    params = [int(account_id), start]
+    if network in {"instagram", "facebook"}:
+        sql += " AND network = ?"
+        params.append(network)
+    sql += " ORDER BY views DESC"
+    rows = [dict(item) for item in db.execute(sql, tuple(params)).fetchall()]
+    views = [row["views"] for row in rows if isinstance(row["views"], int)]
+    median = 0
+    if views:
+        ordered = sorted(views)
+        middle = len(ordered) // 2
+        median = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) // 2
+    hooks = []
+    for row in rows:
+        skip = row["skip_rate"]
+        if isinstance(skip, bool) or not isinstance(skip, (int, float)) or skip < 0:
+            row["hook"] = None
+            continue
+        number = float(skip) * 100 if float(skip) <= 1 else float(skip)
+        row["hook"] = 100 - number if number <= 100 else None
+        if row["hook"] is not None:
+            hooks.append(row["hook"])
+    hooks.sort()
+    median_hook = hooks[len(hooks) // 2] if hooks else None
+    saves_per_1k = []
+    for row in rows:
+        if isinstance(row["views"], int) and row["views"] > 0 and isinstance(row["saves"], int):
+            row["saves_per_1k"] = row["saves"] / row["views"] * 1000
+            saves_per_1k.append(row["saves_per_1k"])
+        else:
+            row["saves_per_1k"] = None
+    saves_per_1k.sort()
+    median_saves = saves_per_1k[len(saves_per_1k) // 2] if saves_per_1k else None
+    for row in rows:
+        row["ratio"] = (row["views"] / median) if median else None
+        parts = []
+        if row["hook"] is not None and median_hook:
+            parts.append(f"Hook retention {row['hook']:.0f}% against your median {median_hook:.0f}%.")
+        if row["saves_per_1k"] is not None and median_saves:
+            parts.append(f"Saves {row['saves_per_1k']:.1f} per 1k views against {median_saves:.1f}.")
+        if isinstance(row["duration_ms"], int) and row["duration_ms"] > 0:
+            parts.append(f"Length {row['duration_ms'] / 1000:.0f}s.")
+        moment = parse_iso(row["posted_at"])
+        if moment is not None:
+            parts.append(f"Posted {moment.astimezone(IST).strftime('%a %H:%M')} IST.")
+        if row["ratio"]:
+            parts.append(f"{row['ratio']:.1f}× your median views.")
+        row["why"] = " ".join(parts) or "No comparison yet."
+    return {
+        "rows": rows[:12], "median": median, "median_hook": median_hook,
+        "median_saves": median_saves, "days": days, "count": len(rows),
+    }
+
+
+def render_reels_table(data):
+    rows = (data or {}).get("rows") or []
+    if not rows:
+        return ""
+    body = []
+    for row in rows:
+        title = clip(row["caption"] or "Reel", 70)
+        ratio = f"{row['ratio']:.1f}×" if row["ratio"] else "—"
+        hook = f"{row['hook']:.0f}%" if row["hook"] is not None else "—"
+        saves = f"{row['saves_per_1k']:.1f}" if row["saves_per_1k"] is not None else "—"
+        body.append(
+            '<tr><td><details><summary>%s</summary><p class="hint">%s</p></details></td>'
+            "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+            % (
+                html.escape(title), html.escape(row["why"]),
+                f"{int(row['views']):,}" if isinstance(row["views"], int) else "—",
+                html.escape(hook), html.escape(saves), html.escape(ratio),
+            )
+        )
+    return f"""
+    <section class="panel">
+      <h2>Reels, last {int(data.get('days') or 30)} days</h2>
+      <p class="hint">Compared with your median of {int(data.get('median') or 0):,} views over {int(data.get('count') or 0)} reels. Open a row for why it worked.</p>
+      <table class="table insights-reels">
+        <thead><tr><th>Reel</th><th>Views</th><th>Hook retention</th><th>Saves / 1k</th><th>vs median</th></tr></thead>
+        <tbody>{''.join(body)}</tbody>
+      </table>
+    </section>
+    """
+
+
+def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, holds=None, tone="", weeks=None, reel_hours=None, own_tags=None, network="", channel=None, attention=None, overview=None, range_days=90, suggestions=None, rates=None, buckets=None, reels=None):
     shown = network if network in NETWORK_CHOICES else "all"
     instagram = f"@{row['ig_username']}" if row["ig_username"] else "No linked Instagram"
     refresh = ""
@@ -9560,8 +11851,8 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
     body = f"""
     <div class="page-head">
       <div>
-        <h1>Analytics</h1>
-        <p class="sub"><span>{html.escape(row["page_name"])}</span><span class="sep">·</span><span>{html.escape(instagram)}</span><span class="sep">·</span><span>saved {html.escape(format_ist(row["updated_at"]))}</span></p>
+        <h1>Insights</h1>
+        <p class="sub">{html.escape(row["page_name"])}, {html.escape(instagram)}</p>
       </div>
       <div class="head-actions">
         {refresh}
@@ -9569,15 +11860,13 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
     </div>
     <div class="filter-row">{network_strip(shown, "home")}</div>
     <div class="queue-filters">
-      <a class="{'on' if range_days == 7 else ''}" href="/?range=7{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">7 days</a>
-      <a class="{'on' if range_days == 30 else ''}" href="/?range=30{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">30 days</a>
-      <a class="{'on' if range_days == 90 else ''}" href="/?range=90{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">90 days</a>
+      <a class="{'on' if range_days == 7 else ''}" href="/insights?range=7{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">7 days</a>
+      <a class="{'on' if range_days == 30 else ''}" href="/insights?range=30{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">30 days</a>
+      <a class="{'on' if range_days == 90 else ''}" href="/insights?range=90{('&network=' + network) if network in NETWORK_CHOICES and network != 'all' else ''}">90 days</a>
     </div>
-    {render_attention(attention) if attention else ""}
-    {render_overview(overview) if overview else ""}
     """
     if shown == "threads":
-        return page_shell("Analytics", body + render_threads_panel())
+        return page_shell("Insights", body + render_threads_panel())
     if shown == "youtube":
         youtube_block = None
         if snapshot is not None:
@@ -9593,7 +11882,7 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
         body += render_youtube_panel(channel, youtube_block)
         if youtube_has_numbers(youtube_block):
             body += render_trend(history, "youtube")
-        return page_shell("Analytics", body)
+        return page_shell("Insights", body)
     login = login_note(row)
     if notice:
         body += f'<p class="warn">{html.escape(notice)}</p>'
@@ -9610,13 +11899,13 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
         body += waiting
         body += '<section class="panel"><p>Analytics have not been loaded yet. Refresh to pull the last 30 days.</p></section>'
         body += settings_fold
-        return page_shell("Analytics", body)
+        return page_shell("Insights", body)
     payload = json.loads(snapshot["payload_json"])
     apply_follower_history(payload, history or [], snapshot["fetched_at"])
     body += (
         '<div class="status-line">'
         + login
-        + f'<p>Updated {html.escape(format_ist(snapshot["fetched_at"]))}. Facebook view counts often lag by a day or two.</p>'
+        + f'<p>Stats updated {html.escape(age_text(snapshot["fetched_at"]))}. Facebook view counts can lag by a day or two.</p>'
         + "</div>"
     )
     body += render_result_strip(payload, shown, channel, history)
@@ -9626,6 +11915,9 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
     elif shown in {"instagram", "facebook"}:
         trend_html = render_trend(history, shown, range_days)
     body += trend_html
+    body += render_rate_snapshot(rates or {})
+    body += render_length_buckets(buckets or {})
+    body += render_reels_table(reels or {})
     body += waiting
     if shown == "all":
         body += render_week_lines(weeks, row.get("id") if isinstance(row, dict) else row["id"] if "id" in row.keys() else None)
@@ -9637,7 +11929,7 @@ def render_home(row, snapshot, notice, thanks=None, replies=None, history=None, 
     shared = payload.get("errors") or []
     if shared:
         body += error_page(shared)
-    return page_shell("Analytics", body)
+    return page_shell("Insights", body)
 
 
 def variant_editor(network, values, library):
@@ -9706,10 +11998,26 @@ def approval_form_html(post_id, approval):
     """
 
 
-def render_compose(row, messages=None, form=None, post_id=None, sets=None, library=None, variants=None, approval=None):
+def compose_time_options(db, account_id):
+    slots = parse_slots(read_setting(db, "slots", account_id) or "")
+    labels = best_labels_from_db(db, account_id)
+    hours = placement_hours(labels, slots)
+    taken = taken_minutes(db, account_id)
+    found = next_open_times(hours, taken, 2)
+    options = []
+    for moment in found:
+        local = moment.astimezone(IST)
+        options.append({
+            "label": local.strftime("%a %d %b, %H:%M"),
+            "value": local.strftime("%Y-%m-%dT%H:%M"),
+        })
+    return options
+
+
+def render_compose(row, messages=None, form=None, post_id=None, sets=None, library=None, variants=None, approval=None, time_options=None):
     if row is None:
         return page_shell(
-            "Create post",
+            "Create",
             '<section class="panel"><p>Add a Facebook login on Connections before composing.</p><p><a class="create" href="/connections">Connections</a></p></section>',
         )
     if form is None:
@@ -9721,14 +12029,11 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
     hook = form.get("hook") or ""
     public_image_url = form.get("public_image_url") or ""
     tags = form.get("tags") or ""
-    when = form.get("when") or "now"
     publish_local = form.get("publish_local") or ""
     reuse_media = form.get("reuse_media") or ""
     facebook_checked = "checked" if "facebook" in selected else ""
     instagram_checked = "checked" if "instagram" in selected else ""
     instagram_disabled = "" if row["ig_user_id"] else "disabled"
-    now_checked = "checked" if when != "schedule" else ""
-    later_checked = "checked" if when == "schedule" else ""
     hidden = f'<input type="hidden" name="post_id" value="{int(post_id)}">' if post_id else ""
     hidden_reuse = f'<input type="hidden" name="reuse_media" value="{html.escape(reuse_media)}">' if reuse_media else ""
     saved_note = f'<p class="hint">Using saved file {html.escape(reuse_media)} until you choose a new one.</p>' if reuse_media else ""
@@ -9746,6 +12051,17 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
     library_row = f'<div class="tool-row"><span class="hint">Saved files</span>{"".join(library_links)}</div>' if library_links else ""
     capability_help = " ".join(f"{name}: {note}" for name, note in capabilities.summary())
     approval_form = approval_form_html(post_id, approval)
+    time_chips = ""
+    if time_options:
+        time_chips = (
+            '<div class="tool-row time-chips"><span class="hint">Quick pick</span>'
+            + "".join(
+                f'<button type="button" class="pill time-chip" data-compose-time="{html.escape(item["value"], quote=True)}">'
+                f'{html.escape(item["label"])}</button>'
+                for item in time_options
+            )
+            + "</div>"
+        )
     variant_html = ""
     if "facebook" in selected or "instagram" in selected or "youtube" in selected:
         blocks = []
@@ -9757,8 +12073,9 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             blocks.append(variant_editor("youtube", (variants or {}).get("youtube"), library))
         if blocks:
             variant_html = (
-                '<p class="sec-label">Per-network variants</p>'
+                '<details class="field-help variant-fold"><summary>Use a different caption on one network</summary>'
                 + "".join(blocks)
+                + "</details>"
             )
     youtube_note = (
         '<p class="hint">This post also targets YouTube. Change that on Planning.</p>'
@@ -9771,16 +12088,13 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
     preview = html.escape(clip(combined_text(hook, caption), 180) or "Your caption will show here")
     media_label = preview_box(reuse_media, public_image_url)
     return page_shell(
-        "Create post",
+        "Create",
         f"""
         {errors}
         <div class="page-head">
           <div>
-            <h1>Create post</h1>
-            <p class="sub">{html.escape(row["page_name"])} <span class="sep">·</span> {html.escape("@" + row["ig_username"]) if row["ig_username"] else "No linked Instagram"} <span class="sep">·</span> India time</p>
-          </div>
-          <div class="head-actions">
-            <a class="pill" href="/schedule">Planning</a>
+            <h1>New post</h1>
+            <p class="sub">{html.escape(row["page_name"])}{(" and " + html.escape("@" + row["ig_username"])) if row["ig_username"] else ", no linked Instagram"}. Times are India time.</p>
           </div>
         </div>
         <div class="composer">
@@ -9794,21 +12108,18 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
               <label class="net-card facebook">
                 <input type="checkbox" name="networks" value="facebook" {facebook_checked}>
                 {platform_badge("facebook")}
-                <span class="net-copy"><b>Facebook</b><span>{html.escape(row["page_name"])} · Page</span></span>
+                <span class="net-copy"><b>Facebook</b><span>{html.escape(row["page_name"])}</span></span>
                 <span class="net-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg></span>
               </label>
               <label class="net-card instagram">
                 <input type="checkbox" name="networks" value="instagram" {instagram_checked} {instagram_disabled}>
                 {platform_badge("instagram")}
-                <span class="net-copy"><b>Instagram</b><span>{(html.escape("@" + row["ig_username"]) + " · Professional") if row["ig_username"] else "Not linked to this Page"}</span></span>
+                <span class="net-copy"><b>Instagram</b><span>{html.escape("@" + row["ig_username"]) if row["ig_username"] else "Not linked to this Page"}</span></span>
                 <span class="net-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg></span>
               </label>
             </div>
 
-            <div class="field">
-              <div class="field-head"><label for="hook">Hook</label><span>One line that stops the scroll</span></div>
-              <input id="hook" type="text" name="hook" maxlength="180" value="{html.escape(hook)}">
-            </div>
+            <input id="hook" type="hidden" name="hook" value="{html.escape(hook, quote=True)}">
 
             <div class="field">
               <div class="field-head"><label for="caption">Caption</label><span id="caption-count"></span></div>
@@ -9834,10 +12145,13 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             {saved_note}
             {library_row}
 
-            <div class="field">
-              <div class="field-head"><label for="public_image_url">Public image URL</label><span>Instagram feed photos</span></div>
-              <input id="public_image_url" type="url" name="public_image_url" placeholder="https://example.com/photo.jpg" value="{html.escape(public_image_url)}">
-            </div>
+            <details class="field-help"{" open" if public_image_url else ""}>
+              <summary>Post an Instagram photo from a link</summary>
+              <div class="field">
+                <div class="field-head"><label for="public_image_url">Photo link</label><span>Must start with https://</span></div>
+                <input id="public_image_url" type="url" name="public_image_url" placeholder="https://example.com/photo.jpg" value="{html.escape(public_image_url)}">
+              </div>
+            </details>
 
             <details class="field-help">
               <summary>What can each network take?</summary>
@@ -9851,14 +12165,12 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
               <input id="ai_brief" type="text" name="ai_brief" maxlength="300" value="{html.escape(form.get("ai_brief") or "")}" placeholder="What should this post say?">
             </div>
 
-            <p class="sec-label">Schedule</p>
-            <div class="segment">
-              <label><input type="radio" name="when" value="now" {now_checked}> Publish now</label>
-              <label><input type="radio" name="when" value="schedule" {later_checked}> Schedule</label>
-            </div>
-            <label class="field when-field">When, India time
+            <p class="sec-label">When</p>
+            <input type="hidden" name="when" value="schedule">
+            <label class="field when-field">Date and time, India time
               <input type="datetime-local" name="publish_local" value="{html.escape(publish_local)}">
             </label>
+            {time_chips}
           </form>
           </div>
 
@@ -9867,8 +12179,6 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
               <button type="button" class="preview-platform on" data-platform="instagram" role="tab" aria-selected="true">Instagram</button>
               <button type="button" class="preview-platform" data-platform="facebook" role="tab" aria-selected="false">Facebook</button>
               <button type="button" class="preview-platform" data-platform="youtube" role="tab" aria-selected="false">YouTube Shorts</button>
-              <button type="button" class="preview-platform" data-platform="linkedin" role="tab" aria-selected="false">LinkedIn</button>
-              <button type="button" class="preview-platform" data-platform="x" role="tab" aria-selected="false">X</button>
             </div>
             <div class="preview-tabs" role="tablist" aria-label="Preview shape">
               <button type="button" class="preview-tab on" data-frame="feed" role="tab" aria-selected="true">Feed 4:5</button>
@@ -9889,22 +12199,29 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
                 <svg class="save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21 12 16 5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z"/></svg>
               </div>
               <div class="phone-body">
-                <p class="phone-likes">Preview · Draft</p>
+                <p class="phone-likes">Draft preview</p>
                 <p class="phone-caption"><b>{html.escape("@" + row["ig_username"]) if row["ig_username"] else html.escape(row["page_name"])}</b> <strong id="preview-caption">{preview}</strong></p>
-                <p class="muted" id="preview-when">Publish now · IST</p>
+                <p class="muted" id="preview-when">No time picked</p>
               </div>
             </div>
-            <p class="hint" id="preview-limit">Instagram · 2,200 characters · feed 4:5 or Reel 9:16</p>
+            <p class="hint" id="preview-limit">Instagram takes 2,200 characters. Feed 4:5 or Reel 9:16.</p>
             {approval_form}
           </aside>
 
           <div class="actions-bar">
-            <span class="hint" id="composer-state">Not scheduled yet</span>
+            <span class="hint" id="composer-state">Pick a time, or publish now from the menu.</span>
             <div class="actions-right">
               <button class="pill" type="submit" form="compose-form" name="intent" value="generate">Write with AI</button>
               <button class="pill" type="submit" form="compose-form" name="intent" value="draft">Save draft</button>
-              <button class="pill" type="submit" form="compose-form" name="intent" value="publish_now">Publish now</button>
-              <button class="create" type="submit" form="compose-form" name="intent" value="schedule">Schedule post</button>
+              <div class="split-button">
+                <button class="create" type="submit" form="compose-form" name="intent" value="schedule">Schedule post</button>
+                <details class="split-more">
+                  <summary class="create" aria-label="More ways to post"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></summary>
+                  <div class="split-menu">
+                    <button type="submit" form="compose-form" name="intent" value="publish_now">Publish now</button>
+                  </div>
+                </details>
+              </div>
             </div>
           </div>
         </div>
@@ -9915,6 +12232,7 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
           var hook = document.querySelector("[name=hook]");
           var preview = document.getElementById("preview-caption");
           var when = document.getElementById("preview-when");
+          var composerState = document.getElementById("composer-state");
           var file = document.querySelector("[name=media]");
           var media = document.getElementById("preview-media");
           var url = document.querySelector("[name=public_image_url]");
@@ -9929,9 +12247,19 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
             preview.textContent = shown || "Your caption will show here";
             count.textContent = shown.length.toLocaleString() + " / {CAPTION_LIMIT}";
             count.classList.toggle("over", shown.length > {CAPTION_LIMIT});
-            var scheduled = document.querySelector("[name=when][value=schedule]").checked;
-            when.textContent = scheduled && local.value ? local.value.replace("T", " ") + " IST" : "Publish now · IST";
+            when.textContent = local.value ? local.value.replace("T", " ") + " IST" : "No time picked";
+            if (composerState) composerState.textContent = local.value ? "Schedules for " + local.value.replace("T", " ") + " IST." : "Pick a time, or publish now from the menu.";
           }}
+          document.querySelectorAll(".time-chip").forEach(function (chip) {{
+            chip.addEventListener("click", function () {{
+              var picked = chip.getAttribute("data-compose-time");
+              if (local) {{
+                local.value = picked;
+                local.dispatchEvent(new Event("input", {{bubbles: true}}));
+              }}
+              paint();
+            }});
+          }});
           function paintMedia() {{
             if (!file) return;
             var picked = file.files && file.files[0];
@@ -9975,20 +12303,10 @@ def render_compose(row, messages=None, form=None, post_id=None, sets=None, libra
           local.addEventListener("input", paint);
           url.addEventListener("input", paintMedia);
           if (file) file.addEventListener("change", paintMedia);
-          document.querySelectorAll("[name=when]").forEach(function (node) {{
-            node.addEventListener("change", function () {{
-              var scheduled = document.querySelector("[name=when][value=schedule]").checked;
-              composerState.textContent = scheduled ? "Will schedule at the time you pick" : "Goes out on the next queue check";
-              paint();
-            }});
-          }});
-          var composerState = document.getElementById("composer-state");
           var previewNotes = {{
-            instagram: "Instagram · 2,200 characters · feed 4:5 or Reel 9:16",
-            facebook: "Facebook · 63,206 characters · text, photo, or Reel",
-            youtube: "YouTube Shorts · video only · 9:16 · publishing when a channel matches",
-            linkedin: "LinkedIn · 3,000 characters · preview only, publishing not built",
-            x: "X · 280 characters · preview only, publishing not built"
+            instagram: "Instagram takes 2,200 characters. Feed 4:5 or Reel 9:16.",
+            facebook: "Facebook takes 63,206 characters: text, a photo, or a Reel.",
+            youtube: "YouTube Shorts take video only, 9:16. They publish when a channel matches."
           }};
           document.querySelectorAll(".preview-tab").forEach(function (tab) {{
             tab.addEventListener("click", function () {{
@@ -10204,9 +12522,19 @@ def banner_line(status):
         if name:
             line += f": {name}"
     elif stage == "recheck":
-        line = f"Checking scheduled reels {done + 1} of {max(total, 1)}"
+        if status.get("kind") == "draft":
+            line = "Checking this reel"
+        else:
+            line = f"Checking scheduled reels {done + 1} of {max(total, 1)}"
         if name:
             line += f": {name}"
+    elif stage == "done" and status.get("kind") == "draft":
+        parts = ["Checked this reel."]
+        for item in status.get("skipped") or []:
+            text_bit = f"{item.get('file') or 'The reel'}: {item.get('error') or ''}".strip(": ")
+            if text_bit:
+                parts.append(text_bit)
+        line = " ".join(parts)
     elif stage == "done" and status.get("kind") == "recheck":
         noun = "reel" if done == 1 else "reels"
         parts = [f"Checked {done} scheduled {noun}."]
@@ -10294,6 +12622,7 @@ def frame_forms(row):
         buttons.append(
             '<form method="post" action="/planner/settings">'
             '<input type="hidden" name="action" value="cover">'
+            '<input type="hidden" name="next" value="/studio">'
             f'<input type="hidden" name="post_id" value="{int(row["id"])}">'
             f'<input type="hidden" name="frame" value="{index}">'
             f'<button type="submit" aria-label="Use frame {index + 1}">{label}</button>'
@@ -10426,6 +12755,7 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
           <div class="segment">
             <label><input type="radio" name="count" value="7" checked> 7 reels</label>
             <label><input type="radio" name="count" value="14"> 14 reels</label>
+            <label><input type="radio" name="count" value="all"> All reels in the folder</label>
           </div>
           <button type="submit" name="action" value="prepare">Prepare drafts</button>
           <button class="pill" type="submit" name="action" value="recheck">Check scheduled reels</button>
@@ -10446,6 +12776,7 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
       {notice}
       <form method="post" action="/planner/settings">
         <input type="hidden" name="action" value="caption_prompt">
+        <input type="hidden" name="next" value="/studio">
         {hidden_network(network)}
         <label class="field">Prompt
           <textarea class="caption-prompt" name="caption_prompt" maxlength="800" placeholder="One short line, then a sentence about what is on screen. Sound like a text to a friend.">{prompt}</textarea>
@@ -10454,6 +12785,7 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
       </form>
       <form method="post" action="/planner/settings">
         <input type="hidden" name="action" value="caption_prompt">
+        <input type="hidden" name="next" value="/studio">
         <input type="hidden" name="clear" value="1">
         {hidden_network(network)}
         <button class="quiet" type="submit">Clear prompt</button>
@@ -10462,7 +12794,7 @@ def render_prepare_tools(caption_prompt, status, mode="order", caption_notice=""
     """
 
 
-def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", use="", path="", notice="", network=""):
+def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", use="", path="", notice="", network="", weeks=0, start=""):
     parts = []
     if str(post_id or "").isdigit():
         parts.append(f"post={int(post_id)}")
@@ -10482,9 +12814,57 @@ def schedule_href(post_id=None, select_all=False, month=False, pick="", at="", u
         parts.append("path=" + quote(str(path), safe="/"))
     if network in NETWORK_CHOICES:
         parts.append("network=" + network)
+    if weeks and int(weeks) > 0:
+        parts.append(f"weeks={int(weeks)}")
+    if start:
+        parts.append("start=" + quote(str(start), safe=""))
     if not parts:
         return "/schedule"
     return "/schedule?" + "&".join(parts)
+
+
+def studio_href(draft=None, pick="", at="", use="", path="", notice="", network="", select=""):
+    parts = []
+    if str(draft or "").isdigit():
+        parts.append(f"draft={int(draft)}")
+    if notice in BROWSE_NOTICES:
+        parts.append("notice=" + notice)
+    if pick in {"reel", "music"}:
+        parts.append("pick=" + pick)
+    if select == "all":
+        parts.append("select=all")
+    if at:
+        parts.append("at=" + quote(str(at), safe="/"))
+    if use in {"reel", "music"}:
+        parts.append("use=" + use)
+    if path:
+        parts.append("path=" + quote(str(path), safe="/"))
+    if network in NETWORK_CHOICES and network != "all":
+        parts.append("network=" + network)
+    if not parts:
+        return "/studio"
+    return "/studio?" + "&".join(parts)
+
+
+def planner_destination(fields, post_id=None, network="", month=False):
+    """Where a planner form returns. Workshop actions land on Studio."""
+    nxt = ((fields or {}).get("next") or [""])[0]
+    if nxt == "/settings/brand":
+        return "/settings/brand?notice=Prompt+saved."
+    if nxt == "/schedule":
+        return schedule_href(
+            post_id,
+            month=month or (fields.get("view") or [""])[0] == "month",
+            network=network,
+        )
+    parts = []
+    if str(post_id or "").isdigit():
+        parts.append(f"draft={int(post_id)}")
+    if network in NETWORK_CHOICES and network not in {"", "all"}:
+        parts.append("network=" + network)
+    if not parts:
+        return "/studio"
+    return "/studio?" + "&".join(parts)
 
 
 def render_browser(kind, listing, selected_id, select_all, month, saved_folder, network=""):
@@ -10498,10 +12878,10 @@ def render_browser(kind, listing, selected_id, select_all, month, saved_folder, 
             saved = str(root)
     rows = []
     if listing["parent"]:
-        href = schedule_href(selected_id, select_all, month, pick=kind, at=listing["parent"], network=network)
+        href = studio_href(selected_id, pick=kind, at=listing["parent"], network=network)
         rows.append(f'<a href="{html.escape(href)}">Up</a>')
     for name, path in listing["folders"]:
-        href = schedule_href(selected_id, select_all, month, pick=kind, at=path, network=network)
+        href = studio_href(selected_id, pick=kind, at=path, network=network)
         rows.append(f'<a href="{html.escape(href)}">{html.escape(name)}</a>')
     file_rows = []
     same_folder = kind == "reel" and saved and current == saved
@@ -10518,8 +12898,8 @@ def render_browser(kind, listing, selected_id, select_all, month, saved_folder, 
             )
         else:
             file_rows.append(f'<p class="hint">{html.escape(name)}</p>')
-    use_href = schedule_href(selected_id, select_all, month, use=kind, path=current, network=network)
-    close_href = schedule_href(selected_id, select_all, month, network=network)
+    use_href = studio_href(selected_id, use=kind, path=current, network=network)
+    close_href = studio_href(selected_id, network=network)
     error = f'<p class="error">{html.escape(listing["error"])}</p>' if listing["error"] else ""
     empty = ""
     if not listing["folders"] and not listing["files"]:
@@ -10568,6 +12948,8 @@ def draft_is_ready(row):
         return False
     if "status" not in keys or row["status"] != "draft":
         return False
+    if ("qc_state" in keys) and (row["qc_state"] or "") == "failed":
+        return False
     hook = row["hook"] if "hook" in keys else ""
     caption = row["caption"] if "caption" in keys else ""
     if not (hook or "").strip() and not (caption or "").strip():
@@ -10602,7 +12984,8 @@ def draft_network_controls(row, has_instagram, month=False, network="", form_id=
     )
     form = (
         f'<form id="{form_id}" method="post" action="/planner/settings">'
-        f'<input type="hidden" name="action" value="networks">{view}'
+        f'<input type="hidden" name="action" value="networks">'
+        f'<input type="hidden" name="next" value="/studio">{view}'
         f'<input type="hidden" name="post_id" value="{post_id}"></form>'
     )
     return picks, form
@@ -10659,7 +13042,8 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
             delete = f'<button class="danger card-delete" type="submit" form="delete-draft-{post_id}">Delete</button>'
             delete_forms.append(
                 f'<form id="delete-draft-{post_id}" method="post" action="/planner/settings">'
-                f'<input type="hidden" name="action" value="delete">{view_field}{net_field}'
+                f'<input type="hidden" name="action" value="delete">'
+                f'<input type="hidden" name="next" value="/studio">{view_field}{net_field}'
                 f'<input type="hidden" name="post_id" value="{post_id}"></form>'
             )
         ready = '<span class="status published">Ready</span>' if draft_is_ready(row) else ""
@@ -10684,7 +13068,7 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
             f'<div class="draft-card" draggable="true" data-post="{post_id}" '
             f'data-scheduled="{"1" if scheduled else "0"}" '
             f'data-search="{html.escape(search_text.casefold(), quote=True)}">'
-            f'<a class="idea-card" href="{schedule_href(post_id, select_all, month, network=network)}">{plan_thumb(post)}'
+            f'<a class="idea-card" href="{studio_href(post_id, select="all" if select_all else "", network=network)}">{plan_thumb(post)}'
             f'<span class="status draft">Draft</span>{ready}{audience_marks(row)}<strong>{html.escape(caption)}</strong>{bits}</a>{picks}{delete}</div>'
             "</div>"
         )
@@ -10694,8 +13078,8 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
         chosen = "pill on" if select_all else "pill"
         tools = (
             '<div class="draft-tools">'
-            f'<a class="{chosen}" href="{schedule_href(selected_id, True, month, network=network)}">Select all</a>'
-            f'<a class="pill" href="{schedule_href(selected_id, False, month, network=network)}">Clear selection</a>'
+            f'<a class="{chosen}" href="{studio_href(selected_id, select="all", network=network)}">Select all</a>'
+            f'<a class="pill" href="{studio_href(selected_id, network=network)}">Clear selection</a>'
             "</div>"
         )
     if running:
@@ -10703,7 +13087,7 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
     else:
         button = (
             '<div class="draft-actions">'
-            '<button type="submit" name="action" value="queue">Queue checked drafts</button>'
+            '<button type="submit" name="action" value="queue">Schedule</button>'
             '<details class="mini-menu"><summary class="pill">Trial</summary>'
             '<div class="mini-menu-body">'
             '<button class="pill" type="submit" name="action" value="trial_keep">Trial, keep it</button>'
@@ -10725,7 +13109,7 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
             '<div class="draft-filter">'
             '<input type="search" id="draft-filter" placeholder="Filter drafts" aria-label="Filter drafts">'
             '<label class="hint"><input type="checkbox" id="draft-unscheduled"> Unscheduled only</label>'
-            f'<span class="hint">{unscheduled} unscheduled · drag a card onto a day</span>'
+            f'<span class="hint">{unscheduled} unscheduled. Drag a card onto a day.</span>'
             "</div>"
         )
     filter_script = DRAFT_FILTER_SCRIPT if cards else ""
@@ -10734,11 +13118,12 @@ def render_draft_strip(drafts, running, select_all=False, selected_id=None, mont
     {tools}
     {filter_bar}
     <form method="post" action="/planner/settings">
+      <input type="hidden" name="next" value="/studio">
       {'<input type="hidden" name="view" value="month">' if month else ''}
       {hidden_network(network)}
       <div class="idea-strip">{inner}</div>
       <details class="field-help"><summary>How drafts and trials work</summary>
-        <p class="hint">Checked drafts are queued, deleted, or marked. A trial is shown to people who do not follow you. Keep it until you share it in the app, or let Instagram share it if it does well. A trial has to be a new video. Facebook still publishes a normal Reel. An Instagram Reel also goes out as a Story when the video is 3 to 60 seconds and 100 MB or smaller. A trial Reel does not. Ask for a comment turns the Instagram caption into a prompt. Prepare writes one short question onto that caption. A past time still has to be moved forward before it can be queued.</p>
+        <p class="hint">Checked drafts are scheduled, deleted, or marked. A trial is shown to people who do not follow you. Keep it until you share it in the app, or let Instagram share it if it does well. A trial has to be a new video. Facebook still publishes a normal Reel. An Instagram Reel also goes out as a Story when the video is 3 to 60 seconds and 100 MB or smaller. A trial Reel does not. Ask for a comment turns the Instagram caption into a prompt. Prepare writes one short question onto that caption. A past time still has to be moved forward before it can be queued.</p>
       </details>
       {button}
     </form>
@@ -10777,35 +13162,56 @@ DRAG_SCRIPT = """<script data-poll="drag">
   });
   document.addEventListener("drop", function (event) {
     var day = event.target.closest ? event.target.closest("[data-day]") : null;
-    if (!day || !card) return;
+    var box = document.getElementById("move-confirm");
+    if (!day || !card || !box) return;
     event.preventDefault();
-    var form = document.createElement("form");
-    form.method = "post";
-    form.action = "/planner/settings";
-    function field(name, value) {
-      var input = document.createElement("input");
-      input.type = "hidden";
-      input.name = name;
-      input.value = value;
-      form.appendChild(input);
-    }
-    field("action", "move");
-    field("post_id", card.getAttribute("data-post") || "");
-    field("day", day.getAttribute("data-day") || "");
-    if (location.search.indexOf("view=month") !== -1) field("view", "month");
+    clearDays();
+    document.getElementById("move-post").value = card.getAttribute("data-post") || "";
+    document.getElementById("move-day").value = day.getAttribute("data-day") || "";
+    var clock = document.getElementById("move-clock");
+    clock.value = card.getAttribute("data-time") || "";
+    var view = document.getElementById("move-view");
+    view.value = location.search.indexOf("view=month") !== -1 ? "month" : "";
+    var network = document.getElementById("move-network");
+    network.value = "";
     var bits = location.search.split("&");
     for (var n = 0; n < bits.length; n++) {
       var bit = bits[n].charAt(0) === "?" ? bits[n].slice(1) : bits[n];
       if (bit.indexOf("network=") === 0) {
         var chosen = bit.slice(8);
-        if (chosen === "all" || chosen === "instagram" || chosen === "facebook" || chosen === "youtube" || chosen === "threads") field("network", chosen);
+        if (chosen === "all" || chosen === "instagram" || chosen === "facebook" || chosen === "youtube" || chosen === "threads") network.value = chosen;
       }
     }
-    document.body.appendChild(form);
-    form.submit();
+    document.getElementById("move-label").textContent = "Move to " + (day.getAttribute("data-day") || "") + ". Set the India time, or leave the current one.";
+    box.hidden = false;
+    clock.focus();
+  });
+  var cancel = document.getElementById("move-cancel");
+  if (cancel) cancel.addEventListener("click", function () {
+    document.getElementById("move-confirm").hidden = true;
   });
 })();
 </script>"""
+
+MOVE_CONFIRM_HTML = """
+<div id="move-confirm" class="panel" hidden style="position:fixed;right:24px;bottom:24px;z-index:30;max-width:320px">
+  <form method="post" action="/planner/settings">
+    <input type="hidden" name="action" value="move">
+    <input type="hidden" name="post_id" id="move-post" value="">
+    <input type="hidden" name="day" id="move-day" value="">
+    <input type="hidden" name="view" id="move-view" value="">
+    <input type="hidden" name="network" id="move-network" value="">
+    <p id="move-label">Set the India time for this day.</p>
+    <label class="field">Publish time
+      <input type="time" name="clock" id="move-clock" required>
+    </label>
+    <div class="draft-tools">
+      <button type="submit">Move</button>
+      <button class="pill" type="button" id="move-cancel">Cancel</button>
+    </div>
+  </form>
+</div>
+"""
 
 
 def network_badges(row):
@@ -10881,11 +13287,27 @@ def post_on_network(post, network):
     return network in names
 
 
-def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network=""):
+def planner_anchor(value=""):
+    """Monday of the requested week. Empty or invalid falls back to the current week."""
+    text = str(value or "").strip()[:10]
+    if text:
+        try:
+            parsed = datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            return parsed.replace(tzinfo=IST) - timedelta(days=parsed.weekday()), True
+    return planner_monday(), False
+
+
+def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network="", start=None):
     now = datetime.now(IST)
-    start = planner_monday(now)
-    weeks = 4 if weeks == 4 else 1
-    month = weeks == 4
+    start = start or planner_monday(now)
+    try:
+        weeks = max(1, min(int(weeks or 1), 12))
+    except (TypeError, ValueError):
+        weeks = 1
+    month = weeks > 1
     good_weekdays = good_weekdays or set()
     rows = []
     for week_index in range(weeks):
@@ -10921,15 +13343,19 @@ def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network=""
                 song_html = f'<span class="wc-song">{html.escape(song)}</span>' if song else ""
                 safe_status = status if status in {"draft", "queued", "retrying", "publishing", "published", "failed"} else "queued"
                 state = f'<span class="status {safe_status}">{html.escape(safe_status)}</span>'
+                ready = '<span class="status published">Ready</span>' if draft_is_ready(post["row"]) else ""
                 label = (
                     f'{thumb}'
                     f'<span class="wc-top"><span class="wc-time">{html.escape(moment.strftime("%H:%M"))}</span>{network_badges(post["row"])}</span>'
-                    f'<span class="wc-state">{state}{campaign_badge(post["row"])}</span>'
+                    f'<span class="wc-state">{state}{ready}{campaign_badge(post["row"])}</span>'
                     f'<strong>{html.escape(title)}</strong>{song_html}{audience_marks(post["row"])}'
                 )
                 drag = ""
                 if status in {"draft", "queued"}:
-                    drag = f' draggable="true" data-post="{int(post["row"]["id"])}"'
+                    drag = (
+                        f' draggable="true" data-post="{int(post["row"]["id"])}"'
+                        f' data-time="{html.escape(moment.strftime("%H:%M"), quote=True)}"'
+                    )
                 retry = ""
                 if status == "failed":
                     view = '<input type="hidden" name="view" value="month">' if month else ""
@@ -10944,11 +13370,11 @@ def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network=""
                     f'<a class="week-link" href="{schedule_href(post["row"]["id"], select_all, month, network=network)}">{label}</a>'
                     f'{retry}</div>'
                 )
-            day_name = f'{day.strftime("%a").upper()} <b>{day.strftime("%d")}</b>'
-            if network in {"youtube", "threads"}:
-                day_head = f'<span>{day_name}</span>'
-            else:
-                day_head = f'<a href="/compose?day={day.date().isoformat()}">{day_name}</a>'
+            day_name = f'{day.strftime("%a")} <b>{day.day}</b>'
+            day_query = f"view=day&day={day.date().isoformat()}"
+            if network:
+                day_query += f"&network={network}"
+            day_head = f'<a href="/schedule?{day_query}">{day_name}</a>'
             month_label = f'<span class="day-month">{html.escape(day.strftime("%b"))}</span>' if month and offset == 0 else ""
             today_mark = '<span class="today-mark">Today</span>' if day.date() == now.date() else ""
             columns.append(
@@ -10963,6 +13389,8 @@ def render_week(posts, good_weekdays=None, select_all=False, weeks=1, network=""
 def calendar_visible(post):
     status = post["row"]["status"]
     if status == "cancelled":
+        return False
+    if qc_value(post["row"], "qc_state") == "failed":
         return False
     if status == "draft" and not draft_is_scheduled(post["row"]):
         return False
@@ -11120,7 +13548,7 @@ def post_actions(row, month=False, network=""):
     if row["status"] == "draft":
         actions.append(f'<a class="pill" href="/compose?id={row["id"]}">Edit</a>')
         actions.append(
-            f'<form class="inline" method="post" action="/planner/settings"><input type="hidden" name="action" value="delete">{view}<input type="hidden" name="post_id" value="{int(row["id"])}"><button class="danger" type="submit">Delete</button></form>'
+            f'<form class="inline" method="post" action="/planner/settings"><input type="hidden" name="action" value="delete"><input type="hidden" name="next" value="/schedule">{view}<input type="hidden" name="post_id" value="{int(row["id"])}"><button class="danger" type="submit">Delete</button></form>'
         )
     elif row["status"] == "queued":
         actions.append(f'<a class="pill" href="/compose?id={row["id"]}">Edit</a>')
@@ -11137,23 +13565,7 @@ def post_actions(row, month=False, network=""):
     return "".join(actions)
 
 
-def week_mix(posts, weeks=1):
-    start = planner_monday().date()
-    end = start + timedelta(days=28 if weeks == 4 else 7)
-    counts = {}
-    for post in posts:
-        if post["row"]["status"] == "cancelled":
-            continue
-        moment = parse_iso(post["row"]["publish_at"]).astimezone(IST).date()
-        if not start <= moment < end:
-            continue
-        for tag in (post["row"]["tags"] or "").split(","):
-            if tag:
-                counts[tag] = counts.get(tag, 0) + 1
-    return counts
-
-
-def render_side_panel(posts, selected_id, month=False, network="", has_instagram=True, has_youtube=False, campaigns=None):
+def render_side_panel(posts, selected_id, month=False, network="", has_instagram=True, has_youtube=False, campaigns=None, studio=False):
     chosen = next((post for post in posts if str(post["row"]["id"]) == str(selected_id)), None)
     if chosen is None:
         return ""
@@ -11172,12 +13584,26 @@ def render_side_panel(posts, selected_id, month=False, network="", has_instagram
     ask = comment_ask_text(row)
     ask_line = f'<p class="hint">{html.escape(ask)}</p>' if ask and "instagram" in names else ""
     caption = html.escape(row["caption"] or row["media_kind"] or "Attachment")
-    picks, network_form = draft_network_controls(
-        row, has_instagram, month, network, form_id=f"networks-side-{int(row['id'])}", has_youtube=has_youtube,
-    )
+    qc_state = qc_value(row, "qc_state")
+    qc_line = ""
+    if qc_state == "failed":
+        qc_line = (
+            '<p class="error">Held by QC. This reel cannot be scheduled. '
+            f'<a href="/studio?draft={int(row["id"])}">Open the report</a>.</p>'
+        )
+    elif qc_state == "review":
+        qc_line = (
+            '<p class="warn">The quality check wants a look. '
+            f'<a href="/studio?draft={int(row["id"])}">Open the report</a>.</p>'
+        )
+    studio_link = ""
+    if row["status"] == "draft" and not studio:
+        studio_link = f'<a class="pill" href="/studio?draft={int(row["id"])}">Open in Studio</a>'
     return f"""
     <aside class="panel side-panel">
+      {qc_line}
       <div class="plan-main">
+        <a class="pill drawer-close" href="/schedule">Close</a>
         <span class="status {html.escape(row["status"])}">{html.escape(row["status"])}</span>
         {('<span class="status published">Ready</span>' if draft_is_ready(row) else '')}
         {network_badges(row)}
@@ -11185,7 +13611,6 @@ def render_side_panel(posts, selected_id, month=False, network="", has_instagram
         <span class="muted">{html.escape(when)}</span>
       </div>
       {plan_thumb(chosen, large=True)}
-      {frame_forms(row)}
       {hook_line}
       <strong>{caption}</strong>
       {audience_line}
@@ -11195,7 +13620,6 @@ def render_side_panel(posts, selected_id, month=False, network="", has_instagram
       {music_line}
       {note_line}
       <p class="hint">{tags}</p>
-      {picks}
       <form method="post" action="/campaigns">
         <input type="hidden" name="action" value="assign">
         <input type="hidden" name="post_id" value="{int(row["id"])}">
@@ -11207,8 +13631,7 @@ def render_side_panel(posts, selected_id, month=False, network="", has_instagram
         </label>
         <button class="pill" type="submit">Save campaign</button>
       </form>
-      <div class="plan-actions">{network_retry_forms(chosen, month, network)}{post_actions(row, month, network)}</div>
-      {network_form}
+      <div class="plan-actions">{studio_link}{network_retry_forms(chosen, month, network)}{post_actions(row, month, network)}</div>
     </aside>
     """
 
@@ -11684,7 +14107,7 @@ def render_queue(posts, accounts, attempts_map, status_filter="active", notice="
             f'<span>{html.escape(format_ist(row["publish_at"]))}</span></div>'
             f'<a class="queue-title" href="/schedule?post={post_id}">{html.escape(caption)}</a>'
             f'<div class="queue-nets">{"".join(delivery_chips)}</div>'
-            f'<details class="queue-detail"><summary>Delivery details · {attempts_total} attempt{"s" if attempts_total != 1 else ""}</summary>{"".join(detail_rows)}</details>'
+            f'<details class="queue-detail"><summary>Delivery details, {attempts_total} attempt{"s" if attempts_total != 1 else ""}</summary>{"".join(detail_rows)}</details>'
             f'<div class="queue-actions"><a class="pill" href="/schedule?post={post_id}">Edit</a>{cancel}</div>'
             f'</div></article>'
         )
@@ -11874,6 +14297,7 @@ def burn_subtitles(db, post_id, account_id):
             (stored, now_iso(), int(post_id)),
         )
         db.commit()
+        clear_source_copy(db, post_id)
         approvals.note_material_change(db, int(post_id))
         return stored, None
     finally:
@@ -12043,6 +14467,7 @@ def render_clips(db, post_id, account_id):
         (stored, now_iso(), int(post_id)),
     )
     db.commit()
+    clear_source_copy(db, post_id)
     approvals.note_material_change(db, int(post_id))
     return stored, None
 
@@ -12395,6 +14820,7 @@ def export_reel(db, post_id, preset_key, account_id=None):
         (stored, now_iso(), int(post_id)),
     )
     db.commit()
+    clear_source_copy(db, post_id)
     approvals.note_material_change(db, int(post_id))
     return stored, None
 
@@ -12573,152 +14999,151 @@ def clip_editor_html(draft, clips, videos, duration_ms, drafts):
     """
 
 
-def render_studio(row, drafts, library, reel_files, reel_error, slots, prepare_status, has_youtube=False, notice="", clip_draft=None, clips=None, clip_videos=None, clip_duration_ms=None, subtitle_text="", ideas=None, times=None, repurpose_sources=None, repurpose_networks=None, prepare_html=""):
-    if row is None:
-        return page_shell(
-            "Reel Studio",
-            '<section class="panel"><h1>Reel Studio</h1><p>Add a Facebook Page on Connections before producing reels.</p>'
-            '<p><a class="create" href="/connections">Connections</a></p></section>',
+QC_CHECK_LABELS = {
+    "face": "One face",
+    "quiet": "Quiet edges",
+    "duplicate": "Duplicate reel",
+    "caption": "Caption match",
+}
+QC_MARK_LABELS = {
+    "passed": "Passed",
+    "warn": "Warning",
+    "edited": "Trimmed",
+    "failed": "Failed",
+    "skipped": "Off",
+}
+QC_STATE_LABELS = {"passed": "Passed", "review": "Needs a look", "failed": "Held", "": "Not checked"}
+
+
+def render_qc_report(report, post_id):
+    if report is None:
+        return ""
+    try:
+        payload = json.loads(report["payload_json"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    state = report["state"] or ""
+    chip = {"passed": "chip-ok", "review": "chip-warn", "failed": "chip-err"}.get(state, "chip-info")
+    label = QC_STATE_LABELS.get(state, "Not checked")
+    reasons = payload.get("reasons") or []
+    reason_html = "".join(
+        f"<li>{html.escape(str(item.get('text') or ''))}</li>"
+        for item in reasons if isinstance(item, dict) and item.get("text")
+    ) or "<li>No problems were found.</li>"
+    checks = payload.get("checks") or {}
+    rows = []
+    for key, name in QC_CHECK_LABELS.items():
+        info = checks.get(key)
+        if not info:
+            continue
+        mark = QC_MARK_LABELS.get(str(info.get("state") or ""), "Checked")
+        rows.append(
+            f'<div class="qc-row"><span>{name}</span>'
+            f'<span class="qc-mark {html.escape(str(info.get("state") or ""))}">{html.escape(mark)}</span></div>'
         )
-    running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare", "recheck"}
-    media_cards = "".join(
-        f'<a class="library-card" href="/library">{file_thumb(item["name"]) or html.escape(item["name"])}</a>'
-        for item in (library or [])[:8]
-    )
-    reel_rows = "".join(
-        '<div class="reel-row"><span class="reel-file">'
-        f'{file_thumb(name) or ""}<span>{html.escape(name)}</span></span>'
-        f'<form method="post" action="/planner/settings"><input type="hidden" name="action" value="draft_reel">'
-        f'<input type="hidden" name="filename" value="{html.escape(name)}">'
-        f'<button class="pill" type="submit" aria-label="Make draft from {html.escape(name, quote=True)}">Make draft</button></form></div>'
-        for name in (reel_files or [])[:8]
-    )
-    draft_html = render_draft_strip(
-        drafts, running, False, None, False, "", bool(row["ig_user_id"]), has_youtube,
-    )
-    slot_text = ", ".join(slots or []) or "No slots saved"
-    draft_options = "".join(
-        f'<option value="{int(item["row"]["id"])}"{" selected" if clip_draft and int(item["row"]["id"]) == int(clip_draft["id"]) else ""}>'
-        f'{html.escape(clip(item["row"]["hook"] or item["row"]["caption"] or "Draft", 60))}</option>'
-        for item in (drafts or [])
-    ) or '<option value="">No drafts yet</option>'
-    body = f"""
-    <div class="page-head">
-      <div><h1>Reel Studio</h1>
-        <p class="sub">{html.escape(row["page_name"])} · prepare footage, review drafts, and send finished reels to the calendar.</p></div>
-      <div class="head-actions">
-        <label class="studio-draft-pick"><span class="hint">Draft</span>
-          <select onchange="if(this.value) location.href='/studio?draft='+this.value">{draft_options}</select>
-        </label>
-        <a class="pill" href="/schedule">Open Planning</a>
-        <a class="pill" href="/library">Media library</a>
+    cuts = payload.get("cuts") or []
+    cut_html = ""
+    if cuts:
+        parts = []
+        for pair in cuts[:6]:
+            try:
+                start, end = pair
+                parts.append(f"{float(start):.1f}–{float(end):.1f} s")
+            except (TypeError, ValueError):
+                continue
+        noun = "stretch" if len(cuts) == 1 else "stretches"
+        cut_html = f'<p class="hint">Cut {len(cuts)} {noun}: {html.escape(", ".join(parts))}.</p>'
+    looks = payload.get("looks") or {}
+    look_html = ""
+    if looks:
+        look_html = (
+            f'<p class="hint">{int(looks.get("used") or 0)} of {int(looks.get("planned") or 0)} '
+            f'frames looked at · {int(looks.get("unchecked") or 0)} unchecked.</p>'
+        )
+    before = payload.get("duration_before")
+    after = payload.get("duration_after")
+    length = ""
+    if before:
+        length = f'<p class="hint">{float(before):.1f} s before · {float(after or before):.1f} s after.</p>'
+    versions = f'{payload.get("model") or QC_MODEL} · {payload.get("prompt_version") or QC_PROMPT_VERSION}'
+    raw = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+    download = "data:application/json;charset=utf-8," + quote(raw)
+    return f"""
+    <section class="panel qc-panel" id="qc-report">
+      <div class="qc-head">
+        <h2>Quality check</h2>
+        <span class="chip {chip}">{html.escape(label)}</span>
       </div>
-    </div>
-    <div class="kpis">
-      <article class="kpi"><span>Drafts</span><strong>{len(drafts or [])}</strong><em>ready to review</em></article>
-      <article class="kpi"><span>Footage</span><strong>{len(reel_files or [])}</strong><em>videos in the reel folder</em></article>
-      <article class="kpi"><span>Library</span><strong>{len(library or [])}</strong><em>workspace media files</em></article>
-      <article class="kpi"><span>Posting slots</span><strong>{html.escape(slot_text)}</strong><em>India time</em></article>
-    </div>
-    {f'<p class="hint">{html.escape(notice)}</p>' if notice else ''}
-    {smart_times_html(times)}
-    <p class="hint">Prepare uses Brand voice and approved knowledge. Caption instructions live in Brand.</p>
-    <div class="studio-tabs" role="tablist" aria-label="Studio tools">
-      <button type="button" class="pill on" data-studio-tab="prepare">Prepare</button>
-      <button type="button" class="pill" data-studio-tab="clips">Clips</button>
-      <button type="button" class="pill" data-studio-tab="ideas">Ideas</button>
-      <button type="button" class="pill" data-studio-tab="repurpose">Repurpose</button>
-      <button type="button" class="pill" data-studio-tab="subtitles">Subtitles</button>
-      <button type="button" class="pill" data-studio-tab="export">Export</button>
-      <button type="button" class="pill" data-studio-tab="footage">Footage</button>
-    </div>
-    <div class="studio-tab" data-studio-panel="prepare">
-      {prepare_banner(prepare_status)}
-      {prepare_html or '<section class="panel"><p class="hint">Prepare is not available until a Page is open.</p></section>'}
-    </div>
-    <div class="studio-tab" data-studio-panel="clips" hidden>
-      <section class="panel"><h2>Clip editor</h2>
-        {clip_editor_html(clip_draft, clips, clip_videos, clip_duration_ms, drafts)}
-      </section>
-    </div>
-    <div class="studio-tab" data-studio-panel="ideas" hidden>
-      <section class="panel"><h2>AI ideas</h2>
-        {ideas_editor_html(clip_draft, ideas)}
-      </section>
-    </div>
-    <div class="studio-tab" data-studio-panel="repurpose" hidden>
-      <section class="panel"><h2>Repurpose</h2>
-        {repurpose_editor_html(clip_draft, repurpose_sources, repurpose_networks)}
-      </section>
-    </div>
-    <div class="studio-tab" data-studio-panel="subtitles" hidden>
-      <section class="panel"><h2>Subtitles</h2>
-        {subtitle_editor_html(clip_draft, subtitle_text)}
-      </section>
-    </div>
-    <div class="studio-tab" data-studio-panel="export" hidden>
-      <section class="panel"><h2>Export preset</h2>
-        <p class="hint">Creates a new 9:16 file from the selected draft and points the draft at the export. The original file stays in the library.</p>
-        <form method="post" action="/studio/export">
-          <label class="field">Draft
-            <select name="post_id">
-              {''.join(f'<option value="{int(item["row"]["id"])}"{" selected" if clip_draft and int(item["row"]["id"]) == int(clip_draft["id"]) else ""}>{html.escape(clip(item["row"]["hook"] or item["row"]["caption"] or "Draft", 70))}</option>' for item in (drafts or []) if item["row"]["media_kind"] == "video")}
-            </select>
-          </label>
-          <label class="field">Preset
-            <select name="preset">
-              {''.join(f'<option value="{html.escape(key, quote=True)}">{html.escape(label)} · {html.escape(note)}</option>' for key, label, note in presets.choices())}
-            </select>
-          </label>
-          <p><button type="submit">Export copy</button></p>
-        </form>
-      </section>
-    </div>
-    <div class="studio-tab" data-studio-panel="footage" hidden>
-      <section class="panel"><h2>Footage</h2>
-        <p class="hint">The reel folder is chosen in Planning. Making a draft copies the video; nothing is published until it is scheduled.</p>
-        {f'<p class="error">{html.escape(reel_error)}</p>' if reel_error else ''}
-        {reel_rows or '<p class="hint">No videos in the reel folder. Set the folder on Planning.</p>'}
-      </section>
-    </div>
+      <p>{html.escape(report["summary"] or qc_summary(payload))}</p>
+      <ul class="qc-reasons">{reason_html}</ul>
+      <div class="qc-checks">{''.join(rows)}</div>
+      {cut_html}{look_html}{length}
+      <p class="hint">Checked {html.escape(format_ist(report["created_at"]))} · {html.escape(versions)}</p>
+      <details class="qc-raw"><summary>Report data</summary><pre>{html.escape(raw)}</pre></details>
+      <p><a class="pill" download="qc-{int(post_id)}.json" href="{html.escape(download)}">Download report</a></p>
+    </section>
     """
-    body += """
-    <script>
-    (function () {
-      var tabs = document.querySelectorAll("[data-studio-tab]");
-      var panels = document.querySelectorAll("[data-studio-panel]");
-      function show(name) {
-        for (var i = 0; i < tabs.length; i++) {
-          tabs[i].classList.toggle("on", tabs[i].getAttribute("data-studio-tab") === name);
-        }
-        for (var j = 0; j < panels.length; j++) {
-          panels[j].hidden = panels[j].getAttribute("data-studio-panel") !== name;
-        }
-      }
-      for (var k = 0; k < tabs.length; k++) {
-        tabs[k].addEventListener("click", function () {
-          show(this.getAttribute("data-studio-tab"));
-        });
-      }
-      show("prepare");
-    })();
-    </script>
-    """
-    return page_shell("Reel Studio", body)
 
 
-def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, caption_prompt="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", caption_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None, network="", prepare_networks=None, has_instagram=True, has_youtube=False, view="", day="", campaigns=None, campaign_filter=""):
-    shown = network if network in NETWORK_CHOICES else "all"
-    link_network = network if network in NETWORK_CHOICES else ""
-    view_mode = view if view in {"week", "month", "day", "list"} else ("month" if month else "week")
-    if view_mode == "month":
-        month = True
-    limited = planner_is_limited(shown, has_youtube)
-    net = hidden_network(link_network)
-    posts = [post for post in unique_posts(rows) if post_on_network(post, shown)]
-    drafts = [post for post in posts if post["row"]["status"] == "draft"]
-    running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare"}
-    ideas = render_draft_strip(drafts, running, select_all=select_all, selected_id=selected_id, month=month, network=link_network, has_instagram=has_instagram, has_youtube=has_youtube)
+def render_held_drafts(held):
+    if not held:
+        return ""
+    rows = []
+    for item in held:
+        row = item["row"]
+        post_id = int(row["id"])
+        title = clip(row["hook"] or row["caption"] or row["source_name"] or "Reel", 60)
+        note = clip(item.get("qc_note") or "Held by the quality check.", 120)
+        rows.append(
+            '<div class="held-row">'
+            f'<a class="held-thumb" href="/studio?draft={post_id}">{plan_thumb(item)}'
+            '<span class="held-tag">Held</span></a>'
+            f'<div class="held-copy"><strong>{html.escape(title)}</strong>'
+            f'<span class="hint">{html.escape(note)}</span></div>'
+            '<div class="held-actions">'
+            f'<a class="pill" href="/studio?draft={post_id}">Report</a>'
+            '<form method="post" action="/planner/settings">'
+            '<input type="hidden" name="action" value="qc_keep">'
+            '<input type="hidden" name="next" value="/studio">'
+            f'<input type="hidden" name="post_id" value="{post_id}">'
+            '<button class="quiet" type="submit">Keep anyway</button></form>'
+            '<form method="post" action="/planner/settings">'
+            '<input type="hidden" name="action" value="qc_retry">'
+            '<input type="hidden" name="next" value="/studio">'
+            f'<input type="hidden" name="post_id" value="{post_id}">'
+            '<button class="pill" type="submit">Check again</button></form>'
+            '<form method="post" action="/planner/settings">'
+            '<input type="hidden" name="action" value="delete">'
+            '<input type="hidden" name="next" value="/studio">'
+            f'<input type="hidden" name="post_id" value="{post_id}">'
+            '<button class="danger" type="submit">Delete</button></form>'
+            "</div></div>"
+        )
+    return (
+        '<section class="panel" id="held">'
+        '<h2>Held by QC</h2>'
+        '<p class="hint">These reels did not pass the quality check. They cannot be scheduled '
+        'until you keep one anyway, or fix it and check it again.</p>'
+        + "".join(rows)
+        + "</section>"
+    )
+
+
+def render_workshop(
+    row, drafts, reel_files, reel_error, slots, prepare_status, has_youtube=False,
+    reel_inbox="", music_dir="", music_volume=80, video_volume=40, music_count=0,
+    music_next="", music_error=None, music_mode="order", music_mix=False,
+    caption_prompt="", caption_notice="", checks=None, prepare_networks=None,
+    has_instagram=True, hashtags=None, pick="", listing=None, saved_reel="",
+    saved_music="", browse_notice="", queue_notice="", selected_id=None, times=None,
+    select_all=False, campaigns=None, held=None, draft_report=None,
+):
+    """Folder, music, prepare, and the draft list. This is the only place they render."""
+    network = ""
+    net = ""
+    running = bool(prepare_status) and prepare_status.get("stage") in {"fill", "prepare", "recheck"}
     banner = prepare_banner(prepare_status)
     if queue_notice:
         banner += f'<p class="warn">{html.escape(queue_notice)}</p>'
@@ -12726,152 +15151,99 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         banner += f'<p class="error">{html.escape(browse_notice)}</p>'
     prepare_tools = render_prepare_tools(
         caption_prompt, prepare_status, music_mode, caption_notice, music_mix, checks,
-        network=link_network, prepare_networks=prepare_networks, has_instagram=has_instagram, has_youtube=has_youtube,
+        network=network, prepare_networks=prepare_networks, has_instagram=has_instagram,
+        has_youtube=has_youtube,
     )
-    mix = week_mix(posts, 4 if month else 1)
-    mix_items = sorted(mix.items(), key=lambda pair: (-pair[1], pair[0]))
-    top_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in mix_items[:3])
-    rest_bits = "".join(f'<span class="mini">{html.escape(tag)} {count}</span>' for tag, count in mix_items[3:])
-    empty_mix = "Tag a post to see the mix for this month." if month else "Tag a post to see the mix for this week."
-    if mix_items:
-        mix_row = f'<div class="mix">{top_bits}</div>'
-        if rest_bits:
-            mix_row += (
-                f'<details class="mix-more"><summary>{len(mix_items) - 3} more tags</summary>'
-                f'<div class="mix">{rest_bits}</div></details>'
-            )
-    else:
-        mix_row = f'<p class="hint">{empty_mix}</p>'
-    good_line = ""
-    cards = []
-    for post in posts:
-        if post["row"]["status"] in {"draft", "cancelled"}:
-            continue
-        row = post["row"]
-        caption = clip(row["caption"], 120) or row["media_kind"] or "Attachment"
-        cards.append(
-            f"""
-            <a class="plan-card {post["accent"]}" href="{schedule_href(row["id"], select_all, month, network=link_network)}">
-              {plan_thumb(post)}
-              <div>
-                <div class="plan-main">
-                  <span class="status {html.escape(row["status"])}">{html.escape(row["status"])}</span>
-                  {network_badges(row)}
-                  {audience_marks(row)}
-                  <span class="muted">{html.escape(format_ist(row["publish_at"]))}</span>
-                  {result_bits(post)}
-                </div>
-                <strong>{html.escape(caption)}</strong>
-              </div>
-            </a>
-            """
-        )
-    list_html = "".join(cards) if cards else '<p class="hint">No scheduled posts yet.</p>'
+    prepare_html, prompt_html = prepare_tools.split("<!-- tool-split -->", 1)
+    draft_html = render_draft_strip(
+        drafts, running, select_all, selected_id, False, network, has_instagram, has_youtube,
+    )
     slot_value = html.escape(", ".join(slots or []))
+    slot_text = ", ".join(slots or []) or "No slots saved"
     hash_rows = []
     for item in hashtags or []:
         hash_rows.append(
-            f'<div class="reel-row"><span><strong>{html.escape(item["name"])}</strong><br><span class="hint">{html.escape(clip(item["body"], 80))}</span></span>'
-            f'<form method="post" action="/hashtags"><input type="hidden" name="action" value="delete">{net}<input type="hidden" name="set_id" value="{int(item["id"])}"><button class="quiet" type="submit">Delete</button></form></div>'
+            f'<div class="reel-row"><span><strong>{html.escape(item["name"])}</strong><br>'
+            f'<span class="hint">{html.escape(clip(item["body"], 80))}</span></span>'
+            f'<form method="post" action="/hashtags"><input type="hidden" name="action" value="delete">'
+            f'<input type="hidden" name="next" value="/studio">'
+            f'<input type="hidden" name="set_id" value="{int(item["id"])}">'
+            f'<button class="quiet" type="submit">Delete</button></form></div>'
         )
     reel_root, _reel_root_error = safe_reel_root(reel_inbox) if reel_inbox else (None, None)
     reel_rows = []
     for name in reel_files or []:
         thumb = reel_thumb(reel_root, name) if reel_root else ""
-        reel_rows.append(
-            f'<div class="reel-row"><span class="reel-file">{thumb}<span>{html.escape(name)}</span></span>'
-            f'<form method="post" action="/planner/settings"><input type="hidden" name="action" value="draft_reel">{net}<input type="hidden" name="filename" value="{html.escape(name)}"><button class="pill" type="submit" aria-label="Make draft from {html.escape(name, quote=True)}">Make draft</button></form></div>'
-        )
+        reel_rows.append(reel_card(
+            thumb, "", "",
+            extra=(
+                '<form method="post" action="/planner/settings" class="reel-act">'
+                '<input type="hidden" name="action" value="draft_reel">'
+                '<input type="hidden" name="next" value="/studio">'
+                f'<input type="hidden" name="filename" value="{html.escape(name)}">'
+                f'<button class="pill" type="submit" title="{html.escape(name, quote=True)}" '
+                f'aria-label="Prepare a draft from {html.escape(name, quote=True)}">Prepare</button></form>'
+            ),
+            cls="clip-row",
+        ))
     reel_note = f'<p class="error">{html.escape(reel_error)}</p>' if reel_error else ""
     mix_checked = " checked" if music_mix else ""
     kept = ""
     if str(selected_id or "").isdigit():
-        kept += f'<input type="hidden" name="post" value="{int(selected_id)}">'
-    if select_all:
-        kept += '<input type="hidden" name="select" value="all">'
-    if month:
-        kept += '<input type="hidden" name="view" value="month">'
-    kept += net
+        kept += f'<input type="hidden" name="draft" value="{int(selected_id)}">'
     browse_forms = (
         f'<form id="reel-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="reel">{kept}</form>'
         f'<form id="music-browse" method="post" action="/planner/browse"><input type="hidden" name="target" value="music">{kept}</form>'
     )
     browser = render_browser(
-        pick,
-        listing,
-        selected_id,
-        select_all,
-        month,
-        saved_reel if pick == "reel" else saved_music,
-        link_network,
+        pick, listing, selected_id, False, False,
+        saved_reel if pick == "reel" else saved_music, network,
     ) if pick in {"reel", "music"} and listing else ""
     reel_browser = browser if pick == "reel" else ""
     music_browser = browser if pick == "music" else ""
-    reel_list = "" if pick == "reel" else ("".join(reel_rows) or '<p class="hint">No videos listed.</p>')
+    reel_list = "" if pick == "reel" else (
+        f'<ul class="reel-rail reel-grid">{"".join(reel_rows)}</ul>' if reel_rows else '<p class="hint">No videos listed.</p>'
+    )
     choice_hint = music_choice_hint(music_mode) if music_mix else "Saved for when mixing is on."
-    prepare_html, prompt_html = prepare_tools.split("<!-- tool-split -->", 1)
-    stage = str((prepare_status or {}).get("stage") or "")
-    slots_html = f"""
-      <section class="panel">
-        <h2>Posting slots</h2>
-        <p class="hint">India times. Prepare uses these saved times. Create post can use the next open slot.</p>
-        <form method="post" action="/planner/settings">
-          <input type="hidden" name="action" value="slots">
-          {net}
-          <label class="field">Times
-            <input type="text" name="slots" placeholder="10:00, 18:00" value="{slot_value}">
+    frames = ""
+    preview_panel = ""
+    if selected_id is not None:
+        pool = list(drafts or []) + list(held or [])
+        chosen = next((item for item in pool if str(item["row"]["id"]) == str(selected_id)), None)
+        if chosen is not None:
+            frames = frame_forms(chosen["row"])
+            preview_panel = render_side_panel(
+                pool, selected_id, False, "", has_instagram, has_youtube, campaigns, studio=True,
+            )
+    return f"""
+    {banner}
+    {browse_forms}
+    <section class="panel" id="make">
+      <h2>Make</h2>
+      <p class="hint">Prepare uses Brand voice and approved knowledge. A draft is not published until you schedule it.</p>
+      <h3>Footage</h3>
+      <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. Save folder stores it. Making a draft copies the video.</p>
+      {reel_note}
+      <form method="post" action="/planner/settings">
+        <input type="hidden" name="action" value="inbox">
+        <input type="hidden" name="next" value="/studio">
+        <div class="path-line">
+          <label class="field">Folder
+            <input type="text" name="reel_inbox" value="{html.escape(reel_inbox or "")}">
           </label>
-          <button class="pill" type="submit">Save slots</button>
-          <a class="pill" href="/compose?slot=next">Next slot</a>
-        </form>
-      </section>
-    """
-    hash_html = f"""
-      <section class="panel">
-        <h2>Hashtag sets</h2>
-        <p class="hint">Saved lines you can insert while writing a caption.</p>
-        {''.join(hash_rows) or '<p class="hint">No sets yet.</p>'}
-        <form method="post" action="/hashtags">
-          <input type="hidden" name="action" value="save">
-          {net}
-          <label class="field">Name
-            <input type="text" name="name" maxlength="40">
-          </label>
-          <label class="field">Hashtags
-            <textarea name="body" maxlength="500"></textarea>
-          </label>
-          <button class="pill" type="submit">Save set</button>
-        </form>
-      </section>
-    """
-    reel_html = f"""
-      <section class="panel">
-        <h2>Reel folder</h2>
-        <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. The chosen folder fills the box and is stored when you press Save folder. Making a draft copies the video. A song is mixed in only when Mix a song into each reel is on for this Page. Nothing is published until you schedule it.</p>
-        {reel_note}
-        <form method="post" action="/planner/settings">
-          <input type="hidden" name="action" value="inbox">
-          {net}
-          <div class="path-line">
-            <label class="field">Folder
-              <input type="text" name="reel_inbox" value="{html.escape(reel_inbox or "")}">
-            </label>
-            <button class="pill" type="submit" form="reel-browse">Browse</button>
-          </div>
-          <button class="pill" type="submit">Save folder</button>
-        </form>
-        {reel_browser}
-        {reel_list}
-      </section>
-    """
-    music_html = f"""
-      <section class="panel">
-        <h2>Music</h2>
-        <p class="hint">Browse opens a window for folders in your home directory and on mounted drives. Save music stores the folder. When mixing is on, Prepare mixes one song into each reel and saves that copy for Instagram and Facebook.</p>
+          <button class="pill" type="submit" form="reel-browse">Browse</button>
+        </div>
+        <button class="pill" type="submit">Save folder</button>
+      </form>
+      {reel_browser}
+      {reel_list}
+      <details class="tool-fold"{' open' if pick == 'music' or music_error else ''}>
+        <summary>Music</summary>
+        <p class="hint">When mixing is on, Prepare mixes one song into each reel.</p>
         {f'<p class="error">{html.escape(music_error)}</p>' if music_error else ''}
         <form method="post" action="/planner/settings">
           <input type="hidden" name="action" value="music">
-          {net}
+          <input type="hidden" name="next" value="/studio">
           <label class="field"><input type="checkbox" name="music_mix" value="1"{mix_checked}> Mix a song into each reel</label>
           {music_choice_html(music_mode)}
           <p class="hint">{html.escape(choice_hint)}</p>
@@ -12893,15 +15265,132 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
         </form>
         {music_browser}
         {music_folder_hint(music_mode, music_dir, music_next, music_count, music_mix)}
-      </section>
+      </details>
+      <details>
+        <summary>Caption</summary>
+        {prompt_html}
+        <h3>Hashtag sets</h3>
+        <p class="hint">Saved lines you can insert while writing a caption.</p>
+        {''.join(hash_rows) or '<p class="hint">No sets yet.</p>'}
+        <form method="post" action="/hashtags">
+          <input type="hidden" name="action" value="save">
+          <input type="hidden" name="next" value="/studio">
+          <label class="field">Name
+            <input type="text" name="name" maxlength="40">
+          </label>
+          <label class="field">Hashtags
+            <textarea name="body" maxlength="500"></textarea>
+          </label>
+          <button class="pill" type="submit">Save set</button>
+        </form>
+      </details>
+      {prepare_html}
+    </section>
+    <section class="panel" id="drafts">
+      <h2>Drafts</h2>
+      <p class="hint">Posting slots: {html.escape(slot_text)}. India time. Schedule uses the time already on each draft.</p>
+      <form method="post" action="/planner/settings">
+        <input type="hidden" name="action" value="slots">
+        <input type="hidden" name="next" value="/studio">
+        <label class="field">Times
+          <input type="text" name="slots" placeholder="10:00, 18:00" value="{slot_value}">
+        </label>
+        <button class="pill" type="submit">Save slots</button>
+      </form>
+      {smart_times_html(times)}
+      {frames}
+      {preview_panel}
+      {draft_html}
+    </section>
+    {render_qc_report(draft_report, selected_id) if draft_report is not None else ""}
+    {render_held_drafts(held)}
     """
-    folds = "".join((
-        tool_fold("Posting slots", slots_html, False),
-        tool_fold("Hashtag sets", hash_html, False),
-        tool_fold("Reel folder", reel_html, pick == "reel" or bool(reel_error)),
-        tool_fold("Music", music_html, pick == "music" or bool(music_error)),
-        tool_fold("Campaigns", render_campaign_panel(campaigns or [], campaign_filter, view_mode, day, link_network), False),
-    ))
+
+def render_studio(row, drafts, library, reel_files, reel_error, slots, prepare_status, has_youtube=False, notice="", clip_draft=None, clips=None, clip_videos=None, clip_duration_ms=None, subtitle_text="", ideas=None, times=None, repurpose_sources=None, repurpose_networks=None, prepare_html="", **workshop):
+    if row is None:
+        return page_shell(
+            "Reel Studio",
+            '<section class="panel"><h1>Reel Studio</h1><p>Add a Facebook Page on Connections before producing reels.</p>'
+            '<p><a class="create" href="/connections">Connections</a></p></section>',
+        )
+    draft_id = clip_draft["id"] if clip_draft else None
+    made = render_workshop(
+        row, drafts, reel_files, reel_error, slots, prepare_status, has_youtube,
+        selected_id=draft_id, times=times, **workshop,
+    )
+    draft_options = "".join(
+        f'<option value="{int(item["row"]["id"])}"{" selected" if clip_draft and int(item["row"]["id"]) == int(clip_draft["id"]) else ""}>'
+        f'{html.escape(clip(item["row"]["hook"] or item["row"]["caption"] or "Draft", 60))}</option>'
+        for item in (drafts or [])
+    ) or '<option value="">No drafts yet</option>'
+    edit = ""
+    if clip_draft is not None:
+        edit = f"""
+        <section class="panel" id="edit-draft">
+          <h2>Edit this draft</h2>
+          <h3>Clip editor</h3>
+          {clip_editor_html(clip_draft, clips, clip_videos, clip_duration_ms, drafts)}
+          <h3>AI ideas</h3>
+          {ideas_editor_html(clip_draft, ideas)}
+          <h3>Repurpose</h3>
+          {repurpose_editor_html(clip_draft, repurpose_sources, repurpose_networks)}
+          <h3>Subtitles</h3>
+          {subtitle_editor_html(clip_draft, subtitle_text)}
+          <h3>Export preset</h3>
+          <p class="hint">Creates a new 9:16 file from the selected draft and points the draft at the export. The original file stays in the library.</p>
+          <form method="post" action="/studio/export">
+            <label class="field">Draft
+              <select name="post_id">
+                {''.join(f'<option value="{int(item["row"]["id"])}"{" selected" if int(item["row"]["id"]) == int(clip_draft["id"]) else ""}>{html.escape(clip(item["row"]["hook"] or item["row"]["caption"] or "Draft", 70))}</option>' for item in (drafts or []) if item["row"]["media_kind"] == "video")}
+              </select>
+            </label>
+            <label class="field">Preset
+              <select name="preset">
+                {''.join(f'<option value="{html.escape(key, quote=True)}">{html.escape(label)} · {html.escape(note)}</option>' for key, label, note in presets.choices())}
+              </select>
+            </label>
+            <p><button type="submit">Export copy</button></p>
+          </form>
+        </section>
+        """
+    notice_html = f'<p class="hint">{html.escape(notice)}</p>' if notice else ""
+    body = f"""
+    <div class="page-head">
+      <div><h1>Reel Studio</h1>
+        <p class="sub">{html.escape(row["page_name"])}: prepare footage, review drafts, and send finished reels to the calendar.</p></div>
+      <div class="head-actions">
+        <label class="studio-draft-pick"><span class="hint">Draft</span>
+          <select onchange="if(this.value) location.href='/studio?draft='+this.value">{draft_options}</select>
+        </label>
+        <a class="pill" href="/schedule">Calendar</a>
+        <a class="pill" href="/library">Media library</a>
+      </div>
+    </div>
+    {notice_html}
+    {made}
+    {edit}
+    """
+    return page_shell("Reel Studio", body)
+
+
+def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbox="", reel_files=None, reel_error=None, good_labels=None, good_weekdays=None, music_dir="", music_volume=80, video_volume=40, music_count=0, music_next="", music_error=None, caption_prompt="", prepare_status=None, queue_notice="", select_all=False, month=False, music_mode="order", caption_notice="", music_mix=False, pick="", listing=None, saved_reel="", saved_music="", browse_notice="", checks=None, network="", prepare_networks=None, has_instagram=True, has_youtube=False, view="", day="", campaigns=None, campaign_filter="", weeks=0, start="", status_filter=""):
+    shown = network if network in NETWORK_CHOICES else "all"
+    link_network = network if network in NETWORK_CHOICES else ""
+    view_mode = view if view in {"week", "month", "day", "list"} else ("month" if month else "week")
+    if view_mode == "month":
+        month = True
+    weeks_count = 1
+    anchor = planner_monday()
+    anchored = False
+    if month:
+        try:
+            weeks_count = max(4, min(int(weeks or 4), 12))
+        except (TypeError, ValueError):
+            weeks_count = 4
+        anchor, anchored = planner_anchor(start)
+    limited = planner_is_limited(shown, has_youtube)
+    net = hidden_network(link_network)
+    posts = [post for post in unique_posts(rows) if post_on_network(post, shown)]
     if view_mode == "day":
         calendar = '<div class="calendar-block">' + render_day(posts, day, link_network) + "</div><!-- /calendar -->"
     elif view_mode == "list":
@@ -12909,58 +15398,102 @@ def render_schedule(rows, selected_id=None, slots=None, hashtags=None, reel_inbo
     else:
         calendar = (
             '<div class="calendar-block">'
-            + render_week(posts, good_weekdays, select_all, 4 if month else 1, link_network)
+            + render_week(posts, good_weekdays, select_all, weeks_count if month else 1, link_network, anchor if month else None)
             + "</div><!-- /calendar -->"
         )
+    preview = render_side_panel(posts, selected_id, month, link_network, has_instagram, has_youtube, campaigns)
+    drawer_preview = (
+        f'<div class="drawer-backdrop"></div><div class="drawer-shell">{preview}</div>'
+        if preview else ""
+    )
+    month_span = timedelta(days=7 * weeks_count)
+    month_pager = ""
+    if month:
+        def month_link(when, count=None):
+            return schedule_href(
+                selected_id, select_all, True, network=link_network,
+                weeks=count or weeks_count, start=when.strftime("%Y-%m-%d"),
+            )
+
+        month_pager = (
+            '<div class="draft-tools">'
+            f'<a class="pill" href="{month_link(anchor - month_span)}">Earlier</a>'
+            f'<a class="pill" href="{month_link(anchor + month_span)}">Later</a>'
+            + (
+                f'<a class="pill" href="{schedule_href(selected_id, select_all, True, network=link_network)}">This month</a>'
+                if anchored
+                else ""
+            )
+            + f'<a class="{"pill on" if weeks_count == 4 and not anchored else "pill"}" href="{schedule_href(selected_id, select_all, True, network=link_network)}">4 weeks</a>'
+            + f'<a class="{"pill on" if weeks_count == 8 else "pill"}" href="{month_link(planner_monday(), 8)}">8 weeks</a>'
+            + "</div>"
+        )
+    campaigns_html = "" if limited else tool_fold(
+        "Campaigns",
+        render_campaign_panel(campaigns or [], campaign_filter, view_mode, day, link_network),
+        False,
+    )
+    month_title = "This month" if (weeks_count == 4 and not anchored) else f"{weeks_count} weeks"
+
+    def status_link(value):
+        parts = []
+        if view_mode and view_mode != "week":
+            parts.append("view=" + view_mode)
+        if value:
+            parts.append("status=" + value)
+        if link_network:
+            parts.append("network=" + link_network)
+        return "/schedule" + (("?" + "&".join(parts)) if parts else "")
+
+    status_chips = "".join(
+        f'<a class="{"on" if (status_filter or "") == value else ""}" href="{status_link(value)}">{label}</a>'
+        for value, label in (
+            ("", "All"), ("scheduled", "Scheduled"), ("published", "Published"),
+            ("failed", "Failed"), ("drafts", "Drafts"),
+        )
+    )
+    view_title = month_title if view_mode == 'month' else 'Day' if view_mode == 'day' else 'Upcoming' if view_mode == 'list' else 'This week'
+    if view_mode == 'month':
+        view_range = f'{anchor.strftime("%d %b")} to {(anchor + month_span - timedelta(days=1)).strftime("%d %b")}'
+    elif view_mode == 'day':
+        view_range = day or ""
+    else:
+        view_range = ""
     body = f"""
     <div class="page-head">
       <div>
-        <h1>Planning</h1>
-        <p class="hint">Click a day name to schedule then. Click a post to open it. Drag a draft or a queued post onto another day. Its clock time stays. India time.</p>
-        {network_strip(shown, "plan", selected_id, month)}
+        <h1>Calendar</h1>
+        <p class="sub">{html.escape(view_title)}{(", " + html.escape(view_range)) if view_range else ""}</p>
       </div>
+      <div class="head-actions"><a class="create" href="/compose">Create</a></div>
     </div>
-    {banner}
     {render_schedule_limit(shown) if limited else ""}
-    <div class="plan-board">
+    <div class="plan-board plan-calendar-only">
       <div class="plan-calendar">
-        <div class="view-head">
-          <div>
-            <h2>{'This month' if view_mode == 'month' else 'Day' if view_mode == 'day' else 'Upcoming' if view_mode == 'list' else 'This week'}</h2>
-            {f'<p class="hint">{html.escape(planner_monday().strftime("%d %b"))} – {html.escape((planner_monday() + timedelta(days=27)).strftime("%d %b"))}</p>' if view_mode == 'month' else ''}
-            {f'<p class="hint">{html.escape(day or "")}</p>' if view_mode == 'day' and day else ''}
-          </div>
-          <div class="row" style="gap:8px">
-            <a class="pill" href="/studio">Prepare in Studio</a>
-            <div class="draft-tools">
-              <a class="{"pill on" if view_mode == 'week' else "pill"}" href="{schedule_href(selected_id, select_all, False, network=link_network)}">Week</a>
-              <a class="{"pill on" if view_mode == 'month' else "pill"}" href="{schedule_href(selected_id, select_all, True, network=link_network)}">Month</a>
-              <a class="{"pill on" if view_mode == 'day' else "pill"}" href="/schedule?view=day&day={datetime.now(IST).date().isoformat()}{('&network=' + link_network) if link_network else ''}">Day</a>
-              <a class="{"pill on" if view_mode == 'list' else "pill"}" href="/schedule?view=list{('&network=' + link_network) if link_network else ''}">List</a>
-            </div>
+        <div class="cal-bar">
+          {network_strip(shown, "plan", selected_id, month)}
+          <div class="queue-filters" aria-label="Status">{status_chips}</div>
+          <div class="cal-bar-end">
+            {month_pager}
+            <nav class="segmented view-switch" aria-label="View">
+              <a class="{"on" if view_mode == 'week' else ""}" href="{schedule_href(selected_id, select_all, False, network=link_network)}">Week</a>
+              <a class="{"on" if view_mode == 'month' else ""}" href="{schedule_href(selected_id, select_all, True, network=link_network)}">Month</a>
+              <a class="{"on" if view_mode == 'day' else ""}" href="/schedule?view=day&day={datetime.now(IST).date().isoformat()}{('&network=' + link_network) if link_network else ''}">Day</a>
+              <a class="{"on" if view_mode == 'list' else ""}" href="/schedule?view=list{('&network=' + link_network) if link_network else ''}">List</a>
+            </nav>
           </div>
         </div>
-        {mix_row}
+        <h2 class="sr-only">{html.escape(view_title)}</h2>
         {calendar}
-      </div>
-      <section class="plan-posts">
-        <details class="posts-fold">
-          <summary><span class="section-label">All posts</span> <span class="mini">{len([post for post in posts if post["row"]["status"] not in {"draft", "cancelled"}])}</span></summary>
-          <div class="post-list-fold">{list_html}</div>
-        </details>
-      </section>
-      <div class="plan-rail">
-        {render_side_panel(posts, selected_id, month, link_network, has_instagram, has_youtube, campaigns)}
-        {"" if limited else f'''<section class="drafts">
-          <h2>Drafts</h2>
-          {ideas}
-        </section>
-        {browse_forms}
-        {folds}'''}
+        <p class="hint cal-tip">Click a post to open it. Drag a draft or a queued post onto another day, then set the India time or leave the current one.</p>
+        {campaigns_html}
+        {drawer_preview}
       </div>
     </div>
+    {MOVE_CONFIRM_HTML}
     """
     return page_shell("Planning", body + DRAG_SCRIPT)
+
 
 
 def parse_request_body(content_type, raw, multi=False):
@@ -13455,6 +15988,11 @@ def attach_post_results(posts, network, token):
                     post["watch_ms"] = timing["ig_reels_video_view_total_time"]
                 if "follows" in timing:
                     post["follows"] = timing["follows"]
+                counts = media_numbers(f"{remote_id}/insights", token, "clips_replays_count,plays")
+                if "clips_replays_count" in counts:
+                    post["replays"] = counts["clips_replays_count"]
+                if "plays" in counts:
+                    post["plays"] = counts["plays"]
                 for params in (
                     {"metric": "reels_skip_rate", "access_token": token},
                     {"metric": "reels_skip_rate", "period": "lifetime", "metric_type": "total_value", "access_token": token},
@@ -13731,8 +16269,31 @@ def stat_value(post, key):
     return None
 
 
+def stored_media_duration_ms(db, network, remote_id):
+    """Length of one of our own published reels, when the media is still here."""
+    row = db.execute(
+        """
+        SELECT p.media_path FROM delivery d JOIN post p ON p.id = d.post_id
+        WHERE d.remote_id = ? AND d.network = ? AND p.media_path IS NOT NULL
+        ORDER BY p.id DESC LIMIT 1
+        """,
+        (str(remote_id), str(network)),
+    ).fetchone()
+    if row is None or not row["media_path"]:
+        return None
+    name = row["media_path"]
+    stored = db.execute("SELECT duration_ms FROM media_file WHERE name = ?", (name,)).fetchone()
+    if stored is not None and isinstance(stored["duration_ms"], int) and stored["duration_ms"] > 0:
+        return int(stored["duration_ms"])
+    path = MEDIA_DIR / name
+    seconds = media_seconds(path) if path.is_file() else None
+    if not seconds:
+        return None
+    return int(round(float(seconds) * 1000))
+
+
 def record_post_stats(db, payload, account_id):
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).replace(microsecond=0).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ANALYTICS_RETENTION_DAYS)).replace(microsecond=0).isoformat()
     db.execute("DELETE FROM post_stat WHERE posted_at != '' AND posted_at < ?", (cutoff,))
     owner = db.execute("SELECT workspace_id FROM connection WHERE id = ?", (int(account_id),)).fetchone()
     workspace_id = int(owner["workspace_id"] or 1) if owner else 1
@@ -13762,6 +16323,9 @@ def record_post_stats(db, payload, account_id):
                 stat_value(post, "skip_rate"),
                 stat_value(post, "follows"),
                 str(post.get("media_kind") or ""),
+                stored_media_duration_ms(db, network, remote_id),
+                stat_value(post, "plays"),
+                stat_value(post, "replays"),
                 moment,
             )
             db.execute(
@@ -13769,9 +16333,10 @@ def record_post_stats(db, payload, account_id):
                 INSERT INTO post_stat (
                     account_id, workspace_id, network, remote_id, posted_at, caption, link,
                     views, reach, likes, comments, saves, shares,
-                    avg_watch_ms, watch_ms, skip_rate, follows, media_kind, fetched_at
+                    avg_watch_ms, watch_ms, skip_rate, follows, media_kind,
+                    duration_ms, plays, replays, fetched_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id, network, remote_id) DO UPDATE SET
                     posted_at = CASE WHEN excluded.posted_at != '' THEN excluded.posted_at ELSE post_stat.posted_at END,
                     caption = CASE WHEN excluded.caption != '' THEN excluded.caption ELSE post_stat.caption END,
@@ -13787,6 +16352,9 @@ def record_post_stats(db, payload, account_id):
                     skip_rate = COALESCE(excluded.skip_rate, post_stat.skip_rate),
                     follows = COALESCE(excluded.follows, post_stat.follows),
                     media_kind = CASE WHEN excluded.media_kind != '' THEN excluded.media_kind ELSE post_stat.media_kind END,
+                    duration_ms = COALESCE(excluded.duration_ms, post_stat.duration_ms),
+                    plays = COALESCE(excluded.plays, post_stat.plays),
+                    replays = COALESCE(excluded.replays, post_stat.replays),
                     fetched_at = excluded.fetched_at
                 """,
                 values,
@@ -13818,7 +16386,7 @@ def record_metric_points(db, payload, account_id=None):
     if account_id is None:
         account_id = selected_account_id(db) or 1
     moment = now_iso()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).replace(microsecond=0).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ANALYTICS_RETENTION_DAYS)).replace(microsecond=0).isoformat()
     db.execute("DELETE FROM metric_point WHERE fetched_at < ?", (cutoff,))
     owner = db.execute("SELECT workspace_id FROM connection WHERE id = ?", (int(account_id),)).fetchone()
     workspace_id = int(owner["workspace_id"] or 1) if owner else 1
@@ -15637,6 +18205,16 @@ def publish_claimed(db, post_id):
     post_row = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
     if post_row is None:
         return
+    if qc_value(post_row, "qc_state") == "failed":
+        db.execute(
+            """
+            UPDATE post SET status = 'draft', lease_owner = '', lease_until = NULL, updated_at = ?
+            WHERE id = ? AND status = 'publishing'
+            """,
+            (now_iso(), post_id),
+        )
+        db.commit()
+        return
     post = dict(post_row)
     account_id = post.get("account_id") or 1
     connection_row = load_connection(db, account_id)
@@ -16792,6 +19370,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed.path.startswith("/media/")
             or parsed.path.startswith("/thumbs/")
             or parsed.path.startswith("/fonts/")
+            or parsed.path.startswith("/assets/")
             or parsed.path in {
                 "/login", "/register", "/verify", "/reset", "/reset/confirm",
                 "/updates", "/planner/progress", "/healthz", "/health",
@@ -16814,7 +19393,15 @@ class Handler(BaseHTTPRequestHandler):
                 payload = health_payload()
                 self.send_json(200 if payload.get("ok") else 503, payload)
             elif parsed.path == "/":
+                self.handle_today(parse_qs(parsed.query))
+            elif parsed.path == "/insights":
                 self.handle_home(parse_qs(parsed.query))
+            elif parsed.path == "/pipeline":
+                self.handle_pipeline(parse_qs(parsed.query))
+            elif parsed.path == "/review":
+                self.handle_review(parse_qs(parsed.query))
+            elif parsed.path == "/settings":
+                self.handle_settings_hub(parse_qs(parsed.query))
             elif parsed.path == "/compose":
                 self.handle_compose_form(parse_qs(parsed.query))
             elif parsed.path == "/schedule":
@@ -16859,6 +19446,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_thumbs(parsed.path[len("/thumbs/"):])
             elif parsed.path.startswith("/fonts/"):
                 self.handle_fonts(parsed.path[len("/fonts/"):])
+            elif parsed.path.startswith("/assets/"):
+                self.handle_asset(parsed.path[len("/assets/"):])
             elif parsed.path == "/auth/meta/start":
                 self.handle_start()
             elif parsed.path == "/auth/meta/callback":
@@ -16902,7 +19491,7 @@ class Handler(BaseHTTPRequestHandler):
             clear_account_bar()
         try:
             raw = self.read_body()
-            if parsed.path in {"/library/upload", "/settings/brand/source"}:
+            if parsed.path in {"/library/upload", "/settings/brand/source", "/pipeline/upload"}:
                 fields, uploads = parse_request_body(self.headers.get("Content-Type"), raw, multi=True)
                 upload = None
             else:
@@ -16982,6 +19571,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_compose_browse(fields)
             elif parsed.path == "/hashtags":
                 self.handle_hashtags(fields)
+            elif parsed.path == "/pipeline/upload":
+                self.handle_pipeline_upload(uploads)
             elif parsed.path == "/library/upload":
                 self.handle_library_upload(fields, uploads)
             elif parsed.path == "/library/tag":
@@ -17435,6 +20026,35 @@ class Handler(BaseHTTPRequestHandler):
             account_id = selected_account_id(db)
             assets = library_assets(db, workspace_id, search, kind, account_id)
         self.send_html(200, render_library(assets, search, kind, notice))
+
+    def handle_pipeline_upload(self, uploads):
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            account_id = int(creator["id"]) if creator is not None else selected_account_id(db)
+            inbox = read_setting(db, "reel_inbox", account_id) or "" if account_id is not None else ""
+        root, error = safe_reel_root(inbox) if inbox else (None, "Set a reel folder first.")
+        if root is None or not root.is_dir():
+            self.redirect("/pipeline?notice=folder")
+            return
+        saved = 0
+        for upload in uploads or []:
+            data = upload.get("data") or b""
+            label = Path(upload.get("filename") or "clip.mp4").name
+            if not data or len(data) > MAX_UPLOAD or not valid_upload_content(upload):
+                continue
+            safe_name = "".join(ch if (ch.isalnum() or ch in "._ -") else "_" for ch in label).strip(" .") or "clip.mp4"
+            target = root / safe_name
+            if target.exists():
+                stem = Path(safe_name).stem
+                suffix = Path(safe_name).suffix
+                target = root / f"{stem}-{secrets.token_hex(3)}{suffix}"
+            try:
+                target.write_bytes(data)
+                os.chmod(target, 0o600)
+            except OSError:
+                continue
+            saved += 1
+        self.redirect(f"/pipeline?notice={'imported' if saved else 'nofiles'}")
 
     def handle_library_upload(self, fields, uploads):
         with db_session() as db:
@@ -18344,7 +20964,7 @@ class Handler(BaseHTTPRequestHandler):
         with db_session() as db:
             creator, opened = resolve_creator(db)
             if creator is None:
-                self.send_html(400, page_shell("Analytics", error_page(["Choose a Page first."])))
+                self.send_html(400, page_shell("Insights", error_page(["Choose a Page first."])))
                 return
             remember_creator(db, creator, opened)
             hold = db.execute(
@@ -18355,11 +20975,11 @@ class Handler(BaseHTTPRequestHandler):
                 (comment_id, creator["id"]),
             ).fetchone()
             if hold is None:
-                self.send_html(400, page_shell("Analytics", error_page(["That waiting comment is no longer available."])))
+                self.send_html(400, page_shell("Insights", error_page(["That waiting comment is no longer available."])))
                 return
             suggestion, error = suggest_comment_reply(db, creator["id"], dict(hold))
             if error:
-                self.send_html(400, page_shell("Analytics", error_page([error])))
+                self.send_html(400, page_shell("Insights", error_page([error])))
                 return
             auth.audit(
                 db, int(creator["workspace_id"] or 1), self.user["id"] if getattr(self, "user", None) else None,
@@ -18372,7 +20992,7 @@ class Handler(BaseHTTPRequestHandler):
         with db_session() as db:
             creator, opened = resolve_creator(db)
             if creator is None:
-                self.send_html(400, page_shell("Analytics", error_page(["Choose a Page first."])))
+                self.send_html(400, page_shell("Insights", error_page(["Choose a Page first."])))
                 return
             remember_creator(db, creator, opened)
             hold = db.execute(
@@ -18380,7 +21000,7 @@ class Handler(BaseHTTPRequestHandler):
                 (comment_id, creator["id"]),
             ).fetchone()
             if hold is None:
-                self.send_html(400, page_shell("Analytics", error_page(["That waiting comment is no longer available."])))
+                self.send_html(400, page_shell("Insights", error_page(["That waiting comment is no longer available."])))
                 return
             try:
                 save_comment_suggestion(
@@ -18391,13 +21011,414 @@ class Handler(BaseHTTPRequestHandler):
                     (fields.get("reason") or [""])[0],
                 )
             except ValueError as error:
-                self.send_html(400, page_shell("Analytics", error_page([str(error)])))
+                self.send_html(400, page_shell("Insights", error_page([str(error)])))
                 return
             auth.audit(
                 db, int(creator["workspace_id"] or 1), self.user["id"] if getattr(self, "user", None) else None,
                 "comment_reply_edit", comment_id, "", self.client_ip(),
             )
         self.redirect(home_after(fields))
+
+    def handle_today(self, query=None):
+        query = query or {}
+        if any(key in query for key in ("network", "range", "comments")):
+            self.handle_home(query)
+            return
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if creator is None and opened is None:
+                row = None
+            elif creator is None:
+                self.send_html(200, render_external_screen(opened, "Today"))
+                return
+            elif remember_creator(db, creator, opened):
+                self.redirect(adopted_location("home", query))
+                return
+            account_id = int(creator["id"]) if creator is not None else selected_account_id(db)
+            if account_id is None:
+                self.send_html(200, page_shell(
+                    "Today",
+                    '<section class="panel"><h1>Today</h1>'
+                    '<p>Add a Facebook Page on Connections before planning posts.</p>'
+                    '<p><a class="create" href="/connections">Connections</a></p></section>',
+                ))
+                return
+            row = creator or load_connection(db)
+            groups = unique_posts(list_posts(db, account_id))
+            now = datetime.now(timezone.utc)
+            start = (now - timedelta(days=30)).replace(microsecond=0).isoformat()
+            failed = [item for item in groups if item["row"]["status"] == "failed"]
+            held = [
+                item for item in groups
+                if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") == "failed"
+            ]
+            waiting = db.execute(
+                "SELECT COUNT(*) AS n FROM comment_hold WHERE account_id = ? AND kind IN ('question', 'complaint')",
+                (account_id,),
+            ).fetchone()["n"]
+            queued = [
+                item for item in groups
+                if item["row"]["status"] in {"queued", "retrying"}
+            ]
+            moments = []
+            upcoming = []
+            for item in queued:
+                moment = parse_iso(item["row"]["publish_at"])
+                if moment is None:
+                    continue
+                moments.append(moment)
+                if moment >= now:
+                    keys = [name for name in (item["row"]["networks"] or "").split(",") if name]
+                    upcoming.append({
+                        "id": int(item["row"]["id"]),
+                        "when": format_ist(item["row"]["publish_at"]),
+                        "short": short_when(item["row"]["publish_at"]),
+                        "title": clip(item["row"]["hook"] or item["row"]["caption"] or "Post", 70),
+                        "networks": ", ".join(NETWORK_LABELS.get(name, name) for name in keys),
+                        "network_keys": keys,
+                        "thumb": plan_thumb(item),
+                        "_sort": moment,
+                    })
+            upcoming.sort(key=lambda entry: entry["_sort"])
+            queue_end = max(moments) if moments else None
+            totals = db.execute(
+                "SELECT COALESCE(SUM(views), 0) AS views FROM post_stat "
+                "WHERE account_id = ? AND posted_at != '' AND posted_at >= ?",
+                (account_id, start),
+            ).fetchone()
+            points = db.execute(
+                "SELECT followers, fetched_at FROM metric_point "
+                "WHERE account_id = ? AND network = 'instagram' AND fetched_at >= ? "
+                "ORDER BY fetched_at",
+                (account_id, start),
+            ).fetchall()
+            if not points:
+                points = db.execute(
+                    "SELECT followers, fetched_at FROM metric_point "
+                    "WHERE account_id = ? AND network = 'facebook' AND fetched_at >= ? "
+                    "ORDER BY fetched_at",
+                    (account_id, start),
+                ).fetchall()
+            followers = points[-1]["followers"] if points else None
+            followers_delta = 0
+            if len(points) >= 2 and isinstance(points[0]["followers"], int) and isinstance(points[-1]["followers"], int):
+                followers_delta = points[-1]["followers"] - points[0]["followers"]
+            rates = analytics_rates(db, account_id, 30, "")
+            engagement = None
+            for entry in rates["rows"]:
+                if entry["current"]["engagement"] is not None:
+                    engagement = entry["current"]["engagement"]
+                    break
+            top_row = db.execute(
+                """
+                SELECT remote_id, network, caption, views, likes, comments
+                FROM post_stat
+                WHERE account_id = ? AND posted_at != '' AND posted_at >= ?
+                  AND views IS NOT NULL
+                ORDER BY views DESC LIMIT 1
+                """,
+                (account_id, start),
+            ).fetchone()
+            top = None
+            if top_row is not None:
+                thumb = ""
+                if top_row["remote_id"]:
+                    linked = db.execute(
+                        "SELECT post_id FROM delivery WHERE remote_id = ? AND network = ? LIMIT 1",
+                        (str(top_row["remote_id"]), top_row["network"]),
+                    ).fetchone()
+                    if linked is not None:
+                        item = next((entry for entry in groups if int(entry["row"]["id"]) == int(linked["post_id"])), None)
+                        if item is not None:
+                            thumb = f'<span class="top-thumb">{plan_thumb(item)}</span>'
+                top = {
+                    "title": clip(top_row["caption"] or "Top reel", 70),
+                    "meta": f"{int(top_row['views'] or 0):,} views, {int(top_row['likes'] or 0):,} likes, {int(top_row['comments'] or 0):,} comments",
+                    "thumb": thumb,
+                }
+            snapshot_row = db.execute(
+                "SELECT fetched_at FROM metric_snapshot WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            needs = []
+            if failed:
+                needs.append({
+                    "title": f"{len(failed)} post{'s' if len(failed) != 1 else ''} failed to publish",
+                    "note": "Retry or archive them from the failed list.",
+                    "href": "/queue?status=failed", "action": "Open failed posts", "tone": "err", "glyph": "!",
+                })
+            if held:
+                needs.append({
+                    "title": f"{len(held)} reel{'s' if len(held) != 1 else ''} held by QC",
+                    "note": "The quality check found visible damage.",
+                    "href": "/studio#held", "action": "Review", "tone": "warn", "glyph": "!",
+                })
+            for warning in login_warnings(db):
+                needs.append({
+                    "title": warning["text"],
+                    "note": "Publishing stops for that Page until it is reconnected.",
+                    "href": "/connections", "action": "Reconnect", "tone": "warn", "glyph": "!",
+                })
+            week = (now - timedelta(days=7)).replace(microsecond=0).isoformat()
+            before = (now - timedelta(days=14)).replace(microsecond=0).isoformat()
+            reach_rows = db.execute(
+                """
+                SELECT
+                  COALESCE(SUM(CASE WHEN posted_at >= ? THEN reach END), 0) AS current_reach,
+                  COALESCE(SUM(CASE WHEN posted_at >= ? AND posted_at < ? THEN reach END), 0) AS previous_reach,
+                  AVG(CASE WHEN posted_at >= ? AND skip_rate IS NOT NULL THEN
+                        CASE WHEN skip_rate <= 1 THEN skip_rate * 100 ELSE skip_rate END END) AS current_skip,
+                  AVG(CASE WHEN posted_at >= ? AND posted_at < ? AND skip_rate IS NOT NULL THEN
+                        CASE WHEN skip_rate <= 1 THEN skip_rate * 100 ELSE skip_rate END END) AS previous_skip
+                FROM post_stat WHERE account_id = ? AND posted_at != '' AND posted_at >= ?
+                """,
+                (week, before, week, week, before, week, account_id, before),
+            ).fetchone()
+            if reach_rows is not None:
+                current_reach = reach_rows["current_reach"] or 0
+                previous_reach = reach_rows["previous_reach"] or 0
+                if previous_reach >= 100 and current_reach < previous_reach * 0.7:
+                    drop = round((1 - current_reach / previous_reach) * 100)
+                    needs.append({
+                        "title": f"Reach fell {drop}% this week",
+                        "note": f"Down from {int(previous_reach):,} to {int(current_reach):,} across the last 7 days.",
+                        "href": "/insights", "action": "Open insights", "tone": "warn", "glyph": "!",
+                    })
+                current_skip = reach_rows["current_skip"]
+                previous_skip = reach_rows["previous_skip"]
+                if (isinstance(current_skip, (int, float)) and isinstance(previous_skip, (int, float))
+                        and current_skip > previous_skip + 10):
+                    needs.append({
+                        "title": f"Skip rate rose {current_skip - previous_skip:.0f} points",
+                        "note": "More people left in the first seconds than last week.",
+                        "href": "/insights", "action": "Open insights", "tone": "warn", "glyph": "!",
+                    })
+            if waiting:
+                needs.append({
+                    "title": f"{waiting} comment{'s' if waiting != 1 else ''} waiting for you",
+                    "note": "Questions and complaints are not auto-answered.",
+                    "href": "/insights#waiting", "action": "Answer", "tone": "warn", "glyph": "?",
+                })
+            occurred = None
+            if snapshot_row is not None:
+                occurred = format_ist(snapshot_row["fetched_at"])
+            data = {
+                "needs": needs, "upcoming": upcoming[:10],
+                "queue_note": (
+                    f"{len(queued)} posts scheduled, through {format_ist(queue_end.isoformat()).split(',')[0]}."
+                    if queue_end else "Nothing scheduled yet."
+                ),
+                "queue_end": queue_end,
+                "views": totals["views"] if totals else 0,
+                "followers": followers or 0, "followers_delta": followers_delta,
+                "engagement": engagement, "top": top,
+                "updated_at": snapshot_row["fetched_at"] if snapshot_row is not None else "",
+            }
+        self.send_html(200, page_shell("Today", render_today(row, data)))
+
+    def handle_pipeline(self, query=None):
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if opened is not None and creator is None:
+                self.send_html(200, render_external_screen(opened, "Pipeline"))
+                return
+            account_id = int(creator["id"]) if creator is not None else selected_account_id(db)
+            if account_id is None:
+                self.send_html(200, page_shell(
+                    "Pipeline",
+                    '<section class="panel"><h1>Pipeline</h1>'
+                    '<p>Add a Facebook Page on Connections before producing reels.</p>'
+                    '<p><a class="create" href="/connections">Connections</a></p></section>',
+                ))
+                return
+            row = creator or load_connection(db)
+            reel_inbox = read_setting(db, "reel_inbox", account_id) or ""
+            reel_files, reel_error = list_reels(reel_inbox) if reel_inbox else ([], None)
+            root, _root_error = safe_reel_root(reel_inbox) if reel_inbox else (None, None)
+            file_items = []
+            for name in (reel_files or [])[:12]:
+                thumb = reel_thumb(root, name) if root else ""
+                added = ""
+                if root:
+                    try:
+                        stamp = datetime.fromtimestamp((root / name).stat().st_mtime, timezone.utc).astimezone(IST)
+                        today = datetime.now(IST).date()
+                        if stamp.date() == today:
+                            added = "Added today"
+                        elif stamp.date() == today - timedelta(days=1):
+                            added = "Added yesterday"
+                        else:
+                            added = f"Added {stamp.day} {stamp.strftime('%b')}"
+                    except OSError:
+                        added = ""
+                file_items.append({"name": name, "thumb": thumb, "added": added})
+            groups = unique_posts(list_posts(db, account_id))
+            now = datetime.now(timezone.utc)
+            drafts = []
+            for item in groups:
+                current = item["row"]
+                if current["status"] != "draft" or qc_value(current, "qc_state") == "failed":
+                    continue
+                keys = [name for name in (current["networks"] or "").split(",") if name]
+                names = [NETWORK_LABELS.get(name, name) for name in keys]
+                fix = qc_value(current, "qc_state") == "review" or any(
+                    mark in ((current["prepare_note"] or "").lower()) for mark in NOT_READY_MARKS
+                )
+                drafts.append({
+                    "id": int(current["id"]),
+                    "title": clip(current["hook"] or current["caption"] or "Draft", 70),
+                    "when": short_when(current["publish_at"]) if draft_is_scheduled(current) else "No time yet",
+                    "networks": ", ".join(names),
+                    "network_keys": keys,
+                    "state": "Fix" if fix else "Ready",
+                    "state_class": "failed" if fix else "published",
+                    "thumb": plan_thumb(item),
+                })
+            drafts.sort(key=lambda entry: entry["id"])
+            held = [
+                item for item in groups
+                if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") == "failed"
+            ]
+            queued = [item for item in groups if item["row"]["status"] in {"queued", "retrying"}]
+            upcoming = []
+            moments = []
+            for item in queued:
+                moment = parse_iso(item["row"]["publish_at"])
+                if moment is None:
+                    continue
+                moments.append(moment)
+                if moment >= now:
+                    keys = [name for name in (item["row"]["networks"] or "").split(",") if name]
+                    upcoming.append({
+                        "id": int(item["row"]["id"]),
+                        "when": format_ist(item["row"]["publish_at"]),
+                        "short": short_when(item["row"]["publish_at"]),
+                        "title": clip(item["row"]["hook"] or item["row"]["caption"] or "Post", 70),
+                        "networks": ", ".join(NETWORK_LABELS.get(name, name) for name in keys),
+                        "network_keys": keys,
+                        "thumb": plan_thumb(item),
+                        "_sort": moment,
+                    })
+            upcoming.sort(key=lambda entry: entry["_sort"])
+            queue_end = max(moments) if moments else None
+            slots = parse_slots(read_setting(db, "slots", account_id) or "")
+            has_instagram = account_has_instagram(db, account_id)
+            has_youtube = account_has_youtube(db, account_id)
+            stored = stored_prepare_networks(db, account_id, has_instagram, has_youtube)
+            checks = qc_choices(db, account_id)
+            inputs = []
+            for key, name, allowed in (
+                ("prepare_facebook", "Facebook", True),
+                ("prepare_instagram", "Instagram", has_instagram),
+                ("prepare_youtube", "YouTube", has_youtube),
+            ):
+                if not allowed:
+                    continue
+                checked = " checked" if name.lower() in stored else ""
+                inputs.append(
+                    f'<label class="hint"><input type="checkbox" name="{key}" value="1"{checked}> {name}</label>'
+                )
+            notice = (query.get("notice") or [""])[0] if query else ""
+            notice_text = {
+                "imported": "Videos imported into the reel folder.",
+                "nofiles": "No video files were imported.",
+                "folder": "Set a reel folder before importing videos.",
+            }.get(notice, "")
+            data = {
+                "notice": notice_text,
+                "reel_inbox": reel_inbox,
+                "reel_files": file_items,
+                "reel_note": reel_error if reel_error else (
+                    f"{len(file_items)} videos in the folder." if file_items else "Set a reel folder to pull clips from."
+                ),
+                "drafts": drafts,
+                "held": held,
+                "prepare_status": load_prepare_status(db, account_id),
+                "network_inputs": "".join(inputs),
+                "upcoming": upcoming[:12],
+                "queue_count": len(queued),
+                "queue_note": (
+                    f"{len(queued)} posts scheduled, through {format_ist(queue_end.isoformat()).split(',')[0]}." if queue_end
+                    else "Nothing scheduled yet."
+                ),
+                "defaults": {
+                    "networks": " + ".join(sorted({NETWORK_LABELS.get(name, name) for name in stored})) or "Choose networks",
+                    "slots": " and ".join(slots) or "No slots saved",
+                    "voice": clip(brand_profile_text(db, account_id), 40) or "default voice",
+                    "checks": sum(1 for _key, _label in QC_CHECKS if checks.get(_key, True)),
+                },
+            }
+        self.send_html(200, page_shell("Pipeline", render_pipeline(data)))
+
+    def handle_review(self, query=None):
+        query = query or {}
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if opened is not None and creator is None:
+                self.send_html(200, render_external_screen(opened, "Review"))
+                return
+            account_id = int(creator["id"]) if creator is not None else selected_account_id(db)
+            if account_id is None:
+                self.send_html(200, page_shell(
+                    "Review",
+                    '<section class="panel"><h1>Review</h1>'
+                    '<p>Add a Facebook Page on Connections before reviewing reels.</p>'
+                    '<p><a class="create" href="/connections">Connections</a></p></section>',
+                ))
+                return
+            groups = unique_posts(list_posts(db, account_id))
+            drafts = [
+                item for item in groups
+                if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") != "failed"
+            ]
+            drafts.sort(key=lambda item: (item["row"]["publish_at"] or "", int(item["row"]["id"])))
+            raw = (query.get("i") or ["0"])[0]
+            index = int(raw) if str(raw).isdigit() else 0
+            if drafts:
+                index = max(0, min(index, len(drafts) - 1))
+            item = drafts[index] if drafts else None
+            data = {"index": index, "total": len(drafts), "item": None}
+            if item is not None:
+                current = item["row"]
+                keys = [name for name in (current["networks"] or "").split(",") if name]
+                names = [NETWORK_LABELS.get(name, name) for name in keys]
+                fix = qc_value(current, "qc_state") == "review" or any(
+                    mark in ((current["prepare_note"] or "").lower()) for mark in NOT_READY_MARKS
+                )
+                data["item"] = {
+                    "id": int(current["id"]),
+                    "caption": current["hook"] or current["caption"] or "Draft",
+                    "when": format_ist(current["publish_at"]) if draft_is_scheduled(current) else "No time yet",
+                    "networks": ", ".join(names),
+                    "network_keys": keys,
+                    "state": "Fix first" if fix else "Checks passed",
+                    "state_class": "failed" if fix else "published",
+                    "thumb": f'<span class="review-media-thumb">{plan_thumb(item, large=False)}</span>',
+                }
+        self.send_html(200, page_shell("Review", render_review(data)))
+
+    def handle_settings_hub(self, query=None):
+        with db_session() as db:
+            creator, opened = resolve_creator(db)
+            if opened is not None and creator is None:
+                self.send_html(200, render_external_screen(opened, "Settings"))
+                return
+            row = creator or load_connection(db)
+            if row is None:
+                self.send_html(200, page_shell(
+                    "Settings",
+                    '<section class="panel"><h1>Settings</h1>'
+                    '<p>Add a Facebook Page on Connections first.</p>'
+                    '<p><a class="create" href="/connections">Connections</a></p></section>',
+                ))
+                return
+            solo = False
+            if auth.enabled():
+                try:
+                    solo = len(auth.workspace_members(db, current_workspace_id() or 1)) <= 1
+                except Exception:
+                    solo = False
+        self.send_html(200, page_shell("Settings", render_settings_hub(row, solo=solo)))
 
     def handle_home(self, query=None):
         query = query or {}
@@ -18501,11 +21522,19 @@ class Handler(BaseHTTPRequestHandler):
             own_tags = own_hashtag_ranks(db, row["id"])
             account_id = int(row["id"]) if row is not None else None
             queue_groups = unique_posts(list_posts(db, account_id))
+            posts_by_id = {int(item["row"]["id"]): item for item in queue_groups}
             active_rows = [row] if row is not None else []
             attention = {
                 "failed": sum(1 for item in queue_groups if item["row"]["status"] == "failed"),
                 "retrying": sum(1 for item in queue_groups if item["row"]["status"] == "retrying"),
-                "drafts": sum(1 for item in queue_groups if item["row"]["status"] == "draft"),
+                "drafts": sum(
+                    1 for item in queue_groups
+                    if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") != "failed"
+                ),
+                "held": sum(
+                    1 for item in queue_groups
+                    if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") == "failed"
+                ),
                 "connections": sum(1 for item in active_rows if login_note(item)),
             }
             statuses = [item["row"]["status"] for item in queue_groups]
@@ -18532,21 +21561,35 @@ class Handler(BaseHTTPRequestHandler):
                     "title": title,
                     "when": format_ist(post_row["publish_at"]),
                     "status": post_row["status"],
+                    "thumb": overview_thumb(item),
                     "_sort": moment,
                 })
             upcoming.sort(key=lambda item: item["_sort"])
             activity = []
             for entry in audit_entries(db, current_workspace_id() or 1, limit=4):
                 actor = entry["actor_email"] or ("System" if entry["user_id"] is None else f"User {entry['user_id']}")
+                head = str(entry["target"] or "").split(":", 1)[0]
+                linked = posts_by_id.get(int(head)) if head.isdigit() else None
                 activity.append({
                     "action": entry["action"] or "activity",
                     "when": format_ist(entry["created_at"]),
                     "actor": actor,
+                    "thumb": overview_thumb(linked) if linked is not None else "",
                 })
+            rates_snapshot = None
+            length_buckets = None
+            reels_snapshot = None
+            if view_network in {"", "all", "instagram", "facebook"} and row is not None:
+                rates_snapshot = analytics_rates(db, int(row["id"]), range_days, view_network)
+                length_buckets = analytics_length_buckets(db, int(row["id"]), range_days, view_network)
+                reels_snapshot = analytics_reels(db, int(row["id"]), range_days, view_network)
             overview = {
                 "published": statuses.count("published"),
                 "scheduled": statuses.count("queued") + statuses.count("retrying"),
-                "drafts": statuses.count("draft"),
+                "drafts": sum(
+                    1 for item in queue_groups
+                    if item["row"]["status"] == "draft" and qc_value(item["row"], "qc_state") != "failed"
+                ),
                 "failed": statuses.count("failed"),
                 "accounts": len(active_rows),
                 "upcoming": upcoming[:4],
@@ -18558,6 +21601,7 @@ class Handler(BaseHTTPRequestHandler):
                 row, snapshot, notice, thanks, replies, history, holds, tone, weeks, reel_hours, own_tags,
                 network=view_network, channel=channel, attention=attention, overview=overview,
                 range_days=range_days, suggestions=suggestions,
+                rates=rates_snapshot, buckets=length_buckets, reels=reels_snapshot,
             ),
         )
 
@@ -18717,6 +21761,7 @@ class Handler(BaseHTTPRequestHandler):
         query = query or {}
         notice = (query.get("notice") or [""])[0]
         draft_id = (query.get("draft") or [""])[0]
+        select_all = (query.get("select") or [""])[0] == "all"
         with db_session() as db:
             creator, opened = resolve_creator(db)
             if opened is not None and creator is None:
@@ -18739,8 +21784,29 @@ class Handler(BaseHTTPRequestHandler):
             has_youtube = creator_channel(list_accounts(db, active_only=True), creator) is not None if creator is not None else False
             prepare_networks = stored_prepare_networks(db, account_id, has_instagram, has_youtube)
             times = smart_times(db, account_id)
+            music_dir = read_setting(db, "music_dir", account_id) or ""
+            music_volume = stored_volume(db, "music_volume", 80, account_id)
+            video_volume = stored_volume(db, "video_volume", 40, account_id)
+            music_cursor = read_setting(db, "music_next", account_id) or "0"
+            hashtags = [
+                dict(item)
+                for item in db.execute(
+                    "SELECT id, name, body FROM hashtag_set WHERE account_id = ? ORDER BY name, id",
+                    (account_id,),
+                ).fetchall()
+            ]
+            queue_notice = read_setting(db, "planner_notice", account_id) or ""
+            if queue_notice:
+                write_setting(db, "planner_notice", "", account_id)
+            campaigns = [dict(item) for item in list_campaigns(db, account_id=account_id)]
             rows = list_posts(db, account_id)
-            drafts = [post for post in unique_posts(rows) if post["row"]["status"] == "draft"]
+            all_drafts = [post for post in unique_posts(rows) if post["row"]["status"] == "draft"]
+            drafts = [post for post in all_drafts if qc_value(post["row"], "qc_state") != "failed"]
+            held = [post for post in all_drafts if qc_value(post["row"], "qc_state") == "failed"]
+            draft_report = None
+            for item in held:
+                stored = latest_qc_report(db, item["row"]["id"])
+                item["qc_note"] = (stored["summary"] if stored is not None else "") or ""
             workspace_id = current_workspace_id() or int(row["workspace_id"] or 1)
             library = library_assets(db, workspace_id, account_id=account_id)
             clip_draft = None
@@ -18772,27 +21838,67 @@ class Handler(BaseHTTPRequestHandler):
                     clips = list_clips(db, candidate["id"])
                     subtitle_text = format_srt(list_subtitles(db, candidate["id"]))
                     ideas = load_ideas(db, candidate["id"])
+                    draft_report = latest_qc_report(db, candidate["id"])
                     if candidate["media_path"]:
                         seconds = media_seconds(MEDIA_DIR / candidate["media_path"])
                         clip_duration_ms = int(seconds * 1000) if seconds else None
                         if candidate["media_path"] not in clip_videos:
                             clip_videos.insert(0, candidate["media_path"])
-        reel_files, reel_error = list_reels(reel_inbox) if reel_inbox else ([], None)
-        prepare_tools = render_prepare_tools(
-            caption_prompt, prepare_status, chosen_music_mode, caption_notice,
-            chosen_music_mix, chosen_checks, "", prepare_networks,
-            has_instagram, has_youtube,
-        )
-        prepare_html, _prompt_html = prepare_tools.split("<!-- tool-split -->", 1)
+        pick = (query.get("pick") or [""])[0]
+        if pick not in {"reel", "music"}:
+            pick = ""
+        use = (query.get("use") or [""])[0]
+        if use not in {"reel", "music"}:
+            use = ""
+        listing = None
+        reel_value = reel_inbox
+        music_value = music_dir
+        if pick:
+            start = (query.get("at") or [""])[0] or (reel_inbox if pick == "reel" else music_dir)
+            listing = browse_listing(start, pick)
+        elif use:
+            picked, _folder_error = folder_inside_home((query.get("path") or [""])[0])
+            if picked is not None:
+                if use == "reel":
+                    reel_value = str(picked)
+                else:
+                    music_value = str(picked)
+        browse_notice = BROWSE_NOTICES.get((query.get("notice") or [""])[0], "")
+        if not notice:
+            notice = browse_notice
+        reel_files, reel_error = list_reels(reel_value) if reel_value else ([], None)
+        music_root, music_error = safe_music_root(music_value)
+        tracks = track_files(music_root) if music_root else []
+        music_next = ""
+        if tracks:
+            try:
+                cursor = int(music_cursor)
+            except ValueError:
+                cursor = 0
+            music_next = tracks[cursor % len(tracks)].name
         self.send_html(
             200,
             render_studio(
                 row, drafts, library, reel_files,
                 reel_error, slots, prepare_status, has_youtube,
                 notice, clip_draft, clips, clip_videos, clip_duration_ms, subtitle_text, ideas, times,
-                repurpose_sources, repurpose_networks, prepare_html,
+                repurpose_sources, repurpose_networks,
+                reel_inbox=reel_value, music_dir=music_value, music_volume=music_volume,
+                video_volume=video_volume, music_count=len(tracks), music_next=music_next,
+                music_error=music_error, music_mode=chosen_music_mode, music_mix=chosen_music_mix,
+                caption_prompt=caption_prompt, caption_notice=caption_notice, checks=chosen_checks,
+                prepare_networks=prepare_networks, has_instagram=has_instagram, hashtags=hashtags,
+                pick=pick, listing=listing, saved_reel=reel_inbox, saved_music=music_dir,
+                queue_notice=queue_notice, select_all=select_all, campaigns=campaigns,
+                held=held, draft_report=draft_report,
             ),
         )
+        if prepare_status and prepare_status.get("stage") == "done":
+            with db_session() as db:
+                current_account = selected_account_id(db)
+                current = load_prepare_status(db, current_account)
+                if current and current.get("stage") == "done":
+                    write_setting(db, "prepare_status", "", current_account)
 
     def handle_compose_form(self, query):
         with db_session() as db:
@@ -18824,7 +21930,10 @@ class Handler(BaseHTTPRequestHandler):
                             "reuse_media": "",
                         }
                     form.update(picked)
-                self.send_html(200, render_compose(row, messages or None, form, sets=sets, library=library))
+                self.send_html(200, render_compose(
+                    row, messages or None, form, sets=sets, library=library,
+                    time_options=compose_time_options(db, int(row["id"])) if row is not None else [],
+                ))
                 return
             post = db.execute("SELECT * FROM post WHERE id = ?", (post_id,)).fetchone()
             variants = list_variants(db, post["id"]) if post is not None else {}
@@ -18905,6 +22014,19 @@ class Handler(BaseHTTPRequestHandler):
     def handle_schedule(self, query=None):
         query = query or {}
         view_network = query_network(query)
+        pick = (query.get("pick") or [""])[0]
+        use = (query.get("use") or [""])[0]
+        if pick in {"reel", "music"} or use in {"reel", "music"}:
+            self.redirect(studio_href(
+                draft=(query.get("draft") or query.get("post") or [""])[0],
+                pick=pick if pick in {"reel", "music"} else "",
+                at=(query.get("at") or [""])[0],
+                use=use if use in {"reel", "music"} else "",
+                path=(query.get("path") or [""])[0],
+                notice=(query.get("notice") or [""])[0],
+                network=view_network,
+            ))
+            return
         campaign_filter = (query.get("campaign") or [""])[0]
         with db_session() as db:
             creator, opened = resolve_creator(db)
@@ -18930,6 +22052,17 @@ class Handler(BaseHTTPRequestHandler):
             campaigns = [dict(item) for item in list_campaigns(db, account_id=account_id)]
             if campaign_filter:
                 rows = [item for item in rows if str(item["campaign_id"] or "") == campaign_filter]
+            status_filter = (query.get("status") or [""])[0]
+            if status_filter == "scheduled":
+                rows = [item for item in rows if item["status"] in {"queued", "retrying"}]
+            elif status_filter == "published":
+                rows = [item for item in rows if item["status"] == "published"]
+            elif status_filter == "failed":
+                rows = [item for item in rows if item["status"] == "failed"]
+            elif status_filter == "drafts":
+                rows = [item for item in rows if item["status"] == "draft"]
+            elif status_filter not in {"", "all"}:
+                status_filter = ""
             slots = parse_slots(read_setting(db, "slots", account_id) or "")
             if account_id is None:
                 hashtags = []
@@ -18983,6 +22116,8 @@ class Handler(BaseHTTPRequestHandler):
         selected = (query.get("post") or [""])[0]
         select_all = (query.get("select") or [""])[0] == "all"
         month = (query.get("view") or [""])[0] == "month"
+        weeks = (query.get("weeks") or [""])[0]
+        start = (query.get("start") or [""])[0]
         view_mode = (query.get("view") or [""])[0]
         day = (query.get("day") or [""])[0]
         pick = (query.get("pick") or [""])[0]
@@ -19005,7 +22140,6 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     music_value = str(picked)
         browse_notice = BROWSE_NOTICES.get((query.get("notice") or [""])[0], "")
-        finished = bool(prepare_status) and prepare_status.get("stage") == "done"
         self.send_html(
             200,
             render_schedule(
@@ -19046,20 +22180,15 @@ class Handler(BaseHTTPRequestHandler):
                 day=day,
                 campaigns=campaigns,
                 campaign_filter=campaign_filter,
+                weeks=weeks,
+                start=start,
+                status_filter=status_filter,
             ),
         )
-        if finished:
-            with db_session() as db:
-                current_account = selected_account_id(db)
-                current = load_prepare_status(db, current_account)
-                if current and current.get("stage") == "done":
-                    write_setting(db, "prepare_status", "", current_account)
 
     def handle_planner_browse(self, fields):
         target = (fields.get("target") or [""])[0]
-        post = (fields.get("post") or [""])[0]
-        select_all = (fields.get("select") or [""])[0] == "all"
-        month = (fields.get("view") or [""])[0] == "month"
+        post = (fields.get("draft") or fields.get("post") or [""])[0]
         network = posted_network(fields)
         with db_session() as db:
             creator, opened = resolve_creator(db)
@@ -19069,30 +22198,30 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 account_id = selected_account_id(db)
             if account_id is None and auth.enabled():
-                self.redirect(schedule_href(network=network))
+                self.redirect(studio_href(network=network))
                 return
             if planner_is_limited(network, account_has_youtube(db, account_id)):
-                self.redirect(schedule_href(network=network))
+                self.redirect(studio_href(network=network))
                 return
             if target not in {"reel", "music"}:
-                self.redirect(schedule_href(post, select_all, month, network=network))
+                self.redirect(studio_href(draft=post, network=network))
                 return
             key = "reel_inbox" if target == "reel" else "music_dir"
             start = read_setting(db, key, account_id) or ""
         root, _error = storage_directory(start)
         chosen, error = open_picker(True, str(root) if root else str(home_directory()))
         if error:
-            self.redirect(schedule_href(post, select_all, month, notice="window", network=network))
+            self.redirect(studio_href(draft=post, notice="window", network=network))
             return
         if not chosen:
-            self.redirect(schedule_href(post, select_all, month, network=network))
+            self.redirect(studio_href(draft=post, network=network))
             return
         folder, folder_error = storage_directory(chosen)
         if folder is None:
             code = "outside" if folder_error and "home directory" in folder_error else "window"
-            self.redirect(schedule_href(post, select_all, month, notice=code, network=network))
+            self.redirect(studio_href(draft=post, notice=code, network=network))
             return
-        self.redirect(schedule_href(post, select_all, month, use=target, path=str(folder), network=network))
+        self.redirect(studio_href(draft=post, use=target, path=str(folder), network=network))
 
     def handle_compose_browse(self, fields):
         post_id = (fields.get("post_id") or [""])[0]
@@ -19199,6 +22328,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         types = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
         self.send_file(path, types[path.suffix.lower()])
+
+    def handle_asset(self, name):
+        if name != SHELL_CSS_NAME:
+            self.send_html(404, page_shell("Not found", "<p>That file does not exist.</p>"))
+            return
+        self.send_bytes(SHELL_CSS.encode(), "text/css; charset=utf-8", cache="public, max-age=31536000, immutable")
 
     def handle_fonts(self, name):
         safe = Path(name).name
@@ -19564,10 +22699,7 @@ class Handler(BaseHTTPRequestHandler):
                 if error:
                     self.send_html(400, page_shell("Planning", error_page([error])))
                     return
-                if (fields.get("next") or [""])[0] == "/studio":
-                    self.redirect(f"/studio?draft={int(post_id)}")
-                else:
-                    self.redirect(schedule_href(post_id, network=chosen))
+                self.redirect(planner_destination(fields, post_id, network=chosen))
                 return
             elif action == "prepare":
                 save_qc_choices(db, fields, account_id)
@@ -19576,32 +22708,26 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if not chosen_networks:
                     write_setting(db, "planner_notice", network_choice_message(has_youtube), account_id)
-                    self.redirect(schedule_href(network=chosen))
+                    self.redirect(planner_destination(fields, network=chosen))
                     return
                 raw_count = (fields.get("count") or ["7"])[0]
-                count = 14 if raw_count == "14" else 7
+                count = 0 if raw_count == "all" else (14 if raw_count == "14" else 7)
                 left = plans.remaining(db, int(creator["workspace_id"] or 1) if creator is not None else int(current_workspace_id() or 1), "posts_month")
                 if left <= 0:
                     write_setting(db, "planner_notice", "The plan limit for new posts this month is reached.", account_id)
-                    self.redirect(schedule_href(network=chosen))
+                    self.redirect(planner_destination(fields, network=chosen))
                     return
-                count = min(count, left)
+                count = left if count == 0 else min(count, left)
                 if not start_prepare(count):
                     write_setting(db, "planner_notice", "A prepare is already running.", account_id)
-                if (fields.get("next") or [""])[0] == "/studio":
-                    self.redirect("/studio")
-                else:
-                    self.redirect(schedule_href(network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action == "recheck":
                 save_qc_choices(db, fields, account_id)
                 save_prepare_networks(db, fields, account_id, account_has_instagram(db, account_id), has_youtube)
                 if not start_recheck():
                     write_setting(db, "planner_notice", "A prepare is already running.", account_id)
-                if (fields.get("next") or [""])[0] == "/studio":
-                    self.redirect("/studio")
-                else:
-                    self.redirect(schedule_href(network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action == "networks":
                 post_id = (fields.get("post_id") or [""])[0]
@@ -19612,11 +22738,7 @@ class Handler(BaseHTTPRequestHandler):
                 if error:
                     write_setting(db, "planner_notice", error, account_id)
                 kept = int(post_id) if str(post_id).isdigit() else None
-                self.redirect(schedule_href(
-                    kept,
-                    month=(fields.get("view") or [""])[0] == "month",
-                    network=chosen,
-                ))
+                self.redirect(planner_destination(fields, kept, network=chosen))
                 return
             elif action == "caption_prompt":
                 if (fields.get("clear") or [""])[0] == "1":
@@ -19624,10 +22746,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     text = (fields.get("caption_prompt") or [""])[0].strip()[:800]
                 write_setting(db, "caption_prompt", text, account_id)
-                if (fields.get("next") or [""])[0] == "/settings/brand":
-                    self.redirect("/settings/brand?notice=Prompt+saved.")
-                else:
-                    self.redirect(schedule_href(network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action == "cover":
                 post_id = (fields.get("post_id") or [""])[0]
@@ -19637,7 +22756,9 @@ class Handler(BaseHTTPRequestHandler):
                     error = choose_frame(db, post_id, (fields.get("frame") or [""])[0])
                 if error:
                     write_setting(db, "planner_notice", error, account_id)
-                self.redirect(schedule_href(int(post_id) if str(post_id).isdigit() else None, network=chosen))
+                self.redirect(planner_destination(
+                    fields, int(post_id) if str(post_id).isdigit() else None, network=chosen,
+                ))
                 return
             elif action == "queue":
                 ids = fields.get("post_id") or []
@@ -19655,7 +22776,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_setting(db, "planner_notice", notice, account_id)
                 if queued:
                     WAKE.set()
-                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action == "delete":
                 ids = fields.get("post_id") or []
@@ -19671,15 +22792,60 @@ class Handler(BaseHTTPRequestHandler):
                     noun = "draft" if len(deleted) == 1 else "drafts"
                     notice = f"Deleted {len(deleted)} {noun}. " + " ".join(item["error"] for item in skipped)
                 write_setting(db, "planner_notice", notice, account_id)
-                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action == "move":
                 post_id = (fields.get("post_id") or [""])[0]
-                error = move_post(db, post_id, (fields.get("day") or [""])[0], account_id)
+                error = move_post(
+                    db, post_id, (fields.get("day") or [""])[0], account_id,
+                    (fields.get("clock") or [""])[0],
+                )
                 if error:
                     write_setting(db, "planner_notice", error, account_id)
                 kept = int(post_id) if str(post_id).isdigit() else None
                 self.redirect(schedule_href(kept, month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                return
+            elif action in {"qc_keep", "qc_retry"}:
+                post_id = (fields.get("post_id") or [""])[0]
+                row = None
+                if str(post_id).isdigit():
+                    row = db.execute(
+                        "SELECT id, account_id, workspace_id FROM post WHERE id = ? AND status = 'draft'",
+                        (int(post_id),),
+                    ).fetchone()
+                if row is None or (account_id is not None and int(row["account_id"] or 1) != int(account_id)):
+                    write_setting(db, "planner_notice", "That reel can no longer be changed.", account_id)
+                elif action == "qc_keep":
+                    db.execute(
+                        "UPDATE post SET qc_state = 'passed', prepare_note = ?, updated_at = ? WHERE id = ?",
+                        ("Kept despite the quality check.", now_iso(), int(post_id)),
+                    )
+                    db.commit()
+                    queued, _skipped = queue_drafts(db, [int(post_id)], account_id=account_id)
+                    user = getattr(self, "user", None) or {}
+                    auth.audit(
+                        db, int(row["workspace_id"] or 1), user.get("id"), "qc_keep",
+                        str(int(post_id)), "Quality check overridden.", self.client_ip(),
+                    )
+                    if queued:
+                        write_setting(db, "planner_notice", "Kept this reel and put it back in the queue.", account_id)
+                    else:
+                        write_setting(
+                            db, "planner_notice",
+                            "Kept this reel. Its time has passed, so set a new time before queueing it.",
+                            account_id,
+                        )
+                else:
+                    db.execute(
+                        "UPDATE post SET qc_state = '', prepare_note = ?, updated_at = ? WHERE id = ?",
+                        ("Checking this reel again.", now_iso(), int(post_id)),
+                    )
+                    db.commit()
+                    if start_draft_check(int(post_id), account_id):
+                        write_setting(db, "planner_notice", "Checking this reel again. The result appears here when it finishes.", account_id)
+                    else:
+                        write_setting(db, "planner_notice", "A prepare is already running. Try again after it finishes.", account_id)
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             elif action in {"trial_keep", "trial_share", "trial_clear", "ask_on", "ask_off"}:
                 ids = fields.get("post_id") or []
@@ -19693,12 +22859,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     notice = mark_sentence(len(marked), action) + " " + " ".join(item["error"] for item in skipped)
                 write_setting(db, "planner_notice", notice, account_id)
-                self.redirect(schedule_href(month=(fields.get("view") or [""])[0] == "month", network=chosen))
+                self.redirect(planner_destination(fields, network=chosen))
                 return
             else:
                 self.send_html(400, page_shell("Planning", error_page(["That setting is not recognised."])))
                 return
-        self.redirect(schedule_href(network=chosen))
+        self.redirect(planner_destination(fields, network=chosen))
 
     def handle_hashtags(self, fields):
         action = (fields.get("action") or [""])[0]
@@ -19744,7 +22910,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_html(400, page_shell("Planning", error_page(["That hashtag action is not recognised."])))
                 return
-        self.redirect(schedule_href(network=chosen))
+        self.redirect(planner_destination(fields, network=chosen))
 
     def handle_start(self):
         state = secrets.token_urlsafe(24)
