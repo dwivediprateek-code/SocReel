@@ -7,7 +7,7 @@
 [![Python 3](https://img.shields.io/badge/Python-3.x%20stdlib-3776AB?logo=python&logoColor=white)](#requirements)
 [![Database](https://img.shields.io/badge/Database-PostgreSQL%2016%20%7C%20SQLite-4169E1?logo=postgresql&logoColor=white)](#architecture)
 [![Local AI](https://img.shields.io/badge/Local%20AI-Ollama%20%2B%20Whisper%20%2B%20OpenCV-16181D)](#local-ai--media-pipeline)
-[![Tests](https://img.shields.io/badge/Tests-427%20unit%20%26%20integration-22C55E)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-418%20unit%20%26%20integration-22C55E)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F2A007.svg)](LICENSE)
 
 [Features](#key-features) • [Screenshots](#product-tour) • [Screens](#screens--routes) • [Architecture](#architecture) • [Quick Start](#quick-start) • [Configuration](#configuration) • [Operations](#reliability-security--operations) • [Testing](#testing)
@@ -229,7 +229,7 @@ systemctl --user status personal-poster.service
 
 ## Testing
 
-Run the full unit and integration suite (427 test methods):
+Run the full unit and integration suite (418 test methods):
 
 ```bash
 python3 test_mvp.py
@@ -256,7 +256,7 @@ python3 postgres_smoke.py
 | **Core Application** | `server.py` (HTTP/TLS server, UI & workflows), `database.py` (SQLite + PostgreSQL pool), `auth.py` (sessions, users, RBAC), `jobs.py` (durable background jobs), `attempts.py` (publish attempt ledger), `approvals.py`, `capabilities.py`, `plans.py`, `presets.py` |
 | **Security & Storage** | `crypto.py` (Fernet `enc:v1:`), `key_backup.py`, `encrypt_tokens.py`, `encrypt_sqlite_tokens.py`, `object_store.py` (local/S3 content-addressed store), `sync_media_objects.py` |
 | **PostgreSQL & Ops** | `postgres_schema.sql`, `postgres_schema_compat.sql`, `migrate_to_postgres.py`, `backup_postgres.py`, `backup_verify.py`, `backup_media_offsite.py`, `bugcheck.py`, `qc_sweep.py`, `systemd/` |
-| **Tests & Rehearsal** | `test_mvp.py` (427 tests), `postgres_readcheck.py`, `postgres_smoke.py`, `postgres_stage_server.py` |
+| **Tests & Rehearsal** | `test_mvp.py` (418 tests), `postgres_readcheck.py`, `postgres_smoke.py`, `postgres_stage_server.py` |
 | **Assets & Docs** | `fonts/` (self-hosted Anek Latin, Anek Devanagari, Inter), `docs/screenshots/`, [SPEC.md](SPEC.md), [POSTGRES-CUTOVER.md](POSTGRES-CUTOVER.md), [INF-005-TOKEN-ENCRYPTION.md](INF-005-TOKEN-ENCRYPTION.md), and feature architecture notes (`AI-*`, `CAL-*`, `CMP-*`, `INF-*`, `PUB-*`, `REEL-*`) |
 
 ### What Stays Local (`.gitignore`)
