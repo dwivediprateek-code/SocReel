@@ -181,3 +181,9 @@ The database holds the Page token, the user token, posts, analytics, password ha
 | `thumbs/` | Cover frames and cached pictures, local only |
 | `backups/` | Daily and weekly database copies, local only |
 | `logs/` | `poster.log`, rotated at 2 MB, local only |
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE).
